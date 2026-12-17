@@ -1,0 +1,95 @@
+/**
+ * Host-Driven Agent Runtime Orchestrator (`src/runtime`).
+ */
+
+import type { AgentRuntimePlugin } from '../shared/pluginSdk.js';
+import {
+  buildClaudeCliArgs,
+  createClaudeCliRuntime,
+  type ClaudeCliAdapterOptions,
+  type SpawnProcessFn,
+} from './adapters/claudeCli.js';
+import {
+  buildCodexCliArgs,
+  createCodexCliRuntime,
+  type CodexCliAdapterOptions,
+} from './adapters/codexCli.js';
+
+export const RUNTIME_MODULE_READY = true;
+
+export function createBuiltinAgentRuntimes(): AgentRuntimePlugin[] {
+  return [createClaudeCliRuntime(), createCodexCliRuntime()];
+}
+
+export const BUILTIN_AGENT_RUNTIMES: readonly AgentRuntimePlugin[] = createBuiltinAgentRuntimes();
+
+export {
+  buildClaudeCliArgs,
+  buildCodexCliArgs,
+  createClaudeCliRuntime,
+  createCodexCliRuntime,
+  type ClaudeCliAdapterOptions,
+  type CodexCliAdapterOptions,
+  type SpawnProcessFn,
+};
+
+export {
+  appendGitConfigEnv,
+  installReadOnlyGitHooksGuard,
+  type InstalledGitHooksGuard,
+} from './gitGuard.js';
+
+export {
+  acquireExecutionWorkspace,
+  cleanupManagedWorktree,
+  DEFAULT_WORKTREE_POLICY,
+  getWorktreePolicy,
+  getWorktreeQuotaSummary,
+  listManagedWorktrees,
+  registerManagedWorktree,
+  setWorktreePolicy,
+  sweepFinishedCleanWorktrees,
+  type AcquiredExecutionWorkspace,
+  type AcquireWorkspaceInput,
+  type WorktreeMode,
+  type WorktreePolicy,
+} from './worktreeManager.js';
+
+export {
+  EDIT_STAGE_SCHEMA,
+  editDetoursToTrajectory,
+  FORENSIC_STAGE_SCHEMA,
+  REVIEW_STAGE_SCHEMA,
+  reviewFindingsToEntries,
+  tryParseJsonObject,
+  validateEditPayload,
+  validateForensicPayload,
+  validateReviewPayload,
+  type EditStagePayload,
+  type ForensicStagePayload,
+  type ReviewStagePayload,
+} from './schemas.js';
+
+export {
+  dispatchInboxEventToRuntime,
+  runAgentPipeline,
+  syncExternalRuntimeSessions,
+  type DispatchInboxEventInput,
+  type DispatchInboxEventResult,
+  type PipelineRunResult,
+  type PipelineStreamNotification,
+  type RunAgentPipelineOptions,
+  type TrustedCommandExecFn,
+  type TrustedCommandExecResult,
+} from './pipelineRunner.js';
+
+export type {
+  AgentRuntimePlugin,
+  PipelineStageRole,
+  RuntimeCapabilities,
+  RuntimeContext,
+  RuntimeStreamEvent,
+  RuntimeSyncContext,
+  StageExecutionRequest,
+  StageExecutionResult,
+} from '../shared/pluginSdk.js';

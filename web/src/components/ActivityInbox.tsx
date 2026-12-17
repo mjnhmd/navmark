@@ -1,0 +1,78 @@
+import { useCallback, useEffect, useState } from 'react';
+
+import { describeError, listActivity, type ActivityGroup } from '../api';
+import { formatTime } from '../format';
+
+export interface ActivityInboxProps {
+  onNavigate: (to: string) => void;
+  onChanged?: () => void;
+  onNotice?: (message: string) => void;
+}
+
+/**
+ * 「待确认」收件箱：未登记到任何事项的 git 活动。
+ * 它只是收件箱视图，不是第六种状态。网页只展示线索；AI 在对话中决定建事项、关联或忽略，
+ * 再通过 CLI 写入，避免网页和对话各维护一套判断。
+ */
+export function ActivityInbox({ onNavigate, onChanged, onNotice }: ActivityInboxProps) {
+  const [activities, setActivities] = useState<ActivityGroup[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [errorText, setErrorText] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const result = await listActivity('open');
+      setActivities(result.activities);
+      setErrorText(null);
+    } catch (err) {
+      setErrorText(describeError(err).text);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  return (
+    <section className="inbox" aria-label="待确认活动">
+      <h2 className="section-title">待确认（未登记到事项的 git 活动）</h2>
+      <p className="muted">这里只展示采集线索。请在 AI 对话中说明要登记为需求、关联已有事项或忽略，由 CLI 写入并保留原因。</p>
+      {loading ? <p className="muted">正在读取…</p> : null}
+      {!loading && activities.length === 0 ? (
+        <p className="muted">没有待确认的活动。采集到未登记的提交后会出现在这里。</p>
+      ) : null}
+
+      <ul className="inbox-list">
+        {activities.map((activity) => (
+          <li className="inbox-item" key={activity.id}>
+            <div className="inbox-head">
+              {activity.projectKey ? <code className="mono chip-key">{activity.projectKey}</code> : null}
+              <code className="mono">{activity.branchName}</code>
+              <span className="muted">
+                {activity.commitCount} 个提交 · {formatTime(activity.windowStart)} ~ {formatTime(activity.windowEnd)}
+              </span>
+              {activity.headSha ? <code className="mono">{activity.headSha.slice(0, 12)}</code> : null}
+            </div>
+            {activity.subjects.length > 0 ? (
+              <ul className="inbox-subjects">
+                {activity.subjects.slice(0, 5).map((subject) => (
+                  <li key={subject}>{subject}</li>
+                ))}
+              </ul>
+            ) : null}
+
+          </li>
+        ))}
+      </ul>
+
+      {errorText ? (
+        <p className="field-error" role="alert">
+          {errorText}
+        </p>
+      ) : null}
+    </section>
+  );
+}

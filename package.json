@@ -1,0 +1,88 @@
+{
+  "name": "navmark",
+  "version": "0.1.0",
+  "description": "Local-first engineering memory, verified handoff ledger, and 3D multi-repo cockpit for AI coding agents",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/mjnhmd/navmark#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mjnhmd/navmark.git"
+  },
+  "bugs": {
+    "url": "https://github.com/mjnhmd/navmark/issues"
+  },
+  "keywords": [
+    "navmark",
+    "mcp",
+    "model-context-protocol",
+    "ai-agents",
+    "claude-code",
+    "codex",
+    "cursor",
+    "engineering-memory",
+    "local-first",
+    "sqlite",
+    "developer-tools"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "navmark": "dist/cli/main.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./plugin-sdk": {
+      "types": "./dist/shared/pluginSdk.d.ts",
+      "default": "./dist/shared/pluginSdk.js"
+    }
+  },
+  "files": [
+    "dist/**",
+    "web/dist/**",
+    "docs/**",
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "README.zh-CN.md"
+  ],
+  "scripts": {
+    "build": "npm run build:server && npm run build:hook && npm run build:web",
+    "build:server": "tsc -p tsconfig.json",
+    "build:hook": "node --input-type=module -e \"import { existsSync } from 'node:fs'; if (existsSync('./scripts/build-hook.mjs')) await import('./scripts/build-hook.mjs');\"",
+    "build:web": "node --input-type=module -e \"import { existsSync } from 'node:fs'; import { execFileSync } from 'node:child_process'; if (existsSync('./web/vite.config.ts')) execFileSync(process.execPath, ['./node_modules/vite/bin/vite.js', 'build', '--config', 'web/vite.config.ts'], { stdio: 'inherit' });\"",
+    "typecheck": "node --input-type=module -e \"import { existsSync } from 'node:fs'; import { execFileSync } from 'node:child_process'; const run = (args) => execFileSync(process.execPath, ['./node_modules/typescript/bin/tsc', ...args], { stdio: 'inherit' }); run(['-p', 'tsconfig.json', '--noEmit']); if (existsSync('./web/tsconfig.json')) run(['-p', 'web/tsconfig.json', '--noEmit']); run(['-p', 'tsconfig.test.json', '--noEmit']);\"",
+    "typecheck:tests": "tsc -p tsconfig.test.json --noEmit",
+    "navmark": "tsx src/cli/main.ts",
+    "dev": "tsx src/cli/main.ts serve",
+    "dev:web": "vite --config web/vite.config.ts",
+    "serve": "node dist/cli/main.js serve",
+    "test": "vitest run",
+    "test:node-sqlite": "NAVMARK_SQLITE_DRIVER=node vitest run"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.5",
+    "hono": "^4.13.14"
+  },
+  "optionalDependencies": {
+    "better-sqlite3": "^13.0.3"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^26.6.6",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "esbuild": "^0.28.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.5",
+    "vitest": "^5.0.5"
+  }
+}

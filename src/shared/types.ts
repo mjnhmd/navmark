@@ -1,0 +1,1218 @@
+/**
+ * NavMark core shared domain, ledger, history, verification, and UI contract types.
+ *
+ * Database columns use snake_case; TypeScript interfaces use camelCase.
+ * Strict port isolation: NavMark defaults to 127.0.0.1:4790 (never 4780).
+ */
+
+export const DEFAULT_HOST = '127.0.0.1';
+export const DEFAULT_PORT = 4790;
+
+export type LocaleCode = 'en' | 'zh-CN';
+export type LocalizedText = string | { en: string; 'zh-CN': string };
+
+export function resolveLocalizedText(value: LocalizedText, locale: LocaleCode = 'en'): string {
+  if (typeof value === 'string') return value;
+  return locale === 'zh-CN' ? value['zh-CN'] || value.en : value.en || value['zh-CN'];
+}
+
+export const ITEM_KINDS = ['requirement', 'bug'] as const;
+export type ItemKind = (typeof ITEM_KINDS)[number];
+
+/**
+ * 5-stage item lifecycle: developing -> pending_test -> testing -> pending_release -> released.
+ * Blocked items remain in their current stage with a non-empty `blockedReason`.
+ */
+export const ITEM_STATUSES = [
+  'developing',
+  'pending_test',
+  'testing',
+  'pending_release',
+  'released',
+] as const;
+export type ItemStatus = (typeof ITEM_STATUSES)[number];
+
+export const ITEM_STATUS_LABELS_EN: Record<ItemStatus, string> = {
+  developing: 'Developing',
+  pending_test: 'Pending Test',
+  testing: 'Testing',
+  pending_release: 'Pending Release',
+  released: 'Released',
+};
+
+export const ITEM_STATUS_LABELS_ZH: Record<ItemStatus, string> = {
+  developing: '开发中',
+  pending_test: '待测试',
+  testing: '测试中',
+  pending_release: '待上线',
+  released: '已上线',
+};
+
+/** Default labels map (compatible with legacy callers; UI uses i18n dictionary). */
+export const ITEM_STATUS_LABELS: Record<ItemStatus, string> = ITEM_STATUS_LABELS_EN;
+
+export const LEGACY_STATUS_MAP: Record<string, ItemStatus> = {
+  todo: 'developing',
+  doing: 'developing',
+  blocked: 'developing',
+  done: 'pending_test',
+  abandoned: 'released',
+};
+
+export const CHECKOUT_KINDS = ['clone', 'worktree', 'submodule', 'folder'] as const;
+export type CheckoutKind = (typeof CHECKOUT_KINDS)[number];
+
+export const EVIDENCE_LEVELS = ['candidate', 'supported', 'confirmed'] as const;
+export type EvidenceLevel = (typeof EVIDENCE_LEVELS)[number];
+
+export const RULE_STATUSES = ['candidate', 'active', 'retired', 'superseded'] as const;
+export type RuleStatus = (typeof RULE_STATUSES)[number];
+
+export const BUILTIN_LAUNCH_TARGETS = ['claude', 'codex', 'cursor', 'windsurf'] as const;
+export type BuiltinLaunchTarget = (typeof BUILTIN_LAUNCH_TARGETS)[number];
+/** Extensible launch target identifier (built-in or plugin-registered). */
+export type LaunchTarget = BuiltinLaunchTarget | (string & {});
+export const LAUNCH_TARGETS = BUILTIN_LAUNCH_TARGETS;
+
+export interface LaunchResult {
+  target: LaunchTarget;
+  subject: 'item' | 'project';
+  projectKey: string | null;
+  cwd: string | null;
+  branch: string | null;
+  prompt: string | null;
+  command: string | null;
+  opened: string | null;
+  clipboardCopied: boolean;
+  message: string;
+}
+
+export interface ItemCopyResult {
+  itemId: string;
+  chars: number;
+  copiedByServer: boolean;
+  text: string | null;
+  gaps: string[];
+  message: string;
+}
+
+export const ACTORS = ['human', 'ai', 'cli', 'scanner', 'hook', 'mcp', 'plugin'] as const;
+export type Actor = (typeof ACTORS)[number] | `ai:${string}` | `plugin:${string}`;
+
+export const COLLECT_STATES = ['pending', 'running', 'succeeded', 'failed'] as const;
+export type CollectState = (typeof COLLECT_STATES)[number];
+
+export const TRUSTED_COMMAND_KINDS = ['setup', 'check', 'test'] as const;
+export type TrustedCommandKind = (typeof TRUSTED_COMMAND_KINDS)[number];
+
+export interface TrustedCommandSpec {
+  label: string;
+  kind: TrustedCommandKind;
+  executable: string;
+  args: string[];
+  cwdRel?: string | null;
+}
+
+export interface Project {
+  id: number;
+  projectKey: string;
+  host: string;
+  owner: string;
+  repo: string;
+  displayName: string;
+  alias: string | null;
+  archived: boolean;
+  pinned: boolean;
+  lifecycleProfile?: string | null;
+  trustedCommands?: TrustedCommandSpec[];
+  metadata?: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CheckoutSummary {
+  id: number;
+  kind: CheckoutKind;
+  path: string;
+  deviceId?: string | null;
+  exists: boolean;
+  state: string;
+  defaultBranch: string | null;
+  lastFetchAt: string | null;
+  refsObservedAt: string | null;
+}
+
+export interface ProjectSummary extends Project {
+  itemTotal: number;
+  itemOpen: number;
+  itemBlocked: number;
+  checkoutCount: number;
+  checkouts: CheckoutSummary[];
+  lastFetchAt: string | null;
+  refsObservedAt: string | null;
+}
+
+export const PROJECT_RELATION_KINDS = ['dependency', 'implementation', 'workspace_package'] as const;
+export type ProjectRelationKind = (typeof PROJECT_RELATION_KINDS)[number];
+
+export interface ProjectRelation {
+  id: number;
+  sourceProjectKey: string;
+  targetProjectKey: string;
+  kind: ProjectRelationKind;
+  label: string;
+  note: string | null;
+}
+
+export interface CommitRecord {
+  sha: string;
+  subject: string;
+  branch: string | null;
+  observedAt: string;
+  projectKey: string;
+  author?: string | null;
+  authoredAt?: string | null;
+  committedAt?: string | null;
+  parents?: string[];
+  sourceId?: number;
+  association?: string;
+  checkoutId?: number;
+}
+
+export interface GitHistoryPage {
+  commits: CommitRecord[];
+  nextOffset: number | null;
+  branches: string[];
+  mode: 'local' | 'snapshot';
+  warning: string | null;
+  scope: string;
+  checkoutId?: number;
+  checkouts?: { id: number; path: string }[];
+}
+
+export interface GitCommitDetail extends CommitRecord {
+  message: string;
+  files: string[];
+  diff: string;
+  truncated: boolean;
+}
+
+export interface UniverseAttribution {
+  bugItemId: string;
+  candidateItemId: string | null;
+  candidateCommitSha: string | null;
+  level: EvidenceLevel;
+  basis: string;
+}
+
+export interface UniverseData {
+  projects: ProjectSummary[];
+  items: Item[];
+  workstreams: WorkstreamView[];
+  itemRelations: ItemRelation[];
+  relations: ProjectRelation[];
+  attributions: UniverseAttribution[];
+}
+
+export const BUG_ORIGIN_KINDS = ['independent', 'regression', 'external_report', 'monitoring'] as const;
+export type BugOriginKind = (typeof BUG_ORIGIN_KINDS)[number];
+
+export const ITEM_RELATION_KINDS = ['affects', 'depends_on', 'related_to', 'duplicate_of'] as const;
+export type ItemRelationKind = (typeof ITEM_RELATION_KINDS)[number];
+
+export interface BugOrigin {
+  kind: BugOriginKind;
+  note: string | null;
+  updatedAt: string;
+}
+
+export interface ItemRelation {
+  id: number;
+  sourceItemId: string;
+  targetItemId: string;
+  kind: ItemRelationKind;
+  blocking: boolean;
+  basis: string;
+  createdAt: string;
+}
+
+export interface ItemRelationView extends ItemRelation {
+  direction: 'outgoing' | 'incoming';
+  item: Item;
+}
+
+export interface DeliveryEntry {
+  text: string;
+  done: boolean;
+}
+
+export interface ItemProjectLink {
+  projectKey: string;
+  projectId: number;
+  note: string | null;
+  delivery: DeliveryEntry[];
+  displayName?: string;
+  alias?: string | null;
+  repoUrl?: string | null;
+  defaultBranch?: string | null;
+}
+
+export interface ItemBranchLink {
+  id: number;
+  projectKey: string | null;
+  branchName: string;
+  commitSha: string | null;
+  observedAt: string;
+  checkoutId?: number | null;
+  repoUrl?: string | null;
+  branchUrl?: string | null;
+  compareUrl?: string | null;
+  baseBranch?: string | null;
+  compareNote?: string | null;
+}
+
+export type HistoryBackendKind = 'builtin' | 'legacy' | 'plugin';
+
+export interface ItemHistoryLink {
+  id: number;
+  itemId: string;
+  backend: HistoryBackendKind;
+  harness: string;
+  sessionId: string;
+  deviceId: string;
+  projectKey: string | null;
+  historyProject: string | null;
+  sessionTitle: string | null;
+  sessionAt: string | null;
+  note: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Item {
+  projectKeys?: string[];
+  affectedItemIds?: string[];
+  blockingItemIds?: string[];
+  blockedByItemIds?: string[];
+  bugOriginKind?: BugOriginKind | null;
+  id: string;
+  kind: ItemKind;
+  title: string;
+  description: string;
+  status: ItemStatus;
+  priority: number;
+  acceptance: string | null;
+  latestProgress: string | null;
+  nextStep: string | null;
+  blockedReason: string | null;
+  impact: string | null;
+  testFocus: string | null;
+  reproductionSteps: string | null;
+  trackerType: string | null;
+  trackerKey: string | null;
+  trackerUrl: string | null;
+  metadata?: Record<string, unknown>;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EvidenceRef {
+  id: number;
+  kind: string;
+  path: string | null;
+  commitSha: string | null;
+  sourceVersion: string | null;
+  contentDigest: string | null;
+  excerpt: string | null;
+  observedAt: string;
+  state: string;
+  role: string;
+  note: string | null;
+}
+
+export const VERIFICATION_RESULTS = ['passed', 'failed', 'not_tested', 'stale'] as const;
+export type VerificationResult = (typeof VERIFICATION_RESULTS)[number];
+
+export const ATTESTATION_TIERS = ['host_attested', 'hook_attested', 'human', 'unattested'] as const;
+export type AttestationTier = (typeof ATTESTATION_TIERS)[number];
+
+export interface ItemVerificationCheck {
+  id: number;
+  checkName: string;
+  environment: string;
+  round: string;
+  result: VerificationResult;
+  attestationTier: AttestationTier;
+  commandSpec?: TrustedCommandSpec | null;
+  exitCode?: number | null;
+  runmarkSha?: string | null;
+  codeFingerprint?: string | null;
+  invalidatedReason?: string | null;
+  evidence: string | null;
+  checkedAt: string | null;
+  actor: string;
+  createdAt: string;
+  updatedAt: string;
+  applicability: 'current' | 'stale' | 'unknown';
+}
+
+export interface RevisionEntry {
+  version: number;
+  actor: string;
+  source?: string | null;
+  field: string;
+  oldValue: string | null;
+  newValue: string | null;
+  at: string;
+}
+
+export interface Attribution {
+  id: number;
+  candidateItemId: string | null;
+  candidateCommitSha: string | null;
+  level: EvidenceLevel;
+  basis: string;
+  counterEvidence: string | null;
+  missingEvidence: string | null;
+  observedAt: string;
+  projectKey?: string | null;
+}
+
+export const ROOT_CAUSE_STATES = ['draft', 'auto_verified', 'confirmed'] as const;
+export type RootCauseState = (typeof ROOT_CAUSE_STATES)[number];
+
+export interface RootCause {
+  id: number;
+  bugItemId: string;
+  projectKeys?: string[];
+  category: string;
+  mechanism: string;
+  scope: string | null;
+  avoidance: string | null;
+  verification: string | null;
+  state: RootCauseState;
+  trajectoryDigest?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type KeyFactTone = 'person' | 'domain' | 'meta' | 'link';
+
+export interface SchemaKeyFact {
+  key: string;
+  label: LocalizedText;
+  value: string;
+  url?: string | null;
+  tone?: KeyFactTone;
+  priority?: number;
+}
+
+/** Alias kept for ergonomics in domain/UI layers. */
+export type ItemKeyFact = SchemaKeyFact;
+
+export interface ItemPlainBrief {
+  itemId: string;
+  situation: string;
+  symptom: string;
+  cause: string;
+  fix: string;
+  keyFacts: SchemaKeyFact[];
+  source: 'ai' | 'fallback' | 'plugin';
+  sourceDigest: string;
+  stale: boolean;
+  model: string | null;
+  generatedAt: string;
+}
+
+export type BuiltinDocProvider =
+  | 'repo'
+  | 'github'
+  | 'gitlab'
+  | 'confluence'
+  | 'figma'
+  | 'notion'
+  | 'google_docs'
+  | 'web';
+export type ItemDocProvider = BuiltinDocProvider | (string & {});
+
+export interface ItemDocRef {
+  id: string;
+  kind: 'repo_doc' | 'external_url';
+  title: string;
+  subtitle?: string | null;
+  path?: string | null;
+  url?: string | null;
+  projectKey?: string | null;
+  sourceId?: number | null;
+  state?: string | null;
+  openable: boolean;
+  origin: 'evidence' | 'indexed' | 'mentioned';
+  provider: ItemDocProvider;
+  providerLabel?: LocalizedText;
+}
+
+export interface ItemDetectedBranch {
+  branchName: string;
+  projectKey: string | null;
+  source: 'agent_session' | 'commit' | 'mentioned';
+  commitSha?: string | null;
+  branchUrl?: string | null;
+  compareUrl?: string | null;
+  baseBranch?: string | null;
+}
+
+export interface ProjectBranchSummary {
+  branchName: string;
+  headSha: string | null;
+  isDefault: boolean;
+  itemIds: string[];
+  branchUrl: string | null;
+  compareUrl: string | null;
+  baseBranch: string | null;
+  observedAt: string | null;
+}
+
+export interface ProjectRuleBrief {
+  id: number;
+  title: string;
+  dimension: RuleDimension;
+  action: string;
+  helpedCount: number;
+}
+
+export interface ExternalOriginImage {
+  index: number;
+  url: string;
+  alt?: string;
+}
+
+export interface ExternalOriginMessage {
+  sender: string;
+  tsMs: number | null;
+  markdownText: string;
+  recalled?: boolean;
+  images?: ExternalOriginImage[];
+}
+
+/**
+ * Schema-driven external origin thread rendered by `<ItemExternalOrigins />` without custom React builds.
+ */
+export interface ExternalOriginThread {
+  providerId: string;
+  badgeLabel: LocalizedText;
+  title: string;
+  subtitle?: LocalizedText;
+  sourceKind: 'live' | 'snapshot';
+  inboxEventId?: string;
+  externalUrl?: string;
+  copyHeader?: string;
+  messages: ExternalOriginMessage[];
+}
+
+export interface ExternalTrackerLink {
+  trackerId: string;
+  label: LocalizedText;
+  key: string;
+  url: string | null;
+}
+
+export interface ItemWorkdir {
+  projectKey: string;
+  path: string;
+  branch: string | null;
+  deviceId: string | null;
+  exists: boolean;
+}
+
+export interface ItemDetail extends Item {
+  projects: ItemProjectLink[];
+  branches: ItemBranchLink[];
+  workdir?: ItemWorkdir | null;
+  plainBrief?: ItemPlainBrief | null;
+  trackerBaseUrl?: string | null;
+  trackerLinks?: ExternalTrackerLink[];
+  linkedDocs?: ItemDocRef[];
+  detectedBranches?: ItemDetectedBranch[];
+  externalOrigins?: ExternalOriginThread[];
+  historyLinks: ItemHistoryLink[];
+  evidence: EvidenceRef[];
+  revisions: RevisionEntry[];
+  attributions: Attribution[];
+  rootCauses: RootCause[];
+  itemRelations: ItemRelationView[];
+  bugOrigin: BugOrigin | null;
+  verificationChecks?: ItemVerificationCheck[];
+  unverified: boolean;
+  relatedItems?: Item[];
+  commits?: CommitRecord[];
+}
+
+export const RULE_DIMENSIONS = ['inv', 'dom'] as const;
+export type RuleDimension = (typeof RULE_DIMENSIONS)[number];
+
+export const RULE_CONFIDENCES = ['high', 'medium', 'low'] as const;
+export type RuleConfidence = (typeof RULE_CONFIDENCES)[number];
+
+export interface RuleCodeRef {
+  projectKey?: string;
+  path: string;
+  line: number;
+  fileDigest: string;
+}
+
+export interface Rule {
+  id: number;
+  projectKey?: string | null;
+  dimension?: RuleDimension;
+  title: string;
+  cue?: string;
+  cueGlobs?: string[];
+  codeRefs?: RuleCodeRef[];
+  mechanism: string;
+  scope: string | null;
+  action: string;
+  confidence?: RuleConfidence;
+  status: RuleStatus;
+  supersededBy: number | null;
+  sourceBugs: string[];
+  projectKeys?: string[];
+  evidence: string | null;
+  confirmedBy: string | null;
+  confirmedAt: string | null;
+  injectedCount?: number;
+  helpedCount?: number;
+  hurtCount?: number;
+  falseTriggerCount?: number;
+  inScopeNoEffectCount?: number;
+  confoundedCount?: number;
+  lastInjectedAt?: string | null;
+  lastHelpedAt?: string | null;
+  negativeFingerprint?: string | null;
+  retiredReason?: string | null;
+  utilityScore?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ActivityGroup {
+  id: number;
+  projectKey: string | null;
+  checkoutPath: string;
+  branchName: string;
+  windowStart: string;
+  windowEnd: string;
+  commitCount: number;
+  headSha: string | null;
+  subjects: string[];
+  files: string[];
+  state: 'open' | 'linked' | 'created' | 'ignored';
+  itemId: string | null;
+  ignoreReason: string | null;
+  updatedAt: string;
+}
+
+export interface SearchHit {
+  type: 'item' | 'source' | 'project';
+  id: string;
+  title: string;
+  snippet: string | null;
+  reason: string;
+  status: string | null;
+  projects: string[];
+  freshness: string | null;
+  itemIds?: string[];
+  openableDoc?: boolean;
+}
+
+export interface WorkbenchGroup {
+  doing: Item[];
+  blocked: Item[];
+  recentDone: Item[];
+  counts: Record<ItemStatus, number>;
+  pending: {
+    activities: number;
+    candidateRules: number;
+    failedSummaries: number;
+    failedCollects: number;
+  };
+  freshness: {
+    lastIndexAt: string | null;
+    refsObservedAt: string | null;
+    note: string;
+  };
+}
+
+// ============================================================================
+// Agent Sessions, Worktrees, Trajectory Harvest & Self-Evolution Contracts
+// ============================================================================
+
+export const AGENT_SESSION_ROLES = ['main', 'forensic', 'review', 'helper'] as const;
+export type AgentSessionRole = (typeof AGENT_SESSION_ROLES)[number];
+
+export const AGENT_SESSION_ORIGINS = [
+  'navmark_manual',
+  'navmark_auto',
+  'hook_passive',
+  'mcp_passive',
+  'external',
+] as const;
+export type AgentSessionOrigin = (typeof AGENT_SESSION_ORIGINS)[number];
+
+export interface AgentSessionRecord {
+  sessionId: string;
+  parentSessionId: string | null;
+  sessionRole: AgentSessionRole;
+  runtimePlugin: string;
+  origin: AgentSessionOrigin;
+  projectKey: string | null;
+  cwd: string;
+  worktreePath: string | null;
+  branch: string | null;
+  itemId: string | null;
+  inboxEventRef: string | null;
+  title: string;
+  status: string;
+  provider: string | null;
+  model: string | null;
+  link: string | null;
+  settled: boolean;
+  archiveBlocked: boolean;
+  ephemeralReadonly: boolean;
+  turnCount: number;
+  pendingRequestCount: number;
+  lastUserMessage: string | null;
+  lastAssistantMessage: string | null;
+  changedFiles: string[];
+  preRunmark: WorkspaceRunmark | null;
+  runContextDir: string | null;
+  harvestedUpdatedAt: string | null;
+  externalCreatedAt: string | null;
+  externalUpdatedAt: string | null;
+  lastSyncedAt: string;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const MANAGED_WORKTREE_STATUSES = [
+  'active',
+  'ready_cleanup',
+  'stale_dirty',
+  'cleaned',
+  'missing',
+] as const;
+export type ManagedWorktreeStatus = (typeof MANAGED_WORKTREE_STATUSES)[number];
+
+export interface ManagedWorktreeRecord {
+  id: number;
+  projectKey: string;
+  repoRoot: string;
+  worktreePath: string;
+  branch: string | null;
+  baseBranch: string | null;
+  sessionId: string | null;
+  itemId: string | null;
+  managedBy: string;
+  status: ManagedWorktreeStatus;
+  dirtyCount: number;
+  dirtyFiles: string[];
+  lastCheckedAt: string | null;
+  cleanedAt: string | null;
+  cleanReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const REVIEW_VERDICTS = ['pass', 'conditional', 'block', 'skipped_fallback'] as const;
+export type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
+
+export const HUMAN_OUTCOMES = [
+  'pending',
+  'accepted',
+  'reworked',
+  'rolled_back',
+  'abandoned',
+] as const;
+export type HumanOutcome = (typeof HUMAN_OUTCOMES)[number];
+
+export const HARVEST_SOURCES = [
+  'structured_schema',
+  'mcp_callback',
+  'hook_events',
+  'fenced_legacy',
+  'deterministic',
+] as const;
+export type HarvestSource = (typeof HARVEST_SOURCES)[number];
+
+export interface ForensicBriefPayload {
+  hypothesis: string;
+  keyEvidence: string[];
+  suspectFiles: string[];
+  logSources: string[];
+}
+
+export interface ReviewFindingEntry {
+  severity: 'must_fix' | 'should_fix' | 'nit';
+  file?: string | null;
+  summary: string;
+  fixedInRework?: boolean;
+}
+
+export interface HarvestedCommandRun {
+  cmd: string;
+  matchedContract: TrustedCommandKind | null;
+  outputExcerpt?: string | null;
+  corroborated: boolean;
+  passed: boolean | null;
+  exitCode?: number | null;
+}
+
+export interface TrajectoryDetour {
+  kind: 'failed_cmd' | 'wrong_hypothesis' | 'review_block' | 'pre_dirty_violation';
+  detail: string;
+  file?: string | null;
+}
+
+export interface WorkspaceRunmark {
+  headSha: string | null;
+  branch: string | null;
+  dirtyFileHashes: Record<string, string>;
+  inputsFingerprint?: string | null;
+  codeFingerprint?: string | null;
+  capturedAt: string;
+}
+
+export interface RunmarkStalenessExplanation {
+  status: 'fresh' | 'stale' | 'incomplete';
+  whyStale: string | null;
+  changedReasons?: string[];
+}
+
+export interface SessionHarvest {
+  sessionId: string;
+  itemId: string | null;
+  projectKey: string | null;
+  runContextDir: string | null;
+  injectedTopicIds: number[];
+  forensicSessionId: string | null;
+  forensicBrief: ForensicBriefPayload | null;
+  reviewSessionId: string | null;
+  reviewVerdict: ReviewVerdict | null;
+  reviewFindings: ReviewFindingEntry[];
+  reworkCommitsCount: number;
+  commandsRan: HarvestedCommandRun[];
+  detours: TrajectoryDetour[];
+  commitShas: string[];
+  finalChangedFiles: string[];
+  postRunmark: WorkspaceRunmark | null;
+  humanOutcome: HumanOutcome;
+  harvestSource: HarvestSource;
+  distilledDigest: string;
+  distilledAt: string | null;
+  externalUpdatedAt: string | null;
+  metadata?: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const RULE_MOUNT_TIERS = ['inline', 'on_demand_read'] as const;
+export type RuleMountTier = (typeof RULE_MOUNT_TIERS)[number];
+
+export const RULE_EVALUATION_VERDICTS = [
+  'pending',
+  'helped',
+  'hurt',
+  'no_effect',
+  'confounded',
+] as const;
+export type RuleEvaluationVerdict = (typeof RULE_EVALUATION_VERDICTS)[number];
+
+export interface RuleEvaluation {
+  id: number;
+  ruleId: number;
+  ruleTitle?: string;
+  ruleCue?: string;
+  ruleAction?: string;
+  ruleDimension?: RuleDimension;
+  sessionId: string;
+  itemId: string | null;
+  mountTier: RuleMountTier;
+  cueScore: number;
+  actuallyRead: boolean;
+  verdict: RuleEvaluationVerdict;
+  evidence: string | null;
+  evaluatedAt: string | null;
+  createdAt: string;
+}
+
+export const NEGATIVE_SAMPLE_MODULES = [
+  'inbox',
+  'board_lifecycle',
+  'board_workstream',
+  'experience',
+  'knowledge',
+  'agent_execution',
+] as const;
+export type NegativeSampleModule = (typeof NEGATIVE_SAMPLE_MODULES)[number];
+
+export const NEGATIVE_SAMPLE_SOURCE_KINDS = [
+  'step_undo',
+  'manual_status_rollback',
+  'manual_inbox_override',
+  'rule_retire',
+  'workstream_ungroup',
+  'session_rollback',
+  'review_block',
+  'topic_thumbs_down',
+] as const;
+export type NegativeSampleSourceKind = (typeof NEGATIVE_SAMPLE_SOURCE_KINDS)[number];
+
+export interface NegativeSample {
+  id: number;
+  module: NegativeSampleModule;
+  projectKey: string | null;
+  sourceKind: NegativeSampleSourceKind;
+  sourceRef: string;
+  targetKind: string;
+  targetId: string;
+  aiWrongAction: string;
+  humanRightAction: string;
+  featureSignature: string;
+  signalDigest: string | null;
+  contextSnapshot: Record<string, unknown>;
+  counterExample: string;
+  userTag: string | null;
+  active: boolean;
+  hitCount: number;
+  consolidatedNoteId: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ============================================================================
+// Workstreams, Lifecycle Proposals & Generic Inbox
+// ============================================================================
+
+export type WorkstreamGroupingBasis = 'branch' | 'agent_session' | 'ai_semantic' | 'manual';
+export type LifecycleProposalState = 'pending' | 'applied' | 'dismissed' | 'auto_applied';
+
+export interface WorkstreamMemberView {
+  itemId: string;
+  role: 'primary' | 'member';
+  addedReason: string | null;
+  title: string;
+  kind: ItemKind;
+  status: ItemStatus;
+  blockedReason: string | null;
+  latestProgress: string | null;
+  updatedAt: string;
+}
+
+export interface WorkstreamView {
+  id: string;
+  title: string;
+  projectKey: string | null;
+  branchName: string | null;
+  agentSessionId: string | null;
+  groupingBasis: WorkstreamGroupingBasis;
+  status: 'active' | 'released' | 'archived';
+  summary: string | null;
+  members: WorkstreamMemberView[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AutomationEvidence {
+  label: string;
+  detail: string;
+  ref?: string;
+}
+
+export interface LifecycleProposalView {
+  id: number;
+  itemId: string;
+  itemTitle: string;
+  itemKind: ItemKind;
+  currentStatus: ItemStatus;
+  proposedStatus: ItemStatus;
+  confidence: 'high' | 'medium' | 'low';
+  reason: string;
+  evidence: AutomationEvidence[];
+  signalSources: string[];
+  state: LifecycleProposalState;
+  runId: string | null;
+  stepId: number | null;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export const INBOX_CHANNEL_TYPES = [
+  'issue',
+  'pr',
+  'group_chat',
+  'direct_chat',
+  'webhook',
+  'alert',
+] as const;
+export type InboxChannelType = (typeof INBOX_CHANNEL_TYPES)[number];
+
+export const INBOX_EVENT_KINDS = [
+  'bug',
+  'requirement',
+  'question',
+  'progress',
+  'noise',
+] as const;
+export type InboxEventKind = (typeof INBOX_EVENT_KINDS)[number];
+
+export const INBOX_HANDLING_STATUSES = ['pending', 'processed', 'ignored'] as const;
+export type InboxHandlingStatus = (typeof INBOX_HANDLING_STATUSES)[number];
+
+export interface InboxEventRecord {
+  id: string;
+  sourcePlugin: string;
+  externalEventId: string;
+  channelId: string | null;
+  channelType: InboxChannelType;
+  channelName: string;
+  sender: string;
+  title: string;
+  kind: InboxEventKind;
+  handlingStatus: InboxHandlingStatus;
+  handlingSource: string | null;
+  handlingReason: string | null;
+  trackerKey: string | null;
+  trackerUrl: string | null;
+  firstTsMs: number;
+  lastTsMs: number;
+  messageCount: number;
+  inputFingerprint: string;
+  linkedItemId: string | null;
+  duplicateItemId: string | null;
+  dispatchedSessionId: string | null;
+  payload: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InboxSignalRecord {
+  id: number;
+  sourcePlugin: string;
+  signalId: string;
+  channelId: string;
+  channelType: string;
+  channelName: string;
+  sender: string;
+  isSelf: boolean;
+  tsMs: number;
+  contentText: string;
+  metadata: Record<string, unknown>;
+}
+
+// ============================================================================
+// Runtime Quotas, Token Ledgers, Evolution Scorecard & History Engine
+// ============================================================================
+
+export interface RuntimeQuotaSummary {
+  runtimeId?: string;
+  activeSessions: number;
+  maxSessions: number | null;
+  archivableIdleSessions: number;
+}
+
+export interface WorktreeQuotaSummary {
+  activeManagedWorktrees: number;
+  maxGlobalWorktrees: number;
+  maxPerRepoWorktrees: number;
+  staleDirtyWorktrees: number;
+}
+
+export interface CombinedQuotaSummary {
+  runtime: RuntimeQuotaSummary | null;
+  worktrees: WorktreeQuotaSummary;
+}
+
+export interface DualTokenSummary {
+  brain: {
+    todayUsed: number;
+    dailyLimit: number;
+    pct: number | null;
+    circuitBroken: boolean;
+  };
+  agentRuntime: {
+    todayUsed: number;
+    dailyAutoLimit: number;
+    pct: number | null;
+    estimated: boolean;
+    autoCircuitBroken: boolean;
+  };
+}
+
+export interface EvolutionPulseStepSummary {
+  id: number;
+  module: string;
+  action: string;
+  targetKind: string | null;
+  targetId: string | null;
+  title: string;
+  reason: string | null;
+  canUndo: boolean;
+  undoneAt: string | null;
+  createdAt: string;
+}
+
+export interface EvolutionPulse24h {
+  windowHours: number;
+  autoInboxResolved: number;
+  autoLifecycleMoved: number;
+  rulesGuardedSessions: number;
+  rulesAutoActivated: number;
+  rulesAutoRetired: number;
+  selfHealFixed: number;
+  negativeSamplesLearned: number;
+  recentUndoableSteps: EvolutionPulseStepSummary[];
+}
+
+export interface EvolutionScorecard {
+  windowDays: number;
+  triage: {
+    decided: number;
+    overriddenOrUndone: number;
+    precisionRate: number | null;
+  };
+  lifecycle: {
+    autoMoved: number;
+    misjudgedOrUndone: number;
+    businessReworkBounces: number;
+    precisionRate: number | null;
+  };
+  rules: {
+    activeCount: number;
+    retiredCount: number;
+    inlineEvaluations: number;
+    onDemandReads: number;
+    helpedCount: number;
+    hurtCount: number;
+    autoRetiredCount: number;
+    autoNarrowedCueCount: number;
+    inlineBudgetMaxChars: number;
+  };
+  execution: {
+    harvestedSessions: number;
+    firstPassReviewCount: number;
+    reworkedCount: number;
+    rolledBackCount: number;
+    firstPassRate: number | null;
+  };
+  knowledgeAndHeal: {
+    totalTopics: number;
+    freshVerifiedTopics: number;
+    staleOrDirtyFeedbackTopics: number;
+    emptyQueryRate: number;
+    selfHealAutoFixed: number;
+    selfHealEscalated: number;
+    cognitiveDriftAlerts: number;
+  };
+  negativeSamples: {
+    activeCount: number;
+    totalHitsBlocked: number;
+    consolidatedPolicies: number;
+  };
+}
+
+export interface HistorySessionRef {
+  id: string;
+  harness: string;
+  projectKey: string | null;
+  project: string;
+  gitBranch?: string | null;
+  title: string;
+  started: string | null;
+  updated: string | null;
+  source: string | null;
+  words: number | null;
+  messagesCount?: number;
+  commandsCount?: number;
+}
+
+export interface HistorySearchHit {
+  session: HistorySessionRef;
+  title: string;
+  count: number;
+  snippets: string[];
+  score: number | null;
+  tier: string;
+  messagesTotal: number | null;
+  messagesCapped: boolean;
+}
+
+export interface HistorySearchResult {
+  query: string;
+  backend: 'builtin';
+  scope: 'local_device';
+  trust: 'untrusted_history';
+  tier: string;
+  total: number;
+  capped: boolean;
+  indexObservedAt: string | null;
+  backfillPendingCount?: number;
+  hits: HistorySearchHit[];
+  reviewSuppressed: number;
+  warnings: string[];
+}
+
+export interface HistoryMessage {
+  ordinal?: number;
+  role: string;
+  kind?: 'message' | 'command' | 'error_fix';
+  text: string;
+  command?: string | null;
+  exitCode?: number | null;
+  time: string | null;
+  truncated: boolean;
+}
+
+export interface HistoryReadResult {
+  backend: 'builtin';
+  scope: 'local_device';
+  trust: 'untrusted_history';
+  session: HistorySessionRef;
+  messages: HistoryMessage[];
+  window: {
+    offset: number;
+    limit: number;
+    total: number;
+    returned: number;
+    hasMore: boolean;
+  };
+  likelyReviewReplay: boolean;
+  indexObservedAt: string | null;
+  warnings: string[];
+}
+
+export type HistoryInsightMode = 'wip' | 'how' | 'fix' | 'blame';
+
+export interface HistoryInsightResult {
+  mode: HistoryInsightMode;
+  query: string | null;
+  backend: 'builtin';
+  scope: 'current_directory' | 'explicit_project';
+  trust: 'untrusted_history';
+  data: unknown;
+  truncated: boolean;
+  indexObservedAt: string | null;
+  warnings: string[];
+}
+
+export interface HistoryRefreshResult {
+  backend: 'builtin';
+  scope: 'local_device';
+  status: 'succeeded' | 'partial';
+  filesDiscovered: number;
+  filesUpdated: number;
+  filesSkipped: number;
+  sessionsIndexed: number;
+  completedAt: string;
+  warnings: string[];
+}

@@ -1,0 +1,9 @@
+node_modules/
+dist/
+web/dist/
+data/
+exports/
+coverage/
+*.log
+.DS_Store
+.navmark/

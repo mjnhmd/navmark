@@ -1,0 +1,376 @@
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { openDb, openHistoryDb, type Db } from '../../src/db/index.js';
+import { getAgentSession, listAgentSessions } from '../../src/domain/agentSessions.js';
+import { registerDeterministicRule } from '../../src/domain/experienceDistill.js';
+import { graphItemDetail } from '../../src/domain/graph.js';
+import { createItem } from '../../src/domain/items.js';
+import { addProjectByRemote, setProjectTrustedCommands } from '../../src/domain/projects.js';
+import { listRuleEvaluationsForSession } from '../../src/domain/ruleAttribution.js';
+import {
+  NAVMARK_MCP_TOOLS,
+  NavmarkMcpServer,
+  startStdioMcpServer,
+} from '../../src/mcp/index.js';
+
+function initTestGitRepo(repoDir: string, files: Record<string, string>): void {
+  mkdirSync(repoDir, { recursive: true });
+  for (const [rel, content] of Object.entries(files)) {
+    const full = join(repoDir, rel);
+    mkdirSync(join(full, '..'), { recursive: true });
+    writeFileSync(full, content, 'utf8');
+  }
+  const git = (args: string[]) => {
+    const res = spawnSync('git', args, { cwd: repoDir, encoding: 'utf8' });
+    if (res.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${res.stderr}`);
+  };
+  git(['init', '-b', 'main']);
+  git(['config', 'user.email', 'dev@example.org']);
+  git(['config', 'user.name', 'Test Developer']);
+  git(['remote', 'add', 'origin', 'https://github.com/acme-oss/mcp-repo.git']);
+  git(['add', '.']);
+  git(['commit', '-m', 'chore: init mcp repo']);
+}
+
+function registerCheckoutRow(db: Db, projectId: number, repoPath: string): void {
+  const now = '2026-12-16T00:00:00.000Z';
+  db.prepare(
+    `INSERT INTO checkout (project_id, kind, path, state, observed_at, created_at, updated_at)
+     VALUES (?, 'clone', ?, 'ok', ?, ?, ?)`,
+  ).run(projectId, realpathSync(repoPath), now, now, now);
+}
+
+describe('Zero-Prompt MCP Server (6 Token-Budgeted Tools, Resources, Stdio Framing & Observation Windows)', () => {
+  let tempDir = '';
+  let navHome = '';
+  let agentHome = '';
+  let db: Db;
+  let historyDb: Db;
+  let prevHome: string | undefined;
+  let prevAgentHome: string | undefined;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'navmark-mcp-test-'));
+    navHome = join(tempDir, 'navmark-home');
+    agentHome = join(tempDir, 'agent-home');
+    mkdirSync(navHome, { recursive: true });
+    mkdirSync(agentHome, { recursive: true });
+    prevHome = process.env.NAVMARK_HOME;
+    prevAgentHome = process.env.NAVMARK_AGENT_HOME;
+    process.env.NAVMARK_HOME = navHome;
+    process.env.NAVMARK_AGENT_HOME = agentHome;
+    db = openDb(join(navHome, 'navmark.db'));
+    historyDb = openHistoryDb(join(navHome, 'history.db'));
+  });
+
+  afterEach(() => {
+    historyDb.close();
+    db.close();
+    if (prevHome === undefined) delete process.env.NAVMARK_HOME;
+    else process.env.NAVMARK_HOME = prevHome;
+    if (prevAgentHome === undefined) delete process.env.NAVMARK_AGENT_HOME;
+    else process.env.NAVMARK_AGENT_HOME = prevAgentHome;
+    if (tempDir && existsSync(tempDir)) {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  async function callToolJson(
+    server: NavmarkMcpServer,
+    id: number,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const resp = await server.handleMessage({
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    });
+    expect(resp?.error).toBeUndefined();
+    const result = resp?.result as {
+      isError?: boolean;
+      content: Array<{ type: string; text: string }>;
+    };
+    expect(result.isError).not.toBe(true);
+    return JSON.parse(result.content[0]!.text) as Record<string, unknown>;
+  }
+
+  it('exposes exact 6 high-signal tools under <1,800 token schema budget and stays dormant until first tool call', async () => {
+    expect(NAVMARK_MCP_TOOLS.map((t) => t.name)).toEqual([
+      'navmark_context',
+      'navmark_drilldown',
+      'navmark_item_claim',
+      'navmark_item_checkpoint',
+      'navmark_verify_run',
+      'navmark_feedback',
+    ]);
+    const serializedTools = JSON.stringify(NAVMARK_MCP_TOOLS);
+    const estimatedSchemaTokens = Math.ceil(serializedTools.length / 4);
+    expect(estimatedSchemaTokens).toBeLessThan(1800);
+
+    const repoDir = join(tempDir, 'repos', 'mcp-repo');
+    initTestGitRepo(repoDir, { 'src/app.ts': 'export const v = 1;\n' });
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/mcp-repo.git');
+    registerCheckoutRow(db, project.id, repoDir);
+
+    const server = new NavmarkMcpServer({
+      db,
+      historyDb,
+      cwd: repoDir,
+      navmarkHome: navHome,
+      userHome: agentHome,
+      idleLeaseMs: 40,
+    });
+    server.start();
+
+    // Dormant on boot: 0 sessions even if user makes commits in terminal without calling NavMark tools
+    expect(server.windowManager.getActiveWindow()).toBeNull();
+    expect(listAgentSessions(db)).toHaveLength(0);
+
+    writeFileSync(join(repoDir, 'src/app.ts'), 'export const v = 2;\n', 'utf8');
+    spawnSync('git', ['commit', '-am', 'feat: user manual commit while MCP dormant'], {
+      cwd: repoDir,
+    });
+    expect(listAgentSessions(db)).toHaveLength(0);
+
+    // First tool call opens Window #1 lazily
+    await callToolJson(server, 1, 'navmark_context', { query: 'app version' });
+    const win1 = server.windowManager.getActiveWindow();
+    expect(win1).not.toBeNull();
+
+    // Cutover 1: Idle lease expiration rotates to Window #2
+    await new Promise((r) => setTimeout(r, 60));
+    await callToolJson(server, 2, 'navmark_context', { query: 'app version after idle' });
+    const win2 = server.windowManager.getActiveWindow();
+    expect(win2?.sessionId).not.toBe(win1?.sessionId);
+    expect(getAgentSession(db, win1!.sessionId)?.settled).toBe(true);
+
+    // Cutover 2: Git branch switch rotates to Window #3
+    spawnSync('git', ['checkout', '-b', 'feat/branch-cutover'], { cwd: repoDir });
+    await callToolJson(server, 3, 'navmark_context', { query: 'app on new branch' });
+    const win3 = server.windowManager.getActiveWindow();
+    expect(win3?.sessionId).not.toBe(win2?.sessionId);
+    expect(win3?.branch).toBe('feat/branch-cutover');
+    expect(getAgentSession(db, win2!.sessionId)?.settled).toBe(true);
+
+    await server.close();
+  });
+
+  it('executes all 6 MCP tools + 4 resources end-to-end with deterministic on_demand_read attribution and host_attested verification', async () => {
+    const repoDir = join(tempDir, 'repos', 'mcp-repo');
+    initTestGitRepo(repoDir, {
+      'src/billing.ts': 'export function charge(cents: number) { return cents; }\n',
+      'scripts/billing-check.mjs': 'console.log("Test Files 1 passed");\n',
+    });
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/mcp-repo.git');
+    registerCheckoutRow(db, project.id, repoDir);
+
+    setProjectTrustedCommands(
+      db,
+      project.projectKey,
+      [
+        {
+          label: 'Billing Check',
+          kind: 'test',
+          executable: 'node',
+          args: ['scripts/billing-check.mjs'],
+        },
+      ],
+      { actor: 'human' },
+    );
+
+    const lowCueRule = registerDeterministicRule(db, {
+      projectKey: project.projectKey,
+      dimension: 'dom',
+      title: 'Validate S3 presigned upload clock skew',
+      cue: 's3 storage presigned upload',
+      cueGlobs: ['src/storageUpload.ts'],
+      mechanism: 'Clock skew above 15m invalidates presigned object URLs.',
+      action: 'Always pass X-Idempotency-Key and verify server UTC clock before presign.',
+      status: 'active',
+    });
+
+    const server = new NavmarkMcpServer({
+      db,
+      historyDb,
+      cwd: repoDir,
+      navmarkHome: navHome,
+      userHome: agentHome,
+    });
+    server.start();
+
+    // 1. navmark_item_claim (create_if_no_dup + deduplication check)
+    const claim1 = await callToolJson(server, 10, 'navmark_item_claim', {
+      mode: 'create_if_no_dup',
+      kind: 'bug',
+      title: 'Prevent duplicate billing charges on network retry',
+      description: 'Ensure billing charges stay idempotent across retries.',
+    });
+    expect(claim1.created).toBe(true);
+    const itemId = String(claim1.itemId);
+
+    const claimDup = await callToolJson(server, 11, 'navmark_item_claim', {
+      mode: 'create_if_no_dup',
+      kind: 'bug',
+      title: 'Prevent duplicate billing charges on network retry',
+    });
+    expect(claimDup.claimed).toBe(false);
+    expect(claimDup.created).toBe(false);
+    expect(claimDup.requiresConfirmation).toBe(true);
+    expect((claimDup.dedupCandidates as Array<{ itemId: string }>)[0]?.itemId).toBe(itemId);
+
+    // Claiming a second distinct item triggers Cutover 3 (item rotation)
+    const otherItem = createItem(db, {
+      kind: 'requirement',
+      title: 'Export monthly invoice CSV',
+      projects: [project.projectKey],
+      actor: 'human',
+    }).item;
+    const winBeforeSwitch = server.windowManager.getActiveWindow()!.sessionId;
+    await callToolJson(server, 12, 'navmark_item_claim', {
+      mode: 'bind_existing',
+      itemId: otherItem.id,
+    });
+    const winAfterSwitch = server.windowManager.getActiveWindow()!.sessionId;
+    expect(winAfterSwitch).not.toBe(winBeforeSwitch);
+
+    // Switch back to our bug item
+    await callToolJson(server, 13, 'navmark_item_claim', {
+      mode: 'bind_existing',
+      itemId,
+    });
+    const activeSessionId = server.windowManager.getActiveWindow()!.sessionId;
+
+    // 2. navmark_context enforces maxChars budget
+    const ctxPayload = await callToolJson(server, 14, 'navmark_context', {
+      query: 'billing charges',
+      itemId,
+      maxChars: 4200,
+    });
+    expect(JSON.stringify(ctxPayload).length).toBeLessThanOrEqual(4500);
+    expect((ctxPayload.handoff as { itemId: string }).itemId).toBe(itemId);
+
+    // 3. navmark_drilldown on `rule:<id>` deterministically records `on_demand_read` (`actuallyRead = true`)
+    const drillRule = await callToolJson(server, 15, 'navmark_drilldown', {
+      ref: `rule:${lowCueRule.id}`,
+    });
+    expect(String(drillRule.markdown)).toContain('X-Idempotency-Key');
+    const ruleEvals = listRuleEvaluationsForSession(db, activeSessionId);
+    expect(
+      ruleEvals.some(
+        (e) =>
+          e.ruleId === lowCueRule.id &&
+          e.mountTier === 'on_demand_read' &&
+          e.actuallyRead === true,
+      ),
+    ).toBe(true);
+
+    // 4. navmark_verify_run executes trusted command directly on Host (`shell: false` -> `host_attested`)
+    const verifyPayload = await callToolJson(server, 16, 'navmark_verify_run', {
+      itemId,
+      kinds: ['test'],
+    });
+    expect(verifyPayload.allPassed).toBe(true);
+    const checks = graphItemDetail(db, itemId).verificationChecks ?? [];
+    expect(checks).toHaveLength(1);
+    expect(checks[0]?.attestationTier).toBe('host_attested');
+    expect(checks[0]?.result).toBe('passed');
+
+    // 5. navmark_item_checkpoint updates item status, root cause, and auto-captures Git Runmark
+    writeFileSync(
+      join(repoDir, 'src/billing.ts'),
+      'export function charge(cents: number, key: string) { return key ? cents : 0; }\n',
+      'utf8',
+    );
+    const ckpt = await callToolJson(server, 17, 'navmark_item_checkpoint', {
+      itemId,
+      status: 'pending_test',
+      progress: 'Added idempotency key parameter to charge() and verified billing check.',
+      nextStep: 'Deploy to staging.',
+      rootCause: {
+        category: 'idempotency',
+        mechanism: 'Missing idempotency key caused duplicate POST retries.',
+        verification: 'Billing Check passed via host_attested runner.',
+        state: 'confirmed',
+      },
+    });
+    expect(ckpt.status).toBe('pending_test');
+    expect((ckpt.runmark as { dirtyFiles: string[] }).dirtyFiles).toContain(
+      'src/billing.ts',
+    );
+    expect(graphItemDetail(db, itemId).rootCauses).toHaveLength(1);
+
+    // 6. navmark_feedback records rule & detour signals
+    const fb = await callToolJson(server, 18, 'navmark_feedback', {
+      targetRef: `rule:${lowCueRule.id}`,
+      signal: 'rule_helped',
+      note: 'Prevented missing idempotency header during billing refactor.',
+    });
+    expect(fb.recorded).toBe(true);
+
+    // 7. MCP Resources (`navmark://workspace/current`, `navmark://items/<id>`, `navmark://rules/<projectKey>`)
+    const wsRes = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 19,
+      method: 'resources/read',
+      params: { uri: 'navmark://workspace/current' },
+    });
+    expect(wsRes?.error).toBeUndefined();
+
+    const rulesRes = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 20,
+      method: 'resources/read',
+      params: { uri: `navmark://rules/${encodeURIComponent(project.projectKey)}` },
+    });
+    expect(JSON.stringify(rulesRes?.result)).toContain(`RULE-${lowCueRule.id}`);
+
+    await server.close();
+  });
+
+  it('supports both NDJSON and Content-Length framing over stdio streams', async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let collected = '';
+    output.setEncoding('utf8');
+    output.on('data', (chunk: string) => {
+      collected += chunk;
+    });
+
+    const serverPromise = startStdioMcpServer({
+      db,
+      historyDb,
+      cwd: tempDir,
+      navmarkHome: navHome,
+      userHome: agentHome,
+      input,
+      output,
+    });
+
+    const initMsg = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2024-11-05' },
+    });
+    input.write(`Content-Length: ${Buffer.byteLength(initMsg, 'utf8')}\r\n\r\n${initMsg}`);
+    input.end();
+
+    await serverPromise;
+    expect(collected).toContain('Content-Length:');
+    expect(collected).toContain('"name":"navmark"');
+  });
+});

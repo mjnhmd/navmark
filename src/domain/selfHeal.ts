@@ -1,0 +1,518 @@
+/**
+ * Self-Healing Patrol (`runSelfHealPatrol`, `getLastSelfHealReport`).
+ *
+ * Tier 1 (0-Token deterministic repairs):
+ * - SQLite `PRAGMA quick_check` integrity verification
+ * - Expired `summary_job`, `doc_digest`, `automation_run`, and `scheduler_state` lease recovery
+ * - Missing / out-of-sync `item_fts` row repair
+ * - Stale `collect_status` cleanup for removed local directories
+ * - `agent_session.project_key` reconciliation against registered `checkout` paths
+ * - Darwinian rule lifecycle (`enforceRuleDarwinism`) & noisy automation log compaction
+ *
+ * Tier 2 (Escalation with 24h cooldown):
+ * - Persistent integrity or repeated failure clusters emit a deduplicated `tuning_note`.
+ */
+
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { resolve, sep } from 'node:path';
+
+import { readMeta, withTx, writeMeta, type Db } from '../db/index.js';
+import { recoverRunningSummaryJobs } from '../indexer/summarize.js';
+import {
+  compactNoisyAutomationLogs,
+  createTuningNote,
+  finishAutomationRun,
+  recordAutomationStep,
+  recoverStaleAutomationRuns,
+  startAutomationRun,
+} from './automationAudit.js';
+import { recoverRunningDocDigests } from './docDigest.js';
+import { refreshHistory, type HistoryRefreshResult } from './history.js';
+import { redactText } from './projectKey.js';
+import { enforceRuleDarwinism } from './ruleAttribution.js';
+
+export type SelfHealTrigger = 'schedule' | 'maintenance' | 'manual' | 'startup';
+export type SelfHealIssueSeverity = 'info' | 'warning' | 'critical';
+export type SelfHealIssueAction =
+  | 'auto_fixed'
+  | 'escalated_cooldown'
+  | 'escalated_fallback_note'
+  | 'detected_only';
+
+export interface SelfHealIssueReport {
+  code: string;
+  tier: 1 | 2;
+  severity: SelfHealIssueSeverity;
+  title: string;
+  detail: string;
+  action: SelfHealIssueAction;
+  fixedCount?: number;
+  signature?: string;
+  noteId?: number | null;
+}
+
+export interface SelfHealReport {
+  runId: string;
+  trigger: SelfHealTrigger;
+  startedAt: string;
+  finishedAt: string;
+  status: 'healthy' | 'repaired' | 'escalated' | 'partial';
+  summary: string;
+  detectedCount: number;
+  autoFixedCount: number;
+  escalatedCount: number;
+  cooldownSkippedCount: number;
+  issues: SelfHealIssueReport[];
+}
+
+export interface SelfHealEffects {
+  now?: () => Date;
+  exists?: (path: string) => boolean;
+  refreshHistory?: () => Promise<HistoryRefreshResult>;
+}
+
+export interface SelfHealOptions {
+  trigger?: SelfHealTrigger;
+  allowEscalate?: boolean;
+  escalateCooldownMs?: number;
+  dryRun?: boolean;
+  refreshLocalHistory?: boolean;
+}
+
+const META_LAST_REPORT = 'self_heal_last_report_json';
+const META_ESCALATION_HISTORY = 'self_heal_escalation_history_json';
+const DEFAULT_ESCALATE_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const STALE_LOCK_TTL_MS = 2 * 60 * 60 * 1000;
+
+interface CooldownRecord {
+  signature: string;
+  at: string;
+  noteId?: number | null;
+}
+
+function readCooldowns(db: Db): CooldownRecord[] {
+  const raw = readMeta(db, META_ESCALATION_HISTORY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as CooldownRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCooldowns(db: Db, records: CooldownRecord[]): void {
+  writeMeta(db, META_ESCALATION_HISTORY, JSON.stringify(records.slice(-40)));
+}
+
+export function getLastSelfHealReport(db: Db): SelfHealReport | null {
+  const raw = readMeta(db, META_LAST_REPORT);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as SelfHealReport;
+  } catch {
+    return null;
+  }
+}
+
+function checkSqliteIntegrity(db: Db): { ok: boolean; messages: string[] } {
+  try {
+    const rows = db.pragma('quick_check') as Array<Record<string, unknown>>;
+    const messages = rows
+      .map((row) => String(Object.values(row)[0] ?? '').trim())
+      .filter((msg) => msg && msg.toLowerCase() !== 'ok');
+    return { ok: messages.length === 0, messages: messages.slice(0, 8) };
+  } catch (err) {
+    return {
+      ok: false,
+      messages: [err instanceof Error ? redactText(err.message) : 'PRAGMA quick_check failed'],
+    };
+  }
+}
+
+function healStuckJobsAndLocks(
+  db: Db,
+  nowMs: number,
+  dryRun: boolean,
+): SelfHealIssueReport | null {
+  const cutoffIso = new Date(nowMs - STALE_LOCK_TTL_MS).toISOString();
+  const stuckSummary =
+    db
+      .prepare<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM summary_job WHERE state = 'running' AND (started_at IS NULL OR started_at < ?)",
+      )
+      .get(cutoffIso)?.n ?? 0;
+  const stuckDigest =
+    db
+      .prepare<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM doc_digest WHERE state = 'running' AND (started_at IS NULL OR started_at < ?)",
+      )
+      .get(cutoffIso)?.n ?? 0;
+
+  let stuckMaintId: string | null = null;
+  const schedRow = db
+    .prepare<{ running_id: string | null; lock_at: string | null; heartbeat_at: string | null }>(
+      'SELECT running_id, lock_at, heartbeat_at FROM scheduler_state WHERE id = 1',
+    )
+    .get();
+  if (schedRow?.running_id && (schedRow.heartbeat_at || schedRow.lock_at)) {
+    const lastSeen = Date.parse(schedRow.heartbeat_at ?? schedRow.lock_at!);
+    if (Number.isFinite(lastSeen) && nowMs - lastSeen >= STALE_LOCK_TTL_MS) {
+      stuckMaintId = schedRow.running_id;
+    }
+  }
+
+  const total = stuckSummary + stuckDigest + (stuckMaintId ? 1 : 0);
+  if (total === 0) return null;
+
+  if (!dryRun) {
+    if (stuckSummary > 0) recoverRunningSummaryJobs(db, nowMs, STALE_LOCK_TTL_MS);
+    if (stuckDigest > 0) recoverRunningDocDigests(db, nowMs, STALE_LOCK_TTL_MS);
+    if (stuckMaintId) {
+      const finishedAt = new Date(nowMs).toISOString();
+      withTx(db, () => {
+        db.prepare(
+          `UPDATE maintenance_run
+              SET status = 'failed', phase = 'interrupted', finished_at = ?, error = 'Recovered expired maintenance lease'
+            WHERE id = ? AND status = 'running'`,
+        ).run(finishedAt, stuckMaintId);
+        db.prepare(
+          `UPDATE scheduler_state
+              SET running_id = NULL, lock_at = NULL, lease_owner = NULL, heartbeat_at = NULL, updated_at = ?
+            WHERE id = 1 AND running_id = ?`,
+        ).run(finishedAt, stuckMaintId);
+      });
+    }
+  }
+
+  return {
+    code: 'stuck_running_jobs',
+    tier: 1,
+    severity: 'warning',
+    title: dryRun
+      ? `Detected ${total} expired running job(s)/lease(s)`
+      : `Recovered ${total} expired running job(s)/lease(s)`,
+    detail: `summaries=${stuckSummary}, digests=${stuckDigest}, maintenance=${stuckMaintId ?? 'none'}`,
+    action: dryRun ? 'detected_only' : 'auto_fixed',
+    fixedCount: dryRun ? 0 : total,
+  };
+}
+
+function healItemFtsParity(db: Db, dryRun: boolean): SelfHealIssueReport | null {
+  const itemCount = db.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM item').get()?.n ?? 0;
+  const ftsCount = db.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM item_fts').get()?.n ?? 0;
+  if (itemCount === ftsCount) return null;
+
+  const diff = Math.abs(itemCount - ftsCount);
+  if (!dryRun) {
+    withTx(db, () => {
+      db.prepare('DELETE FROM item_fts').run();
+      const items = db
+        .prepare<{
+          id: string;
+          title: string;
+          description: string;
+          acceptance: string | null;
+          latest_progress: string | null;
+          reproduction_steps: string | null;
+        }>(
+          'SELECT id, title, description, acceptance, latest_progress, reproduction_steps FROM item',
+        )
+        .all();
+      const ins = db.prepare('INSERT INTO item_fts (item_id, title, body) VALUES (?, ?, ?)');
+      for (const it of items) {
+        const body = [
+          it.description,
+          it.acceptance ?? '',
+          it.latest_progress ?? '',
+          it.reproduction_steps ?? '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+        ins.run(it.id, it.title, body);
+      }
+    });
+  }
+
+  return {
+    code: 'item_fts_drift',
+    tier: 1,
+    severity: 'warning',
+    title: dryRun ? `Detected item_fts row drift (${diff})` : `Rebuilt item_fts index (${itemCount} rows)`,
+    detail: `item=${itemCount}, item_fts=${ftsCount}`,
+    action: dryRun ? 'detected_only' : 'auto_fixed',
+    fixedCount: dryRun ? 0 : diff,
+  };
+}
+
+function healSessionProjectKeys(db: Db, dryRun: boolean): SelfHealIssueReport | null {
+  const unbound = db
+    .prepare<{ session_id: string; cwd: string }>(
+      'SELECT session_id, cwd FROM agent_session WHERE project_key IS NULL LIMIT 100',
+    )
+    .all();
+  if (unbound.length === 0) return null;
+
+  const checkouts = db
+    .prepare<{ path: string; project_key: string }>(
+      `SELECT COALESCE(c.local_path, c.path) AS path, p.project_key
+         FROM checkout c JOIN project p ON p.id = c.project_id
+        WHERE c.state = 'ok' AND c.path NOT LIKE 'navmark-device://%'`,
+    )
+    .all()
+    .map((c) => ({ path: resolve(c.path), projectKey: c.project_key }))
+    .sort((a, b) => b.path.length - a.path.length);
+
+  const matches: Array<{ sessionId: string; projectKey: string }> = [];
+  for (const s of unbound) {
+    const norm = resolve(s.cwd);
+    const hit = checkouts.find((c) => norm === c.path || norm.startsWith(`${c.path}${sep}`));
+    if (hit) matches.push({ sessionId: s.session_id, projectKey: hit.projectKey });
+  }
+  if (matches.length === 0) return null;
+
+  if (!dryRun) {
+    const upd = db.prepare('UPDATE agent_session SET project_key = ? WHERE session_id = ?');
+    withTx(db, () => {
+      for (const m of matches) upd.run(m.projectKey, m.sessionId);
+    });
+  }
+
+  return {
+    code: 'unbound_session_projects',
+    tier: 1,
+    severity: 'info',
+    title: dryRun
+      ? `${matches.length} session(s) can be bound to registered projects`
+      : `Bound ${matches.length} session(s) to registered project keys`,
+    detail: `Matched via local checkout paths`,
+    action: dryRun ? 'detected_only' : 'auto_fixed',
+    fixedCount: dryRun ? 0 : matches.length,
+  };
+}
+
+export async function runSelfHealPatrol(
+  db: Db,
+  options: SelfHealOptions = {},
+  effects: SelfHealEffects = {},
+): Promise<SelfHealReport> {
+  const trigger = options.trigger ?? 'manual';
+  const dryRun = options.dryRun === true;
+  const nowFn = effects.now ?? (() => new Date());
+  const started = nowFn();
+  const startedAt = started.toISOString();
+
+  const runId = dryRun
+    ? 'dry_run'
+    : startAutomationRun(db, {
+        module: 'self_heal',
+        triggerSource: trigger,
+        title: `Self-heal patrol (${trigger})`,
+      });
+
+  const issues: SelfHealIssueReport[] = [];
+  let autoFixedCount = 0;
+  let escalatedCount = 0;
+  let cooldownSkippedCount = 0;
+
+  if (!dryRun) {
+    recoverStaleAutomationRuns(db);
+    compactNoisyAutomationLogs(db);
+  }
+
+  // 1. SQLite Integrity
+  const integrity = checkSqliteIntegrity(db);
+  if (!integrity.ok) {
+    const sig = createHash('sha256')
+      .update(`sqlite_integrity:${integrity.messages.join('|')}`)
+      .digest('hex')
+      .slice(0, 16);
+    const cooldownMs = options.escalateCooldownMs ?? DEFAULT_ESCALATE_COOLDOWN_MS;
+    const cooldowns = readCooldowns(db);
+    const recent = cooldowns.find(
+      (c) => c.signature === sig && started.getTime() - Date.parse(c.at) < cooldownMs,
+    );
+
+    if (dryRun || options.allowEscalate === false) {
+      issues.push({
+        code: 'sqlite_integrity',
+        tier: 2,
+        severity: 'critical',
+        title: 'SQLite quick_check reported integrity issues',
+        detail: integrity.messages.join('; '),
+        action: 'detected_only',
+        signature: sig,
+      });
+    } else if (recent) {
+      cooldownSkippedCount += 1;
+      issues.push({
+        code: 'sqlite_integrity',
+        tier: 2,
+        severity: 'critical',
+        title: 'SQLite integrity issue within escalation cooldown',
+        detail: integrity.messages.join('; '),
+        action: 'escalated_cooldown',
+        signature: sig,
+        noteId: recent.noteId ?? null,
+      });
+    } else {
+      const note = createTuningNote(db, {
+        slug: `self_heal_${sig}`,
+        category: 'workbench_issue',
+        module: 'self_heal',
+        priority: 'high',
+        title: 'SQLite quick_check reported database integrity warnings',
+        contextText: integrity.messages.join('\n'),
+        question: 'Run `navmark backup` / `navmark export` and inspect database integrity.',
+        injectToAi: false,
+      });
+      writeCooldowns(db, [...cooldowns, { signature: sig, at: startedAt, noteId: note.id }]);
+      escalatedCount += 1;
+      issues.push({
+        code: 'sqlite_integrity',
+        tier: 2,
+        severity: 'critical',
+        title: 'Escalated SQLite integrity alert to tuning notes',
+        detail: integrity.messages.join('; '),
+        action: 'escalated_fallback_note',
+        signature: sig,
+        noteId: note.id,
+      });
+    }
+  }
+
+  // 2. Tier-1 Stuck Jobs & Locks
+  const stuckIssue = healStuckJobsAndLocks(db, started.getTime(), dryRun);
+  if (stuckIssue) {
+    issues.push(stuckIssue);
+    autoFixedCount += stuckIssue.fixedCount ?? 0;
+  }
+
+  // 3. Tier-1 FTS5 Parity
+  const ftsIssue = healItemFtsParity(db, dryRun);
+  if (ftsIssue) {
+    issues.push(ftsIssue);
+    autoFixedCount += ftsIssue.fixedCount ?? 0;
+  }
+
+  // 4. Tier-1 Unbound Session Project Keys
+  const sessionIssue = healSessionProjectKeys(db, dryRun);
+  if (sessionIssue) {
+    issues.push(sessionIssue);
+    autoFixedCount += sessionIssue.fixedCount ?? 0;
+  }
+
+  // 5. Tier-1 Stale Collect Status for Deleted Paths
+  const existsFn = effects.exists ?? existsSync;
+  const failedCollects = db
+    .prepare<{ id: number; target_ref: string }>(
+      "SELECT id, target_ref FROM collect_status WHERE state = 'failed' AND target_ref NOT LIKE 'navmark-device://%'",
+    )
+    .all();
+  const missingCollectIds = failedCollects
+    .filter((c) => c.target_ref.startsWith('/') && !existsFn(c.target_ref))
+    .map((c) => c.id);
+  if (missingCollectIds.length > 0) {
+    if (!dryRun) {
+      const placeholders = missingCollectIds.map(() => '?').join(',');
+      db.prepare(`DELETE FROM collect_status WHERE id IN (${placeholders})`).run(
+        ...missingCollectIds,
+      );
+    }
+    issues.push({
+      code: 'stale_collect_targets',
+      tier: 1,
+      severity: 'info',
+      title: dryRun
+        ? `${missingCollectIds.length} failed collect target(s) point to deleted directories`
+        : `Cleaned ${missingCollectIds.length} failed collect record(s) for deleted directories`,
+      detail: 'Removed obsolete path failure noise',
+      action: dryRun ? 'detected_only' : 'auto_fixed',
+      fixedCount: dryRun ? 0 : missingCollectIds.length,
+    });
+    if (!dryRun) autoFixedCount += missingCollectIds.length;
+  }
+
+  // 6. Darwinian Rule Patrol
+  if (!dryRun) {
+    const darwin = enforceRuleDarwinism(db, { runId });
+    const changed = darwin.autoRetired.length + darwin.autoNarrowed.length;
+    if (changed > 0) {
+      autoFixedCount += changed;
+      issues.push({
+        code: 'rule_darwinism',
+        tier: 1,
+        severity: 'info',
+        title: `Darwinian rule patrol adjusted ${changed} rule(s)`,
+        detail: `retired=${darwin.autoRetired.length}, narrowed=${darwin.autoNarrowed.length}`,
+        action: 'auto_fixed',
+        fixedCount: changed,
+      });
+    }
+  }
+
+  // 7. Optional Built-in History Refresh
+  if (options.refreshLocalHistory && !dryRun) {
+    try {
+      await (effects.refreshHistory ?? (() => refreshHistory({ options: { mainDb: db } })))();
+    } catch {
+      // non-fatal
+    }
+  }
+
+  if (!dryRun) {
+    for (const iss of issues) {
+      if (iss.action === 'auto_fixed') {
+        recordAutomationStep(db, {
+          runId,
+          stage: 'decide',
+          module: 'self_heal',
+          action: `heal_${iss.code}`,
+          title: iss.title,
+          reason: iss.detail,
+          status: 'ok',
+        });
+      }
+    }
+  }
+
+  const finishedAt = nowFn().toISOString();
+  const status: SelfHealReport['status'] =
+    escalatedCount > 0
+      ? 'escalated'
+      : autoFixedCount > 0
+        ? 'repaired'
+        : issues.length > 0
+          ? 'partial'
+          : 'healthy';
+  const summary =
+    issues.length === 0
+      ? 'All self-heal checks healthy'
+      : `Detected ${issues.length} issue(s): auto-fixed ${autoFixedCount}, escalated ${escalatedCount}`;
+
+  const report: SelfHealReport = {
+    runId,
+    trigger,
+    startedAt,
+    finishedAt,
+    status,
+    summary,
+    detectedCount: issues.length,
+    autoFixedCount,
+    escalatedCount,
+    cooldownSkippedCount,
+    issues,
+  };
+
+  if (!dryRun) {
+    writeMeta(db, META_LAST_REPORT, JSON.stringify(report));
+    finishAutomationRun(db, runId, {
+      status: status === 'partial' ? 'partial' : 'succeeded',
+      decidedCount: autoFixedCount + escalatedCount,
+      summary,
+    });
+  }
+
+  return report;
+}

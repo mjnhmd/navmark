@@ -1,0 +1,226 @@
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  openSqliteDatabase,
+  type OpenSqliteOptions,
+  type SqliteDatabase,
+  type SqliteDriverKind,
+} from './driver.js';
+import {
+  HISTORY_SCHEMA_SQL,
+  HISTORY_SCHEMA_VERSION,
+  MIGRATIONS,
+  SCHEMA_SQL,
+  SCHEMA_VERSION,
+  type Migration,
+} from './schema.js';
+import { configuredDbPath, configuredHistoryDbPath } from '../domain/installation.js';
+
+export type Db = SqliteDatabase;
+export type { SqliteDatabase, SqliteDriverKind, OpenSqliteOptions };
+
+/** Repository root: both `src/db/index.ts` and `dist/db/index.js` live under `<root>/<layer>/db/`. */
+export const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+
+export function defaultDbPath(root: string = PROJECT_ROOT): string {
+  return configuredDbPath(root);
+}
+
+export function defaultHistoryDbPath(root: string = PROJECT_ROOT): string {
+  return configuredHistoryDbPath(root);
+}
+
+export function openDb(file: string = defaultDbPath(), options: OpenSqliteOptions = {}): Db {
+  const db = openSqliteDatabase(file, options);
+  if (!options.readonly) {
+    migrate(db);
+  }
+  return db;
+}
+
+export function openHistoryDb(
+  file: string = defaultHistoryDbPath(),
+  options: OpenSqliteOptions = {},
+): Db {
+  const db = openSqliteDatabase(file, options);
+  if (!options.readonly) {
+    migrateHistoryDb(db);
+  }
+  return db;
+}
+
+export function migrate(db: Db): void {
+  const fresh = !tableExists(db, 'schema_meta');
+  if (fresh) {
+    db.exec(SCHEMA_SQL);
+    writeMeta(db, 'schema_version', String(SCHEMA_VERSION));
+    writeMeta(db, 'schema_updated_at', new Date().toISOString());
+    return;
+  }
+
+  const current = Number(readMeta(db, 'schema_version') ?? 1);
+  if (current > SCHEMA_VERSION) {
+    throw new Error(
+      `Database schema version ${current} is newer than supported version ${SCHEMA_VERSION}. Please upgrade navmark.`,
+    );
+  }
+  const pending = MIGRATIONS.filter((migration) => migration.version > current).sort(
+    (a, b) => a.version - b.version,
+  );
+  for (const migration of pending) runMigration(db, migration);
+  if (pending.length > 0) writeMeta(db, 'schema_updated_at', new Date().toISOString());
+  if (current !== SCHEMA_VERSION) writeMeta(db, 'schema_version', String(SCHEMA_VERSION));
+}
+
+export function migrateHistoryDb(db: Db): void {
+  const fresh = !tableExists(db, 'history_meta');
+  if (fresh) {
+    db.exec(HISTORY_SCHEMA_SQL);
+    db.prepare(
+      'INSERT INTO history_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    ).run('schema_version', String(HISTORY_SCHEMA_VERSION));
+    db.prepare(
+      'INSERT INTO history_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    ).run('schema_updated_at', new Date().toISOString());
+    return;
+  }
+  db.exec(HISTORY_SCHEMA_SQL);
+}
+
+export function tableExists(db: Db, name: string): boolean {
+  const row = db
+    .prepare<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(name);
+  return Boolean(row);
+}
+
+function hasColumn(db: Db, table: string, column: string): boolean {
+  const rows = db.prepare<{ name: string }>(`PRAGMA table_info(${table})`).all();
+  return rows.some((row) => row.name === column);
+}
+
+function hasIndex(db: Db, name: string): boolean {
+  const row = db
+    .prepare<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
+    .get(name);
+  return Boolean(row);
+}
+
+function runMigration(db: Db, migration: Migration): void {
+  if (migration.guard) {
+    const { table, column } = migration.guard;
+    if (!tableExists(db, table) || hasColumn(db, table, column)) {
+      writeMeta(db, 'schema_version', String(migration.version));
+      return;
+    }
+  }
+  if (migration.requiresTable && !tableExists(db, migration.requiresTable)) {
+    writeMeta(db, 'schema_version', String(migration.version));
+    return;
+  }
+  if (migration.guardIndex && hasIndex(db, migration.guardIndex)) {
+    writeMeta(db, 'schema_version', String(migration.version));
+    return;
+  }
+
+  if (migration.retrofit) {
+    db.pragma('foreign_keys = OFF');
+    try {
+      db.exec(migration.sql);
+      writeMeta(db, 'schema_version', String(migration.version));
+    } finally {
+      db.pragma('foreign_keys = ON');
+    }
+    const violations = db.pragma('foreign_key_check') as unknown[];
+    if (violations.length > 0) {
+      throw new Error(
+        `Migration ${migration.version} produced ${violations.length} foreign key violation(s).`,
+      );
+    }
+    return;
+  }
+
+  withTx(db, () => {
+    db.exec(migration.sql);
+    writeMeta(db, 'schema_version', String(migration.version));
+  });
+}
+
+export function readMeta(db: Db, key: string): string | null {
+  const row = db.prepare<{ value: string }>('SELECT value FROM schema_meta WHERE key = ?').get(key);
+  return row?.value ?? null;
+}
+
+export function writeMeta(db: Db, key: string, value: string): void {
+  db.prepare(
+    'INSERT INTO schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+  ).run(key, value);
+}
+
+export function readPluginKv<T = unknown>(db: Db, pluginId: string, key: string): T | null {
+  const row = db
+    .prepare<{ value_json: string }>(
+      'SELECT value_json FROM plugin_kv WHERE plugin_id = ? AND key = ?',
+    )
+    .get(pluginId, key);
+  if (!row) return null;
+  try {
+    return JSON.parse(row.value_json) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function writePluginKv(
+  db: Db,
+  pluginId: string,
+  key: string,
+  value: unknown,
+  nowIso: string = new Date().toISOString(),
+): void {
+  db.prepare(
+    `INSERT INTO plugin_kv (plugin_id, key, value_json, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(plugin_id, key) DO UPDATE SET
+       value_json = excluded.value_json,
+       updated_at = excluded.updated_at`,
+  ).run(pluginId, key, JSON.stringify(value ?? null), nowIso);
+}
+
+export function deletePluginKv(db: Db, pluginId: string, key: string): void {
+  db.prepare('DELETE FROM plugin_kv WHERE plugin_id = ? AND key = ?').run(pluginId, key);
+}
+
+export function listPluginKv(
+  db: Db,
+  pluginId: string,
+  prefix?: string,
+): Array<{ key: string; value: unknown; updatedAt: string }> {
+  const rows = prefix
+    ? db
+        .prepare<{ key: string; value_json: string; updated_at: string }>(
+          'SELECT key, value_json, updated_at FROM plugin_kv WHERE plugin_id = ? AND key LIKE ? ORDER BY key ASC',
+        )
+        .all(pluginId, `${prefix}%`)
+    : db
+        .prepare<{ key: string; value_json: string; updated_at: string }>(
+          'SELECT key, value_json, updated_at FROM plugin_kv WHERE plugin_id = ? ORDER BY key ASC',
+        )
+        .all(pluginId);
+
+  return rows.map((r) => {
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(r.value_json);
+    } catch {
+      parsed = r.value_json;
+    }
+    return { key: r.key, value: parsed, updatedAt: r.updated_at };
+  });
+}
+
+export function withTx<T>(db: Db, fn: () => T): T {
+  const run = db.transaction(fn);
+  return run();
+}

@@ -1,0 +1,788 @@
+import { EventEmitter } from 'node:events';
+import { spawnSync, type ChildProcess } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { openDb, type Db } from '../../src/db/index.js';
+import { getAgentSession, listAgentSessions } from '../../src/domain/agentSessions.js';
+import {
+  getDualTokenSummary,
+  listAutomationSteps,
+  setDailyAgentTokenLimit,
+} from '../../src/domain/automationAudit.js';
+import { registerDeterministicRule } from '../../src/domain/experienceDistill.js';
+import { graphItemDetail } from '../../src/domain/graph.js';
+import { ingestInboxBatch, listInboxEvents } from '../../src/domain/inbox.js';
+import { createItem } from '../../src/domain/items.js';
+import { addProjectByRemote, setProjectTrustedCommands } from '../../src/domain/projects.js';
+import { listRuleEvaluationsForSession } from '../../src/domain/ruleAttribution.js';
+import { getSessionHarvest } from '../../src/domain/sessionHarvest.js';
+import { createRuntimeContext, loadPluginRegistry } from '../../src/plugins/index.js';
+import {
+  acquireExecutionWorkspace,
+  createClaudeCliRuntime,
+  createCodexCliRuntime,
+  dispatchInboxEventToRuntime,
+  installReadOnlyGitHooksGuard,
+  listManagedWorktrees,
+  runAgentPipeline,
+  setWorktreePolicy,
+  sweepFinishedCleanWorktrees,
+  syncExternalRuntimeSessions,
+  type AgentRuntimePlugin,
+  type SpawnProcessFn,
+  type StageExecutionRequest,
+} from '../../src/runtime/index.js';
+
+function initTestGitRepo(repoDir: string, files: Record<string, string>): void {
+  mkdirSync(repoDir, { recursive: true });
+  for (const [rel, content] of Object.entries(files)) {
+    const full = join(repoDir, rel);
+    mkdirSync(join(full, '..'), { recursive: true });
+    writeFileSync(full, content, 'utf8');
+  }
+  const git = (args: string[]) => {
+    const res = spawnSync('git', args, { cwd: repoDir, encoding: 'utf8' });
+    if (res.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${res.stderr}`);
+  };
+  git(['init', '-b', 'main']);
+  git(['config', 'user.email', 'dev@example.org']);
+  git(['config', 'user.name', 'Test Developer']);
+  git(['remote', 'add', 'origin', 'https://github.com/acme-oss/runtime-repo.git']);
+  git(['add', '.']);
+  git(['commit', '-m', 'chore: init runtime repo']);
+}
+
+function registerCheckoutRow(db: Db, projectId: number, repoPath: string): void {
+  const now = '2026-12-16T00:00:00.000Z';
+  db.prepare(
+    `INSERT INTO checkout (project_id, kind, path, state, observed_at, created_at, updated_at)
+     VALUES (?, 'clone', ?, 'ok', ?, ?, ?)`,
+  ).run(projectId, realpathSync(repoPath), now, now, now);
+}
+
+function createFakeChildProcess(handler: (stdinText: string) => {
+  stdoutLines?: string[];
+  stderrText?: string;
+  exitCode?: number;
+}): ChildProcess {
+  const emitter = new EventEmitter() as ChildProcess;
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  Object.assign(emitter, {
+    stdin,
+    stdout,
+    stderr,
+    pid: 99999,
+    kill: () => true,
+  });
+
+  let inputBuf = '';
+  stdin.setEncoding('utf8');
+  stdin.on('data', (chunk: string) => {
+    inputBuf += chunk;
+  });
+  stdin.on('finish', () => {
+    queueMicrotask(() => {
+      const res = handler(inputBuf);
+      if (res.stderrText) stderr.write(res.stderrText);
+      stderr.end();
+      for (const line of res.stdoutLines ?? []) {
+        stdout.write(`${line}\n`);
+      }
+      stdout.end();
+      emitter.emit('close', res.exitCode ?? 0);
+    });
+  });
+
+  return emitter;
+}
+
+describe('Host-Driven AgentRuntimePlugin SPI, Git Guards, Worktree Quotas & Multi-Stage PipelineRunner', () => {
+  let tempDir = '';
+  let navHome = '';
+  let agentHome = '';
+  let db: Db;
+  let prevHome: string | undefined;
+  let prevAgentHome: string | undefined;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'navmark-runtime-test-'));
+    navHome = join(tempDir, 'navmark-home');
+    agentHome = join(tempDir, 'agent-home');
+    mkdirSync(navHome, { recursive: true });
+    mkdirSync(agentHome, { recursive: true });
+    prevHome = process.env.NAVMARK_HOME;
+    prevAgentHome = process.env.NAVMARK_AGENT_HOME;
+    process.env.NAVMARK_HOME = navHome;
+    process.env.NAVMARK_AGENT_HOME = agentHome;
+    db = openDb(join(navHome, 'navmark.db'));
+  });
+
+  afterEach(() => {
+    db.close();
+    if (prevHome === undefined) delete process.env.NAVMARK_HOME;
+    else process.env.NAVMARK_HOME = prevHome;
+    if (prevAgentHome === undefined) delete process.env.NAVMARK_AGENT_HOME;
+    else process.env.NAVMARK_AGENT_HOME = prevAgentHome;
+    if (tempDir && existsSync(tempDir)) {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks real git push via GIT_CONFIG_COUNT core.hooksPath while writing 0 bytes inside .git and chaining pre-commit', () => {
+    const bareRemote = join(tempDir, 'remote.git');
+    mkdirSync(bareRemote, { recursive: true });
+    expect(spawnSync('git', ['init', '--bare', '-b', 'main'], { cwd: bareRemote }).status).toBe(0);
+
+    const repoDir = join(tempDir, 'repos', 'guarded-repo');
+    initTestGitRepo(repoDir, { 'hello.txt': 'v1\n' });
+    spawnSync('git', ['remote', 'set-url', 'origin', bareRemote], { cwd: repoDir });
+
+    // Seed an executable pre-commit hook in repo/.git/hooks
+    const repoPreCommit = join(repoDir, '.git', 'hooks', 'pre-commit');
+    const markerFile = join(tempDir, 'pre-commit-ran.txt');
+    writeFileSync(repoPreCommit, `#!/bin/sh\necho ran > "${markerFile}"\n`, { mode: 0o755 });
+    const gitConfigBefore = readFileSync(join(repoDir, '.git', 'config'), 'utf8');
+
+    const externalHooksDir = join(navHome, 'run-context', 'rk1', 'git-hooks');
+    const guard = installReadOnlyGitHooksGuard(externalHooksDir, repoDir, {});
+
+    // Zero bytes changed in repo/.git/config and zero pre-push written in repo/.git/hooks
+    expect(readFileSync(join(repoDir, '.git', 'config'), 'utf8')).toBe(gitConfigBefore);
+    expect(existsSync(join(repoDir, '.git', 'hooks', 'pre-push'))).toBe(false);
+    expect(guard.chainedHooks).toContain('pre-commit');
+
+    const guardedEnv = { ...process.env, ...guard.envOverrides };
+
+    // Local commit succeeds AND chains repo's existing pre-commit hook
+    writeFileSync(join(repoDir, 'hello.txt'), 'v2\n', 'utf8');
+    const commitRes = spawnSync('git', ['commit', '-am', 'feat: local change'], {
+      cwd: repoDir,
+      env: guardedEnv,
+      encoding: 'utf8',
+    });
+    expect(commitRes.status).toBe(0);
+    expect(existsSync(markerFile)).toBe(true);
+
+    // git push is hard-blocked by 0o555 pre-push guard!
+    const pushRes = spawnSync('git', ['push', 'origin', 'main'], {
+      cwd: repoDir,
+      env: guardedEnv,
+      encoding: 'utf8',
+    });
+    expect(pushRes.status).not.toBe(0);
+    expect(pushRes.stderr).toContain('NavMark Guard: git push is blocked');
+  });
+
+  it('allocates isolated worktrees when primary checkout is dirty, downgrades to read-only on quota exhaustion, and sweeps clean finished worktrees', async () => {
+    const repoDir = join(tempDir, 'repos', 'wt-repo');
+    initTestGitRepo(repoDir, { 'src/main.ts': 'export const x = 1;\n' });
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/runtime-repo.git');
+    registerCheckoutRow(db, project.id, repoDir);
+
+    // 1. Clean checkout in 'auto' mode reuses primary checkout
+    const cleanWs = await acquireExecutionWorkspace(db, {
+      projectKey: project.projectKey,
+      repoRoot: repoDir,
+      mode: 'auto',
+      navmarkHome: navHome,
+    });
+    expect(cleanWs.isManagedWorktree).toBe(false);
+    expect(cleanWs.downgradedReadOnly).toBe(false);
+    expect(cleanWs.cwd).toBe(realpathSync(repoDir));
+
+    const wtItem1 = createItem(db, {
+      kind: 'bug',
+      title: 'Isolated worktree item 1',
+      projects: [project.projectKey],
+      actor: 'human',
+    }).item;
+    const wtItem2 = createItem(db, {
+      kind: 'bug',
+      title: 'Isolated worktree item 2',
+      projects: [project.projectKey],
+      actor: 'human',
+    }).item;
+
+    // 2. Dirty primary checkout in 'auto' mode isolates into managed git worktree
+    writeFileSync(join(repoDir, 'UNTRACKED_WIP.md'), 'user local draft\n', 'utf8');
+    setWorktreePolicy(db, { maxPerRepo: 1, maxGlobal: 2, autoCleanCleanFinished: false });
+
+    const isolatedWs = await acquireExecutionWorkspace(db, {
+      projectKey: project.projectKey,
+      repoRoot: repoDir,
+      itemId: wtItem1.id,
+      mode: 'auto',
+      navmarkHome: navHome,
+    });
+    expect(isolatedWs.isManagedWorktree).toBe(true);
+    expect(isolatedWs.downgradedReadOnly).toBe(false);
+    expect(isolatedWs.worktreePath).toBeTruthy();
+    expect(existsSync(join(isolatedWs.worktreePath!, 'UNTRACKED_WIP.md'))).toBe(false);
+
+    // 3. Second request while maxPerRepo=1 is full gracefully downgrades to read-only + logs warning step
+    const quotaFullWs = await acquireExecutionWorkspace(db, {
+      projectKey: project.projectKey,
+      repoRoot: repoDir,
+      itemId: wtItem2.id,
+      mode: 'auto',
+      navmarkHome: navHome,
+    });
+    expect(quotaFullWs.isManagedWorktree).toBe(false);
+    expect(quotaFullWs.downgradedReadOnly).toBe(true);
+    expect(quotaFullWs.downgradeReason).toContain('quota reached');
+    expect(
+      listAutomationSteps(db, { module: 'agent_execution' }).some(
+        (s) => s.action === 'worktree_quota_downgrade_readonly' && s.status === 'warning',
+      ),
+    ).toBe(true);
+
+    // 4. Mark worktree ready_cleanup and sweep cleanly
+    db.prepare(`UPDATE managed_worktree SET status = 'ready_cleanup' WHERE id = ?`).run(
+      isolatedWs.managedWorktree!.id,
+    );
+    const swept = await sweepFinishedCleanWorktrees(db, { projectKey: project.projectKey });
+    expect(swept.swept).toBe(1);
+    expect(listManagedWorktrees(db, { status: 'cleaned' })).toHaveLength(1);
+  });
+
+  it('spawns ClaudeCliRuntime and CodexCliRuntime with exact empirically verified CLI flags and parses structured outputs + token usage', async () => {
+    const claudeCalls: Array<{ args: readonly string[]; env: NodeJS.ProcessEnv; stdin: string }> = [];
+    const claudeSpawn: SpawnProcessFn = (_cmd, args, opts) =>
+      createFakeChildProcess((stdinText) => {
+        claudeCalls.push({ args, env: opts.env, stdin: stdinText });
+        return {
+          stdoutLines: [
+            JSON.stringify({ type: 'system', subtype: 'init', session_id: 'claude-sess-42' }),
+            JSON.stringify({
+              type: 'result',
+              session_id: 'claude-sess-42',
+              structured_output: {
+                summary: 'Patched parser',
+                rootCauseMechanism: 'Off-by-one slice',
+                touchedFiles: ['src/parser.ts'],
+                openedRuleIds: [3],
+                detours: [],
+              },
+              usage: {
+                input_tokens: 1200,
+                output_tokens: 340,
+                cache_read_input_tokens: 500,
+              },
+            }),
+          ],
+        };
+      });
+
+    const claude = createClaudeCliRuntime({ spawnImpl: claudeSpawn });
+    const ctx = createRuntimeContext(db, 'claude-cli', { navmarkHome: navHome });
+    const baseReq: Omit<StageExecutionRequest, 'readOnly' | 'stage'> = {
+      runId: 'run-1',
+      itemId: 'BUG-0001',
+      projectKey: 'github.com/acme-oss/runtime-repo',
+      cwd: tempDir,
+      runContextDir: join(navHome, 'run-context', 'rc1'),
+      gitHooksDir: join(navHome, 'run-context', 'rc1', 'git-hooks'),
+      missionPrompt: 'Fix parser bug',
+      outputSchema: { type: 'object' },
+      abortSignal: new AbortController().signal,
+    };
+
+    // Claude readOnly: true
+    await claude.executeStage({ ...baseReq, stage: 'forensic', readOnly: true }, ctx);
+    expect(claudeCalls[0]!.args).toContain('--verbose');
+    expect(claudeCalls[0]!.args).toContain('stream-json');
+    expect(claudeCalls[0]!.args).toContain('plan');
+    expect(claudeCalls[0]!.args).toContain('Edit,Write,MultiEdit,Bash');
+    expect(claudeCalls[0]!.env.NAVMARK_ACTIVE_PIPELINE).toBe('1');
+    expect(claudeCalls[0]!.env.GIT_CONFIG_COUNT).toBe('1');
+
+    // Claude readOnly: false + resume
+    const claudeEditRes = await claude.executeStage(
+      {
+        ...baseReq,
+        stage: 'edit',
+        readOnly: false,
+        resumeExternalSessionId: 'claude-sess-42',
+      },
+      ctx,
+    );
+    expect(claudeCalls[1]!.args).toContain('acceptEdits');
+    expect(claudeCalls[1]!.args).toContain('Read,Grep,Glob,Edit,Write,MultiEdit,Bash');
+    expect(claudeCalls[1]!.args).toContain('--resume');
+    expect(claudeCalls[1]!.args).toContain('claude-sess-42');
+    expect(claudeEditRes.externalSessionId).toBe('claude-sess-42');
+    expect(claudeEditRes.usage).toEqual({
+      promptTokens: 1200,
+      completionTokens: 340,
+      cachedTokens: 500,
+      estimated: false,
+    });
+
+    // Codex CLI: NEVER passes --add-dir; omits --cd and --sandbox on `exec resume`!
+    const codexCalls: Array<{ args: readonly string[]; cwd: string; env: NodeJS.ProcessEnv }> = [];
+    const codexSpawn: SpawnProcessFn = (_cmd, args, opts) =>
+      createFakeChildProcess(() => {
+        codexCalls.push({ args, cwd: opts.cwd, env: opts.env });
+        const outIdx = args.indexOf('-o');
+        if (outIdx >= 0 && args[outIdx + 1]) {
+          writeFileSync(
+            args[outIdx + 1]!,
+            JSON.stringify({
+              verdict: 'pass',
+              summary: 'Clean implementation',
+              findings: [],
+              openedRuleIds: [],
+            }),
+            'utf8',
+          );
+        }
+        return {
+          stdoutLines: [
+            JSON.stringify({ type: 'thread.started', thread_id: 'codex-thread-99' }),
+            JSON.stringify({
+              type: 'turn.completed',
+              usage: { input_tokens: 900, cached_input_tokens: 200, output_tokens: 180 },
+            }),
+          ],
+        };
+      });
+
+    const codex = createCodexCliRuntime({ spawnImpl: codexSpawn, tempRootDir: tempDir });
+    const codexCtx = createRuntimeContext(db, 'codex-cli', { navmarkHome: navHome });
+
+    const codexFresh = await codex.executeStage(
+      { ...baseReq, stage: 'review', readOnly: true },
+      codexCtx,
+    );
+    expect(codexCalls[0]!.args.slice(0, 2)).toEqual(['exec', '--cd']);
+    expect(codexCalls[0]!.args).toContain('read-only');
+    expect(codexCalls[0]!.args).not.toContain('--add-dir');
+    expect(codexFresh.externalSessionId).toBe('codex-thread-99');
+    expect(codexFresh.usage.promptTokens).toBe(900);
+    expect(codexFresh.usage.estimated).toBe(false);
+
+    await codex.executeStage(
+      {
+        ...baseReq,
+        stage: 'edit',
+        readOnly: false,
+        resumeExternalSessionId: 'codex-thread-99',
+      },
+      codexCtx,
+    );
+    expect(codexCalls[1]!.args.slice(0, 3)).toEqual(['exec', 'resume', 'codex-thread-99']);
+    expect(codexCalls[1]!.args).not.toContain('--cd');
+    expect(codexCalls[1]!.args).not.toContain('--sandbox');
+    expect(codexCalls[1]!.args).not.toContain('--add-dir');
+    expect(codexCalls[1]!.cwd).toBe(tempDir);
+  });
+
+  it('orchestrates forensic -> edit -> host_verify retry -> review block -> rework -> host_clean_commit -> session_harvest + child quota archiving', async () => {
+    const repoDir = join(tempDir, 'repos', 'pipeline-repo');
+    initTestGitRepo(repoDir, {
+      'src/calc.ts': 'export const divide = (a: number, b: number) => a / b;\n',
+      'scripts/check-calc.mjs':
+        'import { readFileSync } from "node:fs"; const code = readFileSync("src/calc.ts", "utf8"); if (!code.includes("b === 0")) { console.error("Missing zero divisor check"); process.exit(1); } console.log("1 passed");\n',
+      'USER_LOCAL_DIRTY.txt': 'tracked initial\n',
+    });
+    // Dirty the user's primary checkout before launching pipeline!
+    writeFileSync(join(repoDir, 'USER_LOCAL_DIRTY.txt'), 'user unsaved edits\n', 'utf8');
+
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/runtime-repo.git');
+    registerCheckoutRow(db, project.id, repoDir);
+
+    // Real Host trusted command running `node scripts/check-calc.mjs` (shell: false) against the workspace!
+    setProjectTrustedCommands(
+      db,
+      project.projectKey,
+      [
+        {
+          label: 'Zero-Division Guard Check',
+          kind: 'test',
+          executable: 'node',
+          args: ['scripts/check-calc.mjs'],
+        },
+      ],
+      { actor: 'human' },
+    );
+
+    const rule = registerDeterministicRule(db, {
+      projectKey: project.projectKey,
+      dimension: 'dom',
+      title: 'Throw RangeError on zero divisor',
+      cue: 'divide zero divisor calc.ts',
+      cueGlobs: ['src/calc.ts'],
+      mechanism: 'Silent Infinity propagation corrupts downstream ledger totals.',
+      action: 'Throw new RangeError("Division by zero") when b === 0.',
+      status: 'active',
+    });
+
+    const bug = createItem(db, {
+      kind: 'bug',
+      title: 'Fix divide() zero divisor handling in src/calc.ts',
+      description: 'divide(10, 0) returns Infinity instead of throwing RangeError.',
+      projects: [project.projectKey],
+      actor: 'human',
+    }).item;
+
+    const archivedIds: string[] = [];
+    let editCallNum = 0;
+    let reviewCallNum = 0;
+
+    const mockRuntime: AgentRuntimePlugin = {
+      id: 'mock-control-plane',
+      displayName: { en: 'Mock Control Plane', 'zh-CN': '模拟运行时' },
+      capabilities: {
+        structuredOutput: 'cli_json_schema',
+        supportsResume: true,
+        enforcesReadOnlySandbox: true,
+        openDesktopApp: false,
+        archiveQuotaRelease: true,
+        subSessionRoles: true,
+        externalSessionSync: false,
+      },
+      async probeStatus() {
+        return { installed: true, reachable: true };
+      },
+      async archiveSession(sessionId) {
+        archivedIds.push(sessionId);
+      },
+      async executeStage<T>(req: StageExecutionRequest) {
+        if (req.stage === 'forensic') {
+          expect(req.readOnly).toBe(true);
+          return {
+            externalSessionId: 'sess-forensic-1',
+            structured: {
+              hypothesis: 'src/calc.ts lacks b === 0 guard.',
+              keyEvidence: ['src/calc.ts:1'],
+              suspectFiles: ['src/calc.ts'],
+              logSources: [],
+              openedRuleIds: [rule.id],
+            } as unknown as T,
+            rawLastMessage: '',
+            usage: { promptTokens: 400, completionTokens: 120, cachedTokens: 0, estimated: false },
+          };
+        }
+
+        if (req.stage === 'edit') {
+          editCallNum += 1;
+          expect(req.readOnly).toBe(false);
+          if (editCallNum === 1) {
+            // Attempt 1: forgets `b === 0` check -> will fail real `host_verify`!
+            writeFileSync(
+              join(req.cwd, 'src/calc.ts'),
+              'export const divide = (a: number, b: number) => Number(a / b);\n',
+              'utf8',
+            );
+          } else if (editCallNum === 2) {
+            // Attempt 2 (resumed after host_verify failure): passes host_verify, but returns 0 instead of RangeError -> review will BLOCK!
+            expect(req.resumeExternalSessionId).toBe('sess-main-edit-1');
+            expect(req.missionPrompt).toContain('Missing zero divisor check');
+            writeFileSync(
+              join(req.cwd, 'src/calc.ts'),
+              'export const divide = (a: number, b: number) => (b === 0 ? 0 : a / b);\n',
+              'utf8',
+            );
+          } else {
+            // Attempt 3 (resumed after adversarial review block): throws RangeError -> passes host_verify AND review!
+            expect(req.resumeExternalSessionId).toBe('sess-main-edit-1');
+            expect(req.missionPrompt).toContain('Throw RangeError instead of returning 0');
+            writeFileSync(
+              join(req.cwd, 'src/calc.ts'),
+              'export const divide = (a: number, b: number) => { if (b === 0) throw new RangeError("Division by zero"); return a / b; };\n',
+              'utf8',
+            );
+          }
+          return {
+            externalSessionId: 'sess-main-edit-1',
+            structured: {
+              summary: `Edit pass #${editCallNum}`,
+              rootCauseMechanism: 'Missing zero check in divide()',
+              touchedFiles: ['src/calc.ts'],
+              openedRuleIds: [rule.id],
+              detours: [],
+            } as unknown as T,
+            rawLastMessage: '',
+            usage: { promptTokens: 600, completionTokens: 200, cachedTokens: 100, estimated: false },
+          };
+        }
+
+        // Review stage
+        reviewCallNum += 1;
+        expect(req.readOnly).toBe(true);
+        const diffOnDisk = readFileSync(join(req.runContextDir, 'REVIEW.diff'), 'utf8');
+        expect(diffOnDisk).toContain('src/calc.ts');
+        if (reviewCallNum === 1) {
+          return {
+            externalSessionId: 'sess-review-1',
+            structured: {
+              verdict: 'block',
+              summary: 'Returning 0 on zero division violates RULE-' + rule.id,
+              findings: [
+                {
+                  severity: 'must_fix',
+                  file: 'src/calc.ts',
+                  summary: 'Throw RangeError instead of returning 0 when b === 0.',
+                },
+              ],
+              openedRuleIds: [rule.id],
+            } as unknown as T,
+            rawLastMessage: '',
+            usage: { promptTokens: 500, completionTokens: 150, cachedTokens: 0, estimated: false },
+          };
+        }
+        return {
+          externalSessionId: 'sess-review-2',
+          structured: {
+            verdict: 'pass',
+            summary: 'RangeError thrown cleanly on b === 0.',
+            findings: [],
+            openedRuleIds: [rule.id],
+          } as unknown as T,
+          rawLastMessage: '',
+          usage: { promptTokens: 450, completionTokens: 90, cachedTokens: 0, estimated: false },
+        };
+      },
+    };
+
+    const result = await runAgentPipeline(db, {
+      runtime: mockRuntime,
+      projectKey: project.projectKey,
+      repoRoot: repoDir,
+      itemId: bug.id,
+      enableForensic: true,
+      enableReview: true,
+      autoCommit: 'on_pass',
+      navmarkHome: navHome,
+      homeDir: agentHome,
+      triggerEvolution: false,
+    });
+
+    expect(result.status).toBe('succeeded');
+    expect(result.workspace?.isManagedWorktree).toBe(true);
+    expect(result.verifyRetriesUsed).toBe(1);
+    expect(result.reworkRoundsUsed).toBe(1);
+    expect(result.initialReviewVerdict).toBe('block');
+    expect(result.finalReviewVerdict).toBe('pass');
+    expect(result.allVerifyPassed).toBe(true);
+    expect(result.commitSha).toMatch(/^[0-9a-f]{40}$/);
+    expect(result.committedFiles).toEqual(['src/calc.ts']);
+
+    // Settled forensic + review child sessions were immediately archived to free runtime quota!
+    expect(archivedIds).toEqual(['sess-forensic-1', 'sess-review-1', 'sess-review-2']);
+
+    // User's primary checkout dirty file was NEVER touched or committed!
+    expect(readFileSync(join(repoDir, 'USER_LOCAL_DIRTY.txt'), 'utf8')).toBe('user unsaved edits\n');
+    expect(readFileSync(join(repoDir, 'src/calc.ts'), 'utf8')).toBe(
+      'export const divide = (a: number, b: number) => a / b;\n',
+    );
+
+    // Host-attested verification check recorded on item
+    const itemChecks = graphItemDetail(db, bug.id).verificationChecks ?? [];
+    expect(itemChecks.some((c) => c.attestationTier === 'host_attested' && c.result === 'passed')).toBe(
+      true,
+    );
+
+    // Session harvest & dual-ledger token accounting recorded
+    const harvest = getSessionHarvest(db, 'sess-main-edit-1');
+    expect(harvest?.harvestSource).toBe('structured_schema');
+    expect(harvest?.forensicBrief?.hypothesis).toContain('b === 0');
+    expect(harvest?.reviewFindings.some((f) => f.fixedInRework === true)).toBe(true);
+    expect(harvest?.commitShas).toContain(result.commitSha);
+
+    const ruleEvals = listRuleEvaluationsForSession(db, 'sess-main-edit-1');
+    expect(ruleEvals.some((r) => r.ruleId === rule.id && r.actuallyRead === true)).toBe(true);
+
+    const tokens = getDualTokenSummary(db);
+    expect(tokens.agentRuntime.todayUsed).toBeGreaterThan(2000);
+    expect(tokens.brain.todayUsed).toBe(0);
+
+    // Verify daily auto-dispatch circuit breaker blocks `navmark_auto` when limit exceeded
+    setDailyAgentTokenLimit(db, 100);
+    const cbRes = await runAgentPipeline(db, {
+      runtime: mockRuntime,
+      projectKey: project.projectKey,
+      repoRoot: repoDir,
+      itemId: bug.id,
+      origin: 'navmark_auto',
+      navmarkHome: navHome,
+    });
+    expect(cbRes.status).toBe('circuit_broken');
+    expect(cbRes.sessionId).toBeNull();
+  });
+
+  it('dispatches inbox events with out-of-tx notifications and syncs external bidirectional control-plane session trees', async () => {
+    const repoDir = join(tempDir, 'repos', 'ext-sync-repo');
+    initTestGitRepo(repoDir, { 'src/app.ts': 'export const ready = true;\n' });
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/runtime-repo.git');
+    registerCheckoutRow(db, project.id, repoDir);
+
+    const ackEvents: string[] = [];
+    let reclaimedCount = 0;
+
+    const externalControlPlane: AgentRuntimePlugin = {
+      id: 'ext-bidirectional',
+      displayName: { en: 'External Control Plane', 'zh-CN': '外部控制面' },
+      capabilities: {
+        structuredOutput: 'history_schema_validated',
+        supportsResume: true,
+        enforcesReadOnlySandbox: false,
+        managesOwnWorktree: true,
+        openDesktopApp: true,
+        archiveQuotaRelease: true,
+        subSessionRoles: true,
+        externalSessionSync: true,
+      },
+      async probeStatus() {
+        return { installed: true, reachable: true };
+      },
+      async executeStage<T>() {
+        return {
+          externalSessionId: 'ext-dispatched-1',
+          structured: {
+            summary: 'Handled via external control plane',
+            rootCauseMechanism: 'Config flag',
+            touchedFiles: [],
+            openedRuleIds: [],
+            detours: [],
+          } as unknown as T,
+          rawLastMessage: 'Done',
+          usage: { promptTokens: 100, completionTokens: 50, cachedTokens: 0, estimated: true },
+        };
+      },
+      async getQuotaSummary() {
+        return {
+          runtimeId: 'ext-bidirectional',
+          activeSessions: 8,
+          maxSessions: 8,
+          archivableIdleSessions: 2,
+        };
+      },
+      async reclaimQuota(neededSlots) {
+        reclaimedCount += neededSlots;
+        return neededSlots;
+      },
+      async syncExternalSessions(syncCtx) {
+        syncCtx.upsertExternalSession({
+          sessionId: 'ext-parent-10',
+          sessionRole: 'main',
+          projectKey: project.projectKey,
+          cwd: repoDir,
+          title: 'External main session',
+          status: 'completed',
+          settled: true,
+          turnCount: 3,
+        });
+        syncCtx.upsertExternalSession({
+          sessionId: 'ext-child-review-10',
+          parentSessionId: 'ext-parent-10',
+          sessionRole: 'review',
+          projectKey: project.projectKey,
+          cwd: repoDir,
+          title: 'External review child',
+          status: 'completed',
+          settled: true,
+          turnCount: 1,
+        });
+        await syncCtx.ingestSettledSessionTree({
+          runtimePlugin: 'ext-bidirectional',
+          mainSessionId: 'ext-parent-10',
+          childSessionIds: ['ext-child-review-10'],
+          reviewSessionId: 'ext-child-review-10',
+          reviewVerdict: 'pass',
+          harvestSource: 'deterministic',
+          turnUsages: [{ turnNumber: 1, promptTokens: 300, completionTokens: 100 }],
+        });
+        return { seen: 2, updated: 2, warnings: [] };
+      },
+    };
+
+    const registry = await loadPluginRegistry({
+      db,
+      userHome: agentHome,
+      entries: [],
+      extraPlugins: [
+        {
+          id: 'ext-suite',
+          version: '0.1.0',
+          displayName: { en: 'Ext Suite', 'zh-CN': '外部套件' },
+          agentRuntimes: [externalControlPlane],
+          inboxSources: [
+            {
+              id: 'im-alerts',
+              label: { en: 'IM Alerts', 'zh-CN': '告警流' },
+              async onEventDispatched(_ctx, payload) {
+                ackEvents.push(`${payload.origin}:${payload.event.id}:${payload.sessionId}`);
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    ingestInboxBatch(db, 'im-alerts', {
+      events: [
+        {
+          externalEventId: 'im-901',
+          title: 'Investigate slow startup latency',
+          kind: 'bug',
+          firstTsMs: 2000,
+          lastTsMs: 2000,
+          inputFingerprint: 'fp-im-901',
+          payload: { body: 'Startup takes >4s on cold cache' },
+        },
+      ],
+    });
+    const ev = listInboxEvents(db, { sourcePlugin: 'im-alerts' })[0]!;
+
+    const dispatched = await dispatchInboxEventToRuntime(db, registry, {
+      eventId: ev.id,
+      projectKey: project.projectKey,
+      repoRoot: repoDir,
+      runtimeId: 'ext-bidirectional',
+      origin: 'navmark_manual',
+      enableForensic: false,
+      enableReview: false,
+      navmarkHome: navHome,
+      homeDir: agentHome,
+      triggerEvolution: false,
+    });
+
+    expect(dispatched.createdItem).toBe(true);
+    expect(dispatched.pipeline.sessionId).toBe('ext-dispatched-1');
+    expect(ackEvents).toEqual([`navmark_manual:${ev.id}:ext-dispatched-1`]);
+
+    const syncRes = await syncExternalRuntimeSessions(db, registry, {
+      navmarkHome: navHome,
+      userHome: agentHome,
+      triggerEvolution: false,
+    });
+    expect(syncRes.syncedRuntimes).toBe(1);
+    expect(syncRes.updated).toBe(2);
+    expect(syncRes.reclaimedSlots).toBe(1);
+    expect(reclaimedCount).toBeGreaterThanOrEqual(1);
+
+    const syncedChildren = listAgentSessions(db, {
+      runtimePlugin: 'ext-bidirectional',
+      includeChildren: true,
+    });
+    expect(syncedChildren.some((s) => s.sessionId === 'ext-child-review-10' && s.parentSessionId === 'ext-parent-10')).toBe(
+      true,
+    );
+    expect(getSessionHarvest(db, 'ext-parent-10')?.reviewVerdict).toBe('pass');
+  });
+});
