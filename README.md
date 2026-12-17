@@ -9,6 +9,29 @@
 
 Instead of bloating `CLAUDE.md` or `AGENTS.md` with static prose that drifts out of date within days, NavMark pairs **`<50ms` passive lifecycle hooks** and a **6-tool token-budgeted stdio MCP server** with a local SQLite ledger and **Web Workbench 2.0** (`http://127.0.0.1:4790`).
 
+![NavMark 3D Solar System Multi-Repo Atlas (Dark CAD)](./docs/screenshots/solar-atlas-dark.png)
+
+---
+
+## Interface Showcase (Web Workbench 2.0)
+
+*All screenshots below are captured from a synthetic `acme-cloud/*` demo workspace with both Light CAD and Dark CAD engineering themes.*
+
+### 1. CAD 5-Pillar Pipeline Overview (Dark CAD)
+Live topology circuit connecting inbound signals, cognitive triage, the 5-stage delivery spine, agent worktree rack, narrow-cue rule feedback bus, and verified Wiki lineage:
+
+![NavMark CAD 5-Pillar Pipeline Overview](./docs/screenshots/pipeline-overview-dark.png)
+
+### 2. Multi-Repo 5-Stage Workbench & Dual Token Ledger (Light CAD)
+Track requirements and bugs across `Developing → Pending Test → Testing → Pending Release → Released` with orthogonal `Blocked` states, physically separated `Brain` vs `Agent` token ledgers, and one-click drawer inspection:
+
+![NavMark 5-Stage Workbench Board](./docs/screenshots/workbench-drawer-light.png)
+
+### 3. 10-Second AI Autopilot & Universal MCP Settings Center (Light CAD)
+Skip manual config forms — copy one host-adaptive setup prompt for Claude Code, Codex, Cursor, Windsurf, or any MCP client, or toggle connectors and `0600` managed API keys in one click:
+
+![NavMark System & AI Autopilot Control Center](./docs/screenshots/settings-autopilot-light.png)
+
 ---
 
 ## Why NavMark?

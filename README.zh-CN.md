@@ -9,6 +9,29 @@
 
 告别把静态文档塞进 `CLAUDE.md` / `AGENTS.md` 后迅速过期腐烂、每轮对话白烧上下文 Token 的做法——NavMark 通过 **`<50ms` 原生生命周期 Hooks** 与 **6 工具极简 Stdio MCP 服务**，配合本地 SQLite 台账与 **Web Workbench 2.0 工作台**（`http://127.0.0.1:4790`），让智能体拥有可验证的工程连续性。
 
+![NavMark 3D 太阳系多仓项目星图（暗色石墨 CAD）](./docs/screenshots/solar-atlas-dark.png)
+
+---
+
+## 界面预览（Web Workbench 2.0）
+
+*以下全部界面截图均基于虚构的 `acme-cloud/*` 开源示例工作区采集，包含冷银亮色与石墨暗色两套工业图纸主题。*
+
+### 1. CAD 五支柱产线拓扑总览（暗色 CAD）
+一屏贯通外部信号总线、AI 认知分诊、五阶段研发主干、Agent / Worktree 算力机架、窄线索避坑规则闭环回灌与已核验 Wiki 资产血缘：
+
+![NavMark CAD 五支柱产线拓扑总览](./docs/screenshots/pipeline-overview-dark.png)
+
+### 2. 五阶段跨仓工作台与双 Token 隔离账本（亮色 CAD）
+沿 `开发中 → 待测试 → 测试中 → 待上线 → 已上线` 流水线与正交阻塞态跟踪需求与缺陷，顶栏物理分离展示 `Brain` 与 `Agent` 双账本，支持点击一键滑出抽屉核验代码与测试证明：
+
+![NavMark 五阶段工作台看板](./docs/screenshots/workbench-drawer-light.png)
+
+### 3. 10 秒 AI 一键自动配置与通用 MCP 控制中心（亮色 CAD）
+不想手填表单？一键复制宿主自适应配置指令丢给 Claude Code、Codex、Cursor、Windsurf 或任意支持 MCP 的客户端自动配齐；下方亦提供单卡片一键接入、本机目录选择与 `0600` 托管密钥库：
+
+![NavMark 系统设置与 AI 一键配置中心](./docs/screenshots/settings-autopilot-light.png)
+
 ---
 
 ## 为什么选择 NavMark？
