@@ -43,14 +43,18 @@
   },
   "files": [
     "dist/**",
+    "!dist/**/*.map",
     "web/dist/**",
-    "docs/**",
+    "!web/dist/**/*.map",
+    "docs/PLUGIN_SPEC.md",
+    "docs/PLUGIN_SPEC.zh-CN.md",
     "LICENSE",
     "NOTICE",
     "README.md",
     "README.zh-CN.md"
   ],
   "scripts": {
+    "prepublishOnly": "npm run build",
     "build": "npm run build:server && npm run build:hook && npm run build:web",
     "build:server": "tsc -p tsconfig.json",
     "build:hook": "node --input-type=module -e \"import { existsSync } from 'node:fs'; if (existsSync('./scripts/build-hook.mjs')) await import('./scripts/build-hook.mjs');\"",
