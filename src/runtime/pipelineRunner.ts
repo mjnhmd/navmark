@@ -373,6 +373,7 @@ function formatReviewOutcomeNotice(params: {
 
 function buildStagePrompt(params: {
   baseMission: string;
+  inlineContext?: string;
   stage: PipelineStageRole;
   runContextDir: string;
   workspaceCwd?: string;
@@ -381,18 +382,23 @@ function buildStagePrompt(params: {
   forensicBrief?: ForensicBriefPayload | null;
   extraDirective?: string;
 }): string {
+  const hasInline = Boolean(params.inlineContext?.trim());
   const sections = [params.baseMission, ''];
   if (params.stage === 'forensic') {
     sections.push(
       '## Stage: Forensic Diagnosis (READ-ONLY)',
-      '- Inspect relevant source files, git history, and `TASK.md` / `RULES_INDEX.md` in the context bundle.',
+      hasInline
+        ? '- Task details and untrusted ticket/chat reports are inlined below; inspect relevant source files and git history inside your workspace without needing to read outside the workspace unless extra context files (`TOPICS.md` / `RULES_INDEX.md`) are required.'
+        : '- Inspect relevant source files, git history, and `TASK.md` / `RULES_INDEX.md` in the context bundle.',
       '- Do NOT modify any repository files.',
       '- Return your structured JSON diagnosis matching the required output schema.',
     );
   } else if (params.stage === 'edit') {
     sections.push(
       '## Stage: Implementation & Fix',
-      '- Apply minimal, targeted code changes inside the workspace to satisfy `TASK.md`.',
+      hasInline
+        ? '- Task details and untrusted ticket/chat reports are inlined below; start directly in your workspace and apply minimal, targeted code changes to satisfy the task (no need to read `TASK.md` or `untrusted/*` outside the workspace unless truncated).'
+        : '- Apply minimal, targeted code changes inside the workspace to satisfy `TASK.md`.',
       '- Open any matching `rules/RULE-<id>.md` referenced in `RULES_INDEX.md` before editing guarded modules, and list opened IDs in `openedRuleIds`.',
       '- Do NOT run `git commit` or `git push`; NavMark Host runs trusted verification checks and commits clean changes automatically.',
       ...(params.hostManagesReview
@@ -418,10 +424,14 @@ function buildStagePrompt(params: {
             `- Target workspace: \`${params.workspaceCwd}\`${params.branch ? ` (branch: \`${params.branch}\`)` : ''}`,
           ]
         : []),
-      `- Inspect the clean session diff at \`${join(params.runContextDir, 'REVIEW.diff')}\` alongside \`TASK.md\`, \`RULES_INDEX.md\`, and the target workspace files.`,
+      `- Inspect the clean session diff at \`${join(params.runContextDir, 'REVIEW.diff')}\` alongside the inlined task details${hasInline ? '' : ' (`TASK.md`)'}, \`RULES_INDEX.md\`, and the target workspace files.`,
       '- Do NOT modify any files and do NOT run git commit / git push.',
       '- Set `verdict` to `"block"` ONLY for concrete correctness, regression, security, or scope defects (`severity: "must_fix"`).',
     );
+  }
+
+  if (params.inlineContext?.trim()) {
+    sections.push('', params.inlineContext.trim());
   }
 
   if (params.extraDirective?.trim()) {
@@ -765,6 +775,7 @@ export async function runAgentPipeline(
     if (shouldRunForensic) {
       const forensicPrompt = buildStagePrompt({
         baseMission: runCtx.missionPrompt,
+        inlineContext: runCtx.inlineContextBlock,
         stage: 'forensic',
         runContextDir: runCtx.runContextDir,
       });
@@ -906,6 +917,7 @@ export async function runAgentPipeline(
     // ========================================================================
     const editPrompt = buildStagePrompt({
       baseMission: runCtx.missionPrompt,
+      inlineContext: runCtx.inlineContextBlock,
       stage: 'edit',
       runContextDir: runCtx.runContextDir,
       hostManagesReview: shouldRunReview,
@@ -1189,6 +1201,7 @@ export async function runAgentPipeline(
 
       const reviewPrompt = buildStagePrompt({
         baseMission: runCtx.missionPrompt,
+        inlineContext: runCtx.inlineContextBlock,
         stage: 'review',
         runContextDir: runCtx.runContextDir,
         workspaceCwd: workspace.cwd,
@@ -1538,6 +1551,27 @@ export async function runAgentPipeline(
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    const redactedMsg = redactText(msg).slice(0, 320);
+    try {
+      recordAutomationStep(db, {
+        runId,
+        stage: 'dispatch',
+        module: 'agent_execution',
+        action: 'pipeline_failed',
+        targetKind: options.itemId ? 'item' : options.inboxEventId ? 'inbox_event' : 'agent_runtime',
+        targetId: options.itemId ?? options.inboxEventId ?? runtime.id,
+        title: `Pipeline failed (${runtime.id})${options.itemId ? ` on ${options.itemId}` : ''}`,
+        reason: redactedMsg,
+        outputJson: {
+          itemId: options.itemId ?? null,
+          inboxEventId: options.inboxEventId ?? null,
+          runtimeId: runtime.id,
+        },
+        status: 'failed',
+      });
+    } catch {
+      // keep original error propagation intact
+    }
     finishAutomationRun(db, runId, {
       status: 'failed',
       errorText: msg,

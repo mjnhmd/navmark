@@ -969,6 +969,13 @@ export type InboxEventKind = (typeof INBOX_EVENT_KINDS)[number];
 export const INBOX_HANDLING_STATUSES = ['pending', 'processed', 'ignored'] as const;
 export type InboxHandlingStatus = (typeof INBOX_HANDLING_STATUSES)[number];
 
+export interface DispatchFailureInfo {
+  error: string;
+  at: string;
+  runId?: string | null;
+  action?: string | null;
+}
+
 export interface InboxEventRecord {
   id: string;
   sourcePlugin: string;
@@ -991,6 +998,7 @@ export interface InboxEventRecord {
   linkedItemId: string | null;
   duplicateItemId: string | null;
   dispatchedSessionId: string | null;
+  lastDispatchFailure?: DispatchFailureInfo | null;
   payload: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;

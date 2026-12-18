@@ -178,6 +178,7 @@ export interface PipelineInboxEvent {
   linkedItemId: string | null;
   duplicateItemId: string | null;
   dispatchedSessionId: string | null;
+  lastDispatchFailure: { error: string; at: string; runId?: string | null; action?: string | null } | null;
   summary: string;
   updatedAt: string;
 }
@@ -663,6 +664,7 @@ function mapInboxEventRecord(raw: InboxEventRecord): PipelineInboxEvent {
     linkedItemId: raw.linkedItemId,
     duplicateItemId: raw.duplicateItemId,
     dispatchedSessionId: raw.dispatchedSessionId,
+    lastDispatchFailure: raw.lastDispatchFailure ?? null,
     summary,
     updatedAt: raw.updatedAt,
   };

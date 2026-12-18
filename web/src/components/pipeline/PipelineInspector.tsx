@@ -761,6 +761,10 @@ export function PipelineInspector({
                       ● Agent 会话处理中 ({ev.dispatchedSessionId.slice(0, 8)})
                       {ev.linkedItemId ? ` → ${ev.linkedItemId}` : ''}
                     </div>
+                  ) : ev.lastDispatchFailure ? (
+                    <div className="po-mono" style={{ color: 'var(--danger)' }}>
+                      ✕ 派单失败：{ev.lastDispatchFailure.error}
+                    </div>
                   ) : null}
 
                   <div className="po-inbox-actions">
@@ -791,6 +795,15 @@ export function PipelineInspector({
                           派发 Agent 处理
                         </button>
                       </>
+                    ) : ev.lastDispatchFailure && !ev.dispatchedSessionId ? (
+                      <button
+                        type="button"
+                        className="po-btn-key po-btn-sm po-btn-accent"
+                        disabled={isBusy}
+                        onClick={() => onInboxAction(ev.id, 'dispatch')}
+                      >
+                        重试派发
+                      </button>
                     ) : null}
                     {linkedItemId ? (
                       <button

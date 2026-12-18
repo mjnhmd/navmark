@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { openDb, type Db } from '../../src/db/index.js';
+import { upsertAgentSession } from '../../src/domain/agentSessions.js';
 import { recordAutomationStep } from '../../src/domain/automationAudit.js';
 import {
   getInboxEvent,
@@ -977,5 +978,66 @@ describe('src/server HTTP API, plugin boundary fault-isolation & SPA serving', (
       .get();
     expect(failStep?.status).toBe('warning');
     expect(failStep?.reason).toContain('Runtime bridge unavailable');
+
+    // 8. Inbox & Workbench APIs surface lastDispatchFailure until a newer agent_session succeeds
+    const promotedItemId = failTriage.promoted[0]!.id;
+    const inboxFailRes = await app.request('http://127.0.0.1:4790/api/inbox/events?status=processed');
+    expect(inboxFailRes.status).toBe(200);
+    const inboxFailJson = (await inboxFailRes.json()) as {
+      events: Array<{
+        id: string;
+        linkedItemId: string | null;
+        lastDispatchFailure?: { error: string; at: string } | null;
+      }>;
+    };
+    const failedEv = inboxFailJson.events.find((e) => e.linkedItemId === promotedItemId);
+    expect(failedEv?.lastDispatchFailure?.error).toContain('Runtime bridge unavailable');
+
+    const wbFailRes = await app.request(
+      `http://127.0.0.1:4790/api/workbench/items/${encodeURIComponent(promotedItemId)}`,
+    );
+    expect(wbFailRes.status).toBe(200);
+    const wbFailJson = (await wbFailRes.json()) as {
+      lastDispatchFailure?: { error: string; at: string } | null;
+    };
+    expect(wbFailJson.lastDispatchFailure?.error).toContain('Runtime bridge unavailable');
+
+    // Once a retry creates a live agent_session after the failure timestamp, failure warning clears
+    const futureIso = new Date(Date.now() + 5_000).toISOString();
+    upsertAgentSession(db!, {
+      sessionId: 'sess-retry-ok',
+      runtimePlugin: 'acme-runtime',
+      origin: 'navmark_manual',
+      projectKey: project.projectKey,
+      cwd: repoDir,
+      itemId: promotedItemId,
+      inboxEventRef: failedEv!.id,
+      title: 'Retry session',
+      status: 'running',
+      settled: false,
+    });
+    db!.prepare('UPDATE agent_session SET created_at = ? WHERE session_id = ?').run(
+      futureIso,
+      'sess-retry-ok',
+    );
+
+    const inboxClearedRes = await app.request('http://127.0.0.1:4790/api/inbox/events?status=processed');
+    const inboxClearedJson = (await inboxClearedRes.json()) as {
+      events: Array<{
+        linkedItemId: string | null;
+        lastDispatchFailure?: { error: string } | null;
+      }>;
+    };
+    expect(
+      inboxClearedJson.events.find((e) => e.linkedItemId === promotedItemId)?.lastDispatchFailure ?? null,
+    ).toBeNull();
+
+    const wbClearedRes = await app.request(
+      `http://127.0.0.1:4790/api/workbench/items/${encodeURIComponent(promotedItemId)}`,
+    );
+    const wbClearedJson = (await wbClearedRes.json()) as {
+      lastDispatchFailure?: { error: string } | null;
+    };
+    expect(wbClearedJson.lastDispatchFailure ?? null).toBeNull();
   });
 });

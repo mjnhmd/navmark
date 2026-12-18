@@ -1229,8 +1229,27 @@ export function ItemWorkbenchDrawer({
                       <i className="wb-thread-dot" aria-hidden="true" />
                       {sessionStatusLabel(activeSession.status)}
                     </span>
+                  ) : data?.lastDispatchFailure ? (
+                    <span className="badge badge-danger">
+                      {pick('Dispatch failed', '派单失败')}
+                    </span>
                   ) : null}
                 </div>
+
+                {data?.lastDispatchFailure ? (
+                  <div className="wb-alert wb-alert-danger" role="alert">
+                    <div>
+                      <strong>{pick('Last dispatch failed', '上次派单失败')}</strong>
+                      {' · '}
+                      <span className="mono" style={{ fontSize: 12 }}>
+                        {formatTime(data.lastDispatchFailure.at)}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 13, overflowWrap: 'anywhere' }}>
+                      {data.lastDispatchFailure.error}
+                    </div>
+                  </div>
+                ) : null}
 
                 {staleness?.status === 'stale' && staleness.whyStale ? (
                   <div className="wb-alert wb-alert-warn" role="status">

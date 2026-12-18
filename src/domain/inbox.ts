@@ -39,6 +39,7 @@ import {
   INBOX_CHANNEL_TYPES,
   INBOX_EVENT_KINDS,
   INBOX_HANDLING_STATUSES,
+  type DispatchFailureInfo,
   type InboxChannelType,
   type InboxEventKind,
   type InboxEventRecord,
@@ -256,11 +257,146 @@ export function ingestInboxBatch(
   return { upsertedEvents, insertedSignals };
 }
 
+function attachLatestDispatchFailures(
+  db: Db,
+  events: InboxEventRecord[],
+): InboxEventRecord[] {
+  if (events.length === 0) return events;
+  try {
+    const eventIds = events.map((e) => e.id);
+    const linkedItemIds = Array.from(
+      new Set(events.map((e) => e.linkedItemId).filter((id): id is string => Boolean(id))),
+    );
+
+    const failureByEventId = new Map<string, DispatchFailureInfo>();
+    const failureByItemId = new Map<string, DispatchFailureInfo>();
+
+    const evPlaceholders = eventIds.map(() => '?').join(', ');
+    const evFailRows = db
+      .prepare<{
+        target_id: string;
+        run_id: string | null;
+        action: string;
+        reason: string | null;
+        title: string;
+        created_at: string;
+      }>(
+        `SELECT target_id, run_id, action, reason, title, created_at
+           FROM automation_step
+          WHERE target_kind = 'inbox_event'
+            AND action IN ('auto_dispatch_failed', 'pipeline_failed')
+            AND target_id IN (${evPlaceholders})
+          ORDER BY created_at DESC, id DESC`,
+      )
+      .all(...eventIds);
+    for (const row of evFailRows) {
+      if (!failureByEventId.has(row.target_id)) {
+        failureByEventId.set(row.target_id, {
+          error: (row.reason?.trim() || row.title || 'Dispatch failed').trim(),
+          at: row.created_at,
+          runId: row.run_id,
+          action: row.action,
+        });
+      }
+    }
+
+    if (linkedItemIds.length > 0) {
+      const itemPlaceholders = linkedItemIds.map(() => '?').join(', ');
+      const itemFailRows = db
+        .prepare<{
+          target_id: string;
+          run_id: string | null;
+          action: string;
+          reason: string | null;
+          title: string;
+          created_at: string;
+        }>(
+          `SELECT target_id, run_id, action, reason, title, created_at
+             FROM automation_step
+            WHERE target_kind = 'item'
+              AND action IN ('pipeline_failed', 'background_pipeline_failed')
+              AND target_id IN (${itemPlaceholders})
+            ORDER BY created_at DESC, id DESC`,
+        )
+        .all(...linkedItemIds);
+      for (const row of itemFailRows) {
+        if (!failureByItemId.has(row.target_id)) {
+          failureByItemId.set(row.target_id, {
+            error: (row.reason?.trim() || row.title || 'Pipeline failed').trim(),
+            at: row.created_at,
+            runId: row.run_id,
+            action: row.action,
+          });
+        }
+      }
+    }
+
+    if (failureByEventId.size === 0 && failureByItemId.size === 0) {
+      return events;
+    }
+
+    const latestSessionByEventId = new Map<string, string>();
+    const latestSessionByItemId = new Map<string, string>();
+    const sessEvRows = db
+      .prepare<{ inbox_event_ref: string; max_at: string }>(
+        `SELECT inbox_event_ref, MAX(created_at) AS max_at
+           FROM agent_session
+          WHERE inbox_event_ref IN (${evPlaceholders})
+          GROUP BY inbox_event_ref`,
+      )
+      .all(...eventIds);
+    for (const r of sessEvRows) {
+      if (r.inbox_event_ref && r.max_at) latestSessionByEventId.set(r.inbox_event_ref, r.max_at);
+    }
+
+    if (linkedItemIds.length > 0) {
+      const itemPlaceholders = linkedItemIds.map(() => '?').join(', ');
+      const sessItemRows = db
+        .prepare<{ item_id: string; max_at: string }>(
+          `SELECT item_id, MAX(created_at) AS max_at
+             FROM agent_session
+            WHERE item_id IN (${itemPlaceholders})
+            GROUP BY item_id`,
+        )
+        .all(...linkedItemIds);
+      for (const r of sessItemRows) {
+        if (r.item_id && r.max_at) latestSessionByItemId.set(r.item_id, r.max_at);
+      }
+    }
+
+    return events.map((ev) => {
+      const directFail = failureByEventId.get(ev.id) ?? null;
+      const itemFail = ev.linkedItemId ? (failureByItemId.get(ev.linkedItemId) ?? null) : null;
+      let latestFail: DispatchFailureInfo | null = directFail;
+      if (itemFail && (!latestFail || itemFail.at > latestFail.at)) {
+        latestFail = itemFail;
+      }
+      if (!latestFail) return ev;
+
+      const latestSessAt = [
+        latestSessionByEventId.get(ev.id) ?? '',
+        ev.linkedItemId ? (latestSessionByItemId.get(ev.linkedItemId) ?? '') : '',
+      ]
+        .filter(Boolean)
+        .sort()
+        .pop();
+
+      if (latestSessAt ? latestSessAt >= latestFail.at : Boolean(ev.dispatchedSessionId)) {
+        return { ...ev, lastDispatchFailure: null };
+      }
+      return { ...ev, lastDispatchFailure: latestFail };
+    });
+  } catch {
+    return events;
+  }
+}
+
 export function getInboxEvent(db: Db, eventId: string): InboxEventRecord | null {
   const row = db
     .prepare<Record<string, unknown>>('SELECT * FROM inbox_event WHERE id = ?')
     .get(eventId);
-  return row ? mapInboxEventRow(row) : null;
+  if (!row) return null;
+  return attachLatestDispatchFailures(db, [mapInboxEventRow(row)])[0] ?? null;
 }
 
 export function listInboxEvents(
@@ -293,7 +429,7 @@ export function listInboxEvents(
         ORDER BY last_ts_ms DESC, id DESC LIMIT ?`,
     )
     .all(...params, limit);
-  return rows.map(mapInboxEventRow);
+  return attachLatestDispatchFailures(db, rows.map(mapInboxEventRow));
 }
 
 export function queryRecentSignals(

@@ -362,6 +362,21 @@ describe('Purified Deterministic Domain Layer & Lossless Legacy Migration', () =
     });
     expect(existsSync(join(cleanTree.runContextDir, 'TASK.md'))).toBe(true);
     expect(existsSync(join(cleanTree.runContextDir, 'untrusted', 'ticket-1.md'))).toBe(true);
+    expect(cleanTree.inlineContextBlock).toContain('Clean task context');
+    expect(cleanTree.inlineContextBlock).toContain('<untrusted-source source="ticket:1">');
+    expect(cleanTree.inlineContextBlock).toContain('User report body');
+
+    // Tripwire also protects untrusted inlined reports against credential leaks
+    const leakedUntrustedSecret = 'untrusted_inline_secret_token_987654';
+    await expect(
+      buildRunContextTree(db, {
+        cwd: repoDir,
+        baseDir: runCtxRoot,
+        title: 'Clean title with secret in untrusted body',
+        untrustedBlocks: [{ name: 'tracker', source: 'tracker:1', content: `token=${leakedUntrustedSecret}` }],
+        extraSecretsForTripwire: [leakedUntrustedSecret],
+      }),
+    ).rejects.toThrow(/Credential Tripwire blocked/);
 
     const leakedEnvSecret = 'custom_unredacted_secret_phrase_424242';
     await expect(

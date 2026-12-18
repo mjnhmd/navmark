@@ -488,6 +488,13 @@ export function InboxPage({
                         ) : null}
                         {ev.dispatchedSessionId ? (
                           <span className="badge">{pick('Dispatched', '已调起')}</span>
+                        ) : ev.lastDispatchFailure ? (
+                          <span
+                            className="badge badge-danger"
+                            title={ev.lastDispatchFailure.error}
+                          >
+                            {pick('Dispatch failed', '派单失败')}
+                          </span>
                         ) : null}
                       </div>
                     </button>
@@ -504,6 +511,14 @@ export function InboxPage({
                   <span className="badge">{selectedEvent.sourcePlugin}</span>
                   <span className="badge">{kindLabel(selectedEvent.kind)}</span>
                   <span className="badge">{selectedEvent.handlingStatus}</span>
+                  {selectedEvent.lastDispatchFailure ? (
+                    <span
+                      className="badge badge-danger"
+                      title={selectedEvent.lastDispatchFailure.error}
+                    >
+                      {pick('Dispatch failed', '派单失败')}
+                    </span>
+                  ) : null}
                   {selectedEvent.trackerKey ? (
                     selectedEvent.trackerUrl ? (
                       <a
@@ -542,6 +557,25 @@ export function InboxPage({
                   <p className="muted" style={{ fontSize: 13, marginTop: 4 }}>
                     {pick('Triage note:', '分诊备注：')} {selectedEvent.handlingReason}
                   </p>
+                ) : null}
+
+                {selectedEvent.lastDispatchFailure ? (
+                  <div
+                    className="wb-alert wb-alert-danger"
+                    role="alert"
+                    style={{ marginTop: 10 }}
+                  >
+                    <div>
+                      <strong>{pick('Auto-dispatch failed', '自动派单失败')}</strong>
+                      {' · '}
+                      <span className="mono" style={{ fontSize: 12 }}>
+                        {formatTime(selectedEvent.lastDispatchFailure.at)}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 13, overflowWrap: 'anywhere' }}>
+                      {selectedEvent.lastDispatchFailure.error}
+                    </div>
+                  </div>
                 ) : null}
 
                 <div
@@ -594,7 +628,9 @@ export function InboxPage({
                     disabled={busyId === selectedEvent.id}
                     onClick={() => void handleDispatch(selectedEvent)}
                   >
-                    {t('inbox.dispatch')}
+                    {selectedEvent.lastDispatchFailure
+                      ? pick('Retry dispatch', '重试派单')
+                      : t('inbox.dispatch')}
                   </button>
 
                   {selectedEvent.handlingStatus !== 'ignored' ? (

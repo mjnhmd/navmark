@@ -22,6 +22,7 @@ import type {
   CombinedQuotaSummary,
   CommitRecord,
   DeliveryEntry,
+  DispatchFailureInfo,
   DualTokenSummary,
   EvalCandidateSnapshot,
   EvalDifficultyTier,
@@ -811,6 +812,7 @@ export interface ItemWorkbenchDetail {
   activeBranch: string | null;
   agentSessions: AgentSessionRecord[];
   activeSession: AgentSessionRecord | null;
+  lastDispatchFailure?: DispatchFailureInfo | null;
   harvest: SessionHarvest | null;
   staleness: RunmarkStalenessExplanation | null;
   triggeredRules: RuleEvaluation[];
@@ -936,6 +938,7 @@ export type {
   CombinedQuotaSummary,
   CommitRecord,
   DeliveryEntry,
+  DispatchFailureInfo,
   DualTokenSummary,
   EvalCandidateSnapshot,
   EvalDifficultyTier,

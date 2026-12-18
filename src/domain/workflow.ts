@@ -40,6 +40,7 @@ import { listRuleEvaluationsForSession } from './ruleAttribution.js';
 import { getLatestItemHarvest, getSessionHarvest } from './sessionHarvest.js';
 import type {
   AgentSessionRecord,
+  DispatchFailureInfo,
   DualTokenSummary,
   EvolutionPulse24h,
   ExternalOriginThread,
@@ -215,6 +216,7 @@ export interface ItemWorkbenchDetail {
   activeBranch: string | null;
   agentSessions: AgentSessionRecord[];
   activeSession: AgentSessionRecord | null;
+  lastDispatchFailure?: DispatchFailureInfo | null;
   harvest: SessionHarvest | null;
   staleness: RunmarkStalenessExplanation | null;
   triggeredRules: RuleEvaluation[];
@@ -900,6 +902,44 @@ export function getItemWorkbenchDetail(
     briefExtractor: options.briefExtractor,
   });
 
+  let lastDispatchFailure: DispatchFailureInfo | null = null;
+  try {
+    const itemIdPattern = `%"itemId":"${detail.id}"%`;
+    const failRow = db
+      .prepare<{
+        run_id: string | null;
+        action: string;
+        reason: string | null;
+        title: string;
+        created_at: string;
+      }>(
+        `SELECT run_id, action, reason, title, created_at
+           FROM automation_step
+          WHERE (target_kind = 'item' AND target_id = ? AND action IN ('pipeline_failed', 'background_pipeline_failed'))
+             OR (target_kind = 'inbox_event' AND action = 'auto_dispatch_failed' AND output_json LIKE ?)
+          ORDER BY created_at DESC, id DESC
+          LIMIT 1`,
+      )
+      .get(detail.id, itemIdPattern);
+    if (failRow) {
+      const newestSessionAt = agentSessions
+        .map((s) => s.createdAt)
+        .filter(Boolean)
+        .sort()
+        .pop();
+      if (!newestSessionAt || failRow.created_at > newestSessionAt) {
+        lastDispatchFailure = {
+          error: (failRow.reason?.trim() || failRow.title || 'Dispatch failed').trim(),
+          at: failRow.created_at,
+          runId: failRow.run_id,
+          action: failRow.action,
+        };
+      }
+    }
+  } catch {
+    // ignore minimal DB test fixtures without automation_step
+  }
+
   const relatedItemsSummary = detail.itemRelations.slice(0, 8).map((rel) => ({
     id: rel.item.id,
     kind: rel.item.kind,
@@ -942,6 +982,7 @@ export function getItemWorkbenchDetail(
       null,
     agentSessions,
     activeSession,
+    lastDispatchFailure,
     harvest,
     staleness,
     triggeredRules,
