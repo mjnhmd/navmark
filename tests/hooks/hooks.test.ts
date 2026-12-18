@@ -24,6 +24,7 @@ import {
   syncFastProjectCache,
 } from '../../src/domain/projects.js';
 import { getSessionHarvest } from '../../src/domain/sessionHarvest.js';
+import { runAgentSurfaceDoctor } from '../../src/domain/surfaceDoctor.js';
 import {
   connectAgentHooks,
   disconnectAgentHooks,
@@ -444,5 +445,74 @@ describe('Zero-Prompt Passive Lifecycle Hooks (<50ms Standalone Bundle & Anti-Ha
     );
     expect(readFileSync(postCommitPath, 'utf8')).toContain('existing-husky-hook');
     expect(readFileSync(postCommitPath, 'utf8')).not.toContain('# navmark:hook:begin');
+  });
+
+  it('omits unsupported PostToolUseFailure from Codex hooks, prunes stale NavMark events, and passes surfaceDoctor in Zero-Prompt mode', () => {
+    // Seed a stale Codex hooks.json containing obsolete NavMark PostToolUseFailure + a user hook + empty array
+    mkdirSync(join(agentHome, '.claude'), { recursive: true });
+    mkdirSync(join(agentHome, '.codex'), { recursive: true });
+    writeFileSync(
+      join(agentHome, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { PreToolUse: [] } }),
+      'utf8',
+    );
+    writeFileSync(
+      join(agentHome, '.codex', 'hooks.json'),
+      JSON.stringify({
+        hooks: {
+          PostToolUseFailure: [
+            {
+              matcher: 'Bash',
+              hooks: [{ type: 'command', command: "node '/tmp/dist/hook-entry.mjs' PostToolUseFailure" }],
+            },
+          ],
+          Stop: [{ hooks: [{ type: 'command', command: 'echo user-codex-stop' }] }],
+        },
+      }),
+      'utf8',
+    );
+
+    connectAgentHooks({
+      onlyDetected: false,
+      agentHome,
+      navmarkHome: navHome,
+    });
+
+    const claudeSettings = JSON.parse(
+      readFileSync(join(agentHome, '.claude', 'settings.json'), 'utf8'),
+    ) as { hooks: Record<string, unknown[]> };
+    expect(claudeSettings.hooks.PostToolUseFailure).toBeDefined();
+    expect(claudeSettings.hooks.PreToolUse).toEqual([]);
+
+    const codexHooks = JSON.parse(
+      readFileSync(join(agentHome, '.codex', 'hooks.json'), 'utf8'),
+    ) as { hooks: Record<string, unknown[]> };
+    expect(codexHooks.hooks.PostToolUseFailure).toBeUndefined();
+    expect(codexHooks.hooks.UserPromptSubmit).toBeDefined();
+    expect(JSON.stringify(codexHooks.hooks.Stop)).toContain('user-codex-stop');
+
+    const doctorClean = runAgentSurfaceDoctor({ home: agentHome });
+    expect(doctorClean.ok).toBe(true);
+    expect(doctorClean.issues).toEqual([]);
+    expect(doctorClean.currentAgents).toEqual(['claude-code', 'codex', 'cursor', 'windsurf']);
+
+    // Manually injecting unsupported PostToolUseFailure into Codex hooks.json must still fail doctor
+    writeFileSync(
+      join(agentHome, '.codex', 'hooks.json'),
+      JSON.stringify({
+        hooks: {
+          ...codexHooks.hooks,
+          PostToolUseFailure: [{ hooks: [{ type: 'command', command: 'echo bad' }] }],
+        },
+      }),
+      'utf8',
+    );
+    const doctorInvalid = runAgentSurfaceDoctor({ home: agentHome });
+    expect(doctorInvalid.ok).toBe(false);
+    expect(
+      doctorInvalid.issues.some(
+        (i) => i.agent === 'codex' && i.severity === 'error' && i.message.includes('PostToolUseFailure'),
+      ),
+    ).toBe(true);
   });
 });

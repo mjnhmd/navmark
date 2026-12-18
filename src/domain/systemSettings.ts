@@ -127,8 +127,11 @@ function hasCodexTomlMcpNavmark(filePath: string): boolean {
   }
 }
 
-export function inspectAgentConnectors(userHome: string = homedir()): AgentConnectorStatus[] {
-  const aHome = agentHomeDir(userHome);
+export function inspectAgentConnectors(
+  userHome: string = homedir(),
+  options: { resolveEnv?: boolean } = {},
+): AgentConnectorStatus[] {
+  const aHome = options.resolveEnv === false ? resolve(userHome) : agentHomeDir(userHome);
 
   return CONNECTABLE_AGENTS.map((id): AgentConnectorStatus => {
     if (id === 'claude-code') {

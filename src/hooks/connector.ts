@@ -7,10 +7,11 @@
  * Zero-Prompt Design:
  * - Installs zero lines into `CLAUDE.md` or `AGENTS.md` by default!
  * - Configures native MCP servers + `dist/hook-entry.mjs` lifecycle hooks:
- *   1) Claude Code: `~/.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `PostToolUse`
- *      without `Read`, `PostToolUseFailure`, `Stop`) + `~/.claude.json` (`mcpServers.navmark`).
+ *   1) Claude Code: `~/.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `PostToolUse`,
+ *      `PostToolUseFailure`, `Stop`) + `~/.claude.json` (`mcpServers.navmark`).
  *   2) Codex CLI: `~/.codex/config.toml` (`[features] hooks = true` + `[mcp_servers.navmark]`) +
- *      `~/.codex/hooks.json` (`SessionStart`, `PostToolUse` without `Read`, `Stop`).
+ *      `~/.codex/hooks.json` (`SessionStart`, `UserPromptSubmit`, `PostToolUse`, `Stop`; Codex does
+ *      not support `PostToolUseFailure`).
  *   3) Cursor & Windsurf: `~/.cursor/mcp.json` & `~/.codeium/windsurf/mcp_config.json`.
  *   4) Optional Chained Git Hooks (`--git`): idempotently appends `# navmark:hook:begin...end`
  *      in `post-commit` & `pre-push`, preserving existing Husky/Lefthook scripts.
@@ -135,7 +136,19 @@ function mergeEventHookGroups(
   existingHooksObj: Record<string, unknown>,
   spec: Record<string, { matcher?: string; command: string }>,
 ): Record<string, unknown> {
-  const next: Record<string, unknown> = { ...existingHooksObj };
+  const next: Record<string, unknown> = {};
+  for (const [eventName, list] of Object.entries(existingHooksObj)) {
+    if (!Array.isArray(list)) {
+      next[eventName] = list;
+      continue;
+    }
+    const filtered = list.filter((item) => !isNavmarkHookGroup(item));
+    // Preserve pre-existing user entries (including user-created empty arrays),
+    // but drop event keys that only existed for obsolete NavMark hooks.
+    if (filtered.length > 0 || list.length === 0) {
+      next[eventName] = filtered;
+    }
+  }
   for (const [eventName, def] of Object.entries(spec)) {
     const prevList = Array.isArray(next[eventName]) ? (next[eventName] as unknown[]) : [];
     const cleaned = prevList.filter((item) => !isNavmarkHookGroup(item));
@@ -383,10 +396,6 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
         PostToolUse: {
           matcher: 'Bash|Edit|Write|apply_patch|exec_command|Read|Grep|Glob|LS',
           command: buildHookCommand(nodeExec, hookScriptPath, 'PostToolUse', navHome),
-        },
-        PostToolUseFailure: {
-          matcher: 'Bash|Edit|Write|apply_patch|exec_command',
-          command: buildHookCommand(nodeExec, hookScriptPath, 'PostToolUseFailure', navHome),
         },
         Stop: {
           command: buildHookCommand(nodeExec, hookScriptPath, 'Stop', navHome),

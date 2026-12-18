@@ -20,6 +20,7 @@ import {
   SUPPORTED_AGENTS,
   type SupportedAgent,
 } from './agentIntegration.js';
+import { inspectAgentConnectors } from './systemSettings.js';
 
 export interface SurfaceDoctorSpec {
   name: SupportedAgent;
@@ -29,17 +30,27 @@ export interface SurfaceDoctorSpec {
   hookEvents: ReadonlySet<string>;
 }
 
-const VALID_HOOK_EVENTS = new Set<string>([
+const CODEX_HOOK_EVENTS = new Set<string>([
+  'PreModelRequest',
+  'PostModelRequest',
   'PreToolUse',
-  'PostToolUse',
   'PermissionRequest',
+  'PostToolUse',
   'PreCompact',
   'PostCompact',
   'SessionStart',
+  'SessionEnd',
+  'UserPromptSubmit',
   'SubagentStart',
   'SubagentStop',
-  'UserPromptSubmit',
   'Stop',
+  'Interrupt',
+]);
+
+const CLAUDE_HOOK_EVENTS = new Set<string>([
+  ...CODEX_HOOK_EVENTS,
+  'PostToolUseFailure',
+  'Notification',
 ]);
 
 export const SURFACE_SPECS: Record<SupportedAgent, SurfaceDoctorSpec> = {
@@ -48,28 +59,28 @@ export const SURFACE_SPECS: Record<SupportedAgent, SurfaceDoctorSpec> = {
     alwaysOnMaxChars: 12_000,
     hardTruncateBytes: null,
     hooksPathRel: null,
-    hookEvents: VALID_HOOK_EVENTS,
+    hookEvents: CLAUDE_HOOK_EVENTS,
   },
   codex: {
     name: 'codex',
     alwaysOnMaxChars: 8_000,
     hardTruncateBytes: 32_768,
     hooksPathRel: '.codex/hooks.json',
-    hookEvents: VALID_HOOK_EVENTS,
+    hookEvents: CODEX_HOOK_EVENTS,
   },
   cursor: {
     name: 'cursor',
     alwaysOnMaxChars: 12_000,
     hardTruncateBytes: null,
     hooksPathRel: null,
-    hookEvents: VALID_HOOK_EVENTS,
+    hookEvents: CLAUDE_HOOK_EVENTS,
   },
   windsurf: {
     name: 'windsurf',
     alwaysOnMaxChars: 12_000,
     hardTruncateBytes: null,
     hooksPathRel: null,
-    hookEvents: VALID_HOOK_EVENTS,
+    hookEvents: CLAUDE_HOOK_EVENTS,
   },
 };
 
@@ -91,7 +102,7 @@ export interface SurfaceDoctorReport {
 export function validateHooksJsonContent(
   fileLabel: string,
   rawJson: string,
-  validEvents: ReadonlySet<string> = VALID_HOOK_EVENTS,
+  validEvents: ReadonlySet<string> = CODEX_HOOK_EVENTS,
 ): string[] {
   const errs: string[] = [];
   let doc: unknown;
@@ -181,6 +192,9 @@ export function runAgentSurfaceDoctor(
     : SUPPORTED_AGENTS;
   const installedTargets = agentTargets(home, names).filter((t) => t.installed);
   const dryConnections = connectAgents(installedTargets, { dryRun: true });
+  const connectorByAgent = new Map(
+    inspectAgentConnectors(home, { resolveEnv: false }).map((entry) => [entry.id, entry]),
+  );
 
   const issues: SurfaceCheckIssue[] = [];
   const checkedAgents: string[] = [];
@@ -188,20 +202,28 @@ export function runAgentSurfaceDoctor(
 
   for (const conn of dryConnections) {
     const spec = SURFACE_SPECS[conn.name];
+    const alwaysOnText = existsSync(conn.agentsPath) ? readFileSync(conn.agentsPath, 'utf8') : '';
+    const hasBegin = alwaysOnText.includes(AGENT_BLOCK_BEGIN);
+    const hasEnd = alwaysOnText.includes(AGENT_BLOCK_END);
+    const zeroPromptConnected = connectorByAgent.get(conn.name)?.connected === true;
+
     checkedAgents.push(conn.name);
-    if (conn.current) {
+    if (conn.current || (zeroPromptConnected && !hasBegin && !hasEnd)) {
       currentAgents.push(conn.name);
+    } else if (hasBegin || hasEnd) {
+      issues.push({
+        agent: conn.name,
+        severity: 'warning',
+        message: `${conn.name} NavMark protocol block is outdated (run \`navmark connect --with-instructions\` or \`navmark connect --uninstall\`)`,
+      });
     } else {
       issues.push({
         agent: conn.name,
         severity: 'warning',
-        message: `${conn.name} NavMark protocol block is not installed or outdated (run \`navmark agent install\`)`,
+        message: `${conn.name} is not connected to NavMark MCP/hooks (run \`navmark connect --agents ${conn.name}\`)`,
       });
     }
 
-    const alwaysOnText = existsSync(conn.agentsPath) ? readFileSync(conn.agentsPath, 'utf8') : '';
-    const hasBegin = alwaysOnText.includes(AGENT_BLOCK_BEGIN);
-    const hasEnd = alwaysOnText.includes(AGENT_BLOCK_END);
     if (hasBegin !== hasEnd) {
       issues.push({
         agent: conn.name,
