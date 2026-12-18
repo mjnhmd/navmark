@@ -828,6 +828,10 @@ export async function collectItemExternalOrigins(
   return origins;
 }
 
+const RUNTIME_QUOTA_TTL_MS = 15_000;
+const runtimeQuotaCache = new Map<string, { atMs: number; value: RuntimeQuotaSummary | null }>();
+const runtimeQuotaInFlight = new Map<string, Promise<RuntimeQuotaSummary | null>>();
+
 export async function getPrimaryRuntimeQuota(
   db: Db,
   surface: ActivePluginSurface,
@@ -837,7 +841,19 @@ export async function getPrimaryRuntimeQuota(
     surface.agentRuntimes.find((r) => r.adapter.id === configured && r.adapter.getQuotaSummary) ??
     surface.agentRuntimes.find((r) => r.adapter.getQuotaSummary);
   if (!candidate?.adapter.getQuotaSummary) return null;
-  return withPluginBoundary(
+
+  const isTest = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+  const cacheKey = `${candidate.pluginId}:${candidate.adapter.id}`;
+  if (!isTest) {
+    const cached = runtimeQuotaCache.get(cacheKey);
+    if (cached && Date.now() - cached.atMs < RUNTIME_QUOTA_TTL_MS) {
+      return cached.value;
+    }
+    const inflight = runtimeQuotaInFlight.get(cacheKey);
+    if (inflight) return inflight;
+  }
+
+  const runPromise = withPluginBoundary(
     db,
     {
       pluginId: candidate.pluginId,
@@ -847,7 +863,21 @@ export async function getPrimaryRuntimeQuota(
     },
     (signal) =>
       candidate.adapter.getQuotaSummary!(createPluginContext(db, candidate.pluginId, signal)),
-  );
+  ).then((value) => {
+    if (!isTest) {
+      runtimeQuotaCache.set(cacheKey, { atMs: Date.now(), value });
+    }
+    return value;
+  });
+
+  if (!isTest) {
+    runtimeQuotaInFlight.set(cacheKey, runPromise);
+  }
+  try {
+    return await runPromise;
+  } finally {
+    runtimeQuotaInFlight.delete(cacheKey);
+  }
 }
 
 export async function lookupExternalIssueViaPlugins(

@@ -6,6 +6,8 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -39,7 +41,12 @@ import { buildRunContextTree } from '../../src/domain/runContext.js';
 import { searchAll } from '../../src/domain/search.js';
 import { ingestSettledSessionTree } from '../../src/domain/sessionHarvest.js';
 import { getWorkbench } from '../../src/domain/workbench.js';
-import { getItemWorkbenchDetail, getWorkflowSummary } from '../../src/domain/workflow.js';
+import { fileDigest } from '../../src/domain/codeProbe.js';
+import {
+  getItemWorkbenchDetail,
+  getWorkflowSummary,
+  getWorkflowSummaryAsync,
+} from '../../src/domain/workflow.js';
 import {
   invalidateStaleVerificationsOnEdit,
   recordAttestedVerification,
@@ -847,5 +854,48 @@ describe('Purified Deterministic Domain Layer & Lossless Legacy Migration', () =
     const updatedClaudeMd = readFileSync(claudeMdPath, 'utf8');
     expect(updatedClaudeMd).not.toContain('ppm:agent:begin');
     expect(updatedClaudeMd).toContain('Keep my custom rules.');
+  });
+
+  it('probes dirty repos asynchronously via getWorkflowSummaryAsync and invalidates fileDigest fast-path on edit or symlink swap', async () => {
+    const repoDir = join(tempDir, 'async-dirty-repo');
+    initTestGitRepo(repoDir, { 'src/app.ts': 'export const v = 1;\n' });
+    const project = addProjectByRemote(db, 'git@github.com:acme-oss/async-dirty-repo.git');
+    registerCheckoutRow(db, project.id, repoDir);
+    createItem(db, {
+      kind: 'bug',
+      title: 'Verify async dirty workspace summary',
+      projects: [{ projectKey: project.projectKey }],
+    });
+    writeFileSync(join(repoDir, 'src/app.ts'), 'export const v = 2;\n', 'utf8');
+
+    const prevRoots = process.env.NAVMARK_ROOTS;
+    process.env.NAVMARK_ROOTS = tempDir;
+    try {
+      const asyncWf = await getWorkflowSummaryAsync(db, { probeLocalGit: true });
+      const dirtyEntry = asyncWf.dirtyWorkspaces.find((d) => d.projectKey === project.projectKey);
+      expect(dirtyEntry).toBeDefined();
+      expect(dirtyEntry!.dirtyCount).toBe(1);
+      expect(dirtyEntry!.branch).toBe('main');
+      expect(dirtyEntry!.relatedItemIds).toContain('BUG-0001');
+    } finally {
+      if (prevRoots === undefined) delete process.env.NAVMARK_ROOTS;
+      else process.env.NAVMARK_ROOTS = prevRoots;
+    }
+
+    // fileDigest fast-path cache: hit -> immediate invalidation on edit -> immediate reject on symlink swap
+    const d1 = fileDigest(repoDir, 'src/app.ts');
+    expect(d1).toBeTruthy();
+    expect(fileDigest(repoDir, 'src/app.ts')).toBe(d1);
+
+    writeFileSync(join(repoDir, 'src/app.ts'), 'export const v = 333;\n', 'utf8');
+    const d2 = fileDigest(repoDir, 'src/app.ts');
+    expect(d2).toBeTruthy();
+    expect(d2).not.toBe(d1);
+
+    const outsideSecret = join(tempDir, 'outside.txt');
+    writeFileSync(outsideSecret, 'secret\n', 'utf8');
+    unlinkSync(join(repoDir, 'src/app.ts'));
+    symlinkSync(outsideSecret, join(repoDir, 'src/app.ts'));
+    expect(fileDigest(repoDir, 'src/app.ts')).toBeNull();
   });
 });

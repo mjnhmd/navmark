@@ -100,20 +100,24 @@ export function computeInputsFingerprint(input: {
     .slice(0, 24);
 }
 
-export function captureWorkspaceRunmark(
+function captureWorkspaceRunmarkWithStatus(
   workspaceDir: string,
   options: { inputsFingerprint?: string | null; now?: string } = {},
-): WorkspaceRunmark {
+): { runmark: WorkspaceRunmark; untrackedFiles: Set<string> } {
   const root = resolve(workspaceDir);
   const capturedAt = options.now ?? nowIso();
+  const untrackedFiles = new Set<string>();
   if (!existsSync(root)) {
     return {
-      headSha: null,
-      branch: null,
-      dirtyFileHashes: {},
-      inputsFingerprint: options.inputsFingerprint ?? null,
-      codeFingerprint: computeCodeFingerprint(null, {}),
-      capturedAt,
+      runmark: {
+        headSha: null,
+        branch: null,
+        dirtyFileHashes: {},
+        inputsFingerprint: options.inputsFingerprint ?? null,
+        codeFingerprint: computeCodeFingerprint(null, {}),
+        capturedAt,
+      },
+      untrackedFiles,
     };
   }
 
@@ -127,23 +131,35 @@ export function captureWorkspaceRunmark(
   if (statusRes.ok) {
     for (const rawLine of statusRes.stdout.split('\n')) {
       if (rawLine.length < 4) continue;
+      const isUntracked = rawLine.startsWith('?? ');
       let pathPart = rawLine.slice(3).trim();
       const arrowIdx = pathPart.indexOf(' -> ');
       if (arrowIdx >= 0) pathPart = pathPart.slice(arrowIdx + 4).trim();
       pathPart = pathPart.replace(/^"|"$/g, '');
       if (!pathPart) continue;
       dirtyFileHashes[pathPart] = hashFileOrMissing(root, pathPart);
+      if (isUntracked) untrackedFiles.add(pathPart);
     }
   }
 
   return {
-    headSha,
-    branch,
-    dirtyFileHashes,
-    inputsFingerprint: options.inputsFingerprint ?? null,
-    codeFingerprint: computeCodeFingerprint(headSha, dirtyFileHashes),
-    capturedAt,
+    runmark: {
+      headSha,
+      branch,
+      dirtyFileHashes,
+      inputsFingerprint: options.inputsFingerprint ?? null,
+      codeFingerprint: computeCodeFingerprint(headSha, dirtyFileHashes),
+      capturedAt,
+    },
+    untrackedFiles,
   };
+}
+
+export function captureWorkspaceRunmark(
+  workspaceDir: string,
+  options: { inputsFingerprint?: string | null; now?: string } = {},
+): WorkspaceRunmark {
+  return captureWorkspaceRunmarkWithStatus(workspaceDir, options).runmark;
 }
 
 export function parseStoredRunmark(raw: string | null | undefined): WorkspaceRunmark | null {
@@ -201,7 +217,8 @@ export function diffWorkspaceRunmark(
   } = {},
 ): WorkspaceRunmarkDiff {
   const root = resolve(workspaceDir);
-  const postRunmark = captureWorkspaceRunmark(root, options);
+  const { runmark: postRunmark, untrackedFiles: untrackedSet } =
+    captureWorkspaceRunmarkWithStatus(root, options);
   const preDirty = preRunmark?.dirtyFileHashes ?? {};
   const normRel = (p: string): string => {
     const normRoot = root.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -255,19 +272,6 @@ export function diffWorkspaceRunmark(
     if (diffFilesRes.ok) {
       for (const f of diffFilesRes.stdout.split('\n').map((s) => s.trim()).filter(Boolean)) {
         committedFilesSet.add(f);
-      }
-    }
-  }
-
-  const untrackedSet = new Set<string>();
-  if (existsSync(root)) {
-    const statusRes = runGit(root, ['status', '--porcelain=v1', '-uall']);
-    if (statusRes.ok) {
-      for (const line of statusRes.stdout.split('\n')) {
-        if (line.startsWith('?? ')) {
-          const p = line.slice(3).trim().replace(/^"|"$/g, '');
-          if (p) untrackedSet.add(p);
-        }
       }
     }
   }

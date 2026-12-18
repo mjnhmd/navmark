@@ -207,6 +207,51 @@ function agentsCapability(
       };
 }
 
+const TOPICS_NEEDING_COMPILE_TTL_MS = 15_000;
+const topicsNeedingCompileCache = new Map<
+  string,
+  { watermark: string; atMs: number; count: number }
+>();
+
+function countTopicsNeedingCompileCached(db: Db, dbPath: string | null): number {
+  const isTest = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+  const cacheKey = dbPath ?? ':memory:';
+  const watermarkRow = db
+    .prepare<{ w: string }>(
+      `SELECT COALESCE((SELECT MAX(updated_at) FROM knowledge_topic), '') || '|' ||
+              COALESCE((SELECT COUNT(*) FROM knowledge_topic), 0) || '|' ||
+              COALESCE((SELECT MAX(observed_at) FROM source), '') AS w`,
+    )
+    .get();
+  const watermark = watermarkRow?.w ?? '';
+  const now = Date.now();
+  if (!isTest) {
+    const cached = topicsNeedingCompileCache.get(cacheKey);
+    if (
+      cached &&
+      cached.watermark === watermark &&
+      now - cached.atMs < TOPICS_NEEDING_COMPILE_TTL_MS
+    ) {
+      return cached.count;
+    }
+  }
+  const topicProjects = db
+    .prepare<{ project_key: string }>(
+      'SELECT DISTINCT p.project_key FROM knowledge_topic t JOIN project p ON p.id = t.project_id',
+    )
+    .all();
+  const count = topicProjects.reduce(
+    (total, project) =>
+      total +
+      listTopics(db, project.project_key).filter((topic) => topic.needsCompile).length,
+    0,
+  );
+  if (!isTest) {
+    topicsNeedingCompileCache.set(cacheKey, { watermark, atMs: now, count });
+  }
+  return count;
+}
+
 export function getSystemStatus(db: Db, home = homedir()): SystemStatus {
   const report = getStatusReport(db);
   const installation = readInstallation(home);
@@ -229,17 +274,7 @@ export function getSystemStatus(db: Db, home = homedir()): SystemStatus {
     db,
     "SELECT COUNT(*) AS n FROM doc_digest WHERE state = 'failed'",
   );
-  const topicProjects = db
-    .prepare<{ project_key: string }>(
-      'SELECT DISTINCT p.project_key FROM knowledge_topic t JOIN project p ON p.id = t.project_id',
-    )
-    .all();
-  const topicsNeedingCompile = topicProjects.reduce(
-    (total, project) =>
-      total +
-      listTopics(db, project.project_key).filter((topic) => topic.needsCompile).length,
-    0,
-  );
+  const topicsNeedingCompile = countTopicsNeedingCompileCached(db, dbPath);
   const failedCollects = report.collect.filter((entry) => entry.state === 'failed').length;
   const historyDbExists = existsSync(defaultHistoryDbPath());
 

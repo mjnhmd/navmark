@@ -234,6 +234,45 @@ export interface KnowledgeMetrics {
   byProject: Array<{ projectKey: string; queries: number; emptyRate: number }>;
 }
 
+const KNOWLEDGE_TOPICS_CACHE_TTL_MS = 15_000;
+const knowledgeTopicsCache = new WeakMap<
+  Db,
+  { watermark: string; atMs: number; topics: ReturnType<typeof listTopics> }
+>();
+
+function listAllTopicsCached(db: Db): ReturnType<typeof listTopics> {
+  const isTest = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+  const watermarkRow = db
+    .prepare<{ w: string }>(
+      `SELECT COALESCE((SELECT MAX(updated_at) FROM knowledge_topic), '') || '|' ||
+              COALESCE((SELECT COUNT(*) FROM knowledge_topic), 0) || '|' ||
+              COALESCE((SELECT MAX(observed_at) FROM source), '') AS w`,
+    )
+    .get();
+  const watermark = watermarkRow?.w ?? '';
+  const now = Date.now();
+  if (!isTest) {
+    const cached = knowledgeTopicsCache.get(db);
+    if (
+      cached &&
+      cached.watermark === watermark &&
+      now - cached.atMs < KNOWLEDGE_TOPICS_CACHE_TTL_MS
+    ) {
+      return cached.topics;
+    }
+  }
+  const projectKeys = db
+    .prepare<{ key: string }>(
+      `SELECT DISTINCT p.project_key AS key FROM knowledge_topic t JOIN project p ON p.id = t.project_id`,
+    )
+    .all();
+  const topics = projectKeys.flatMap((row) => listTopics(db, row.key));
+  if (!isTest) {
+    knowledgeTopicsCache.set(db, { watermark, atMs: now, topics });
+  }
+  return topics;
+}
+
 export function knowledgeMetrics(
   db: Db,
   options: { days?: number; now?: Date } = {},
@@ -262,12 +301,7 @@ export function knowledgeMetrics(
     )
     .all(since);
 
-  const projectKeys = db
-    .prepare<{ key: string }>(
-      `SELECT DISTINCT p.project_key AS key FROM knowledge_topic t JOIN project p ON p.id = t.project_id`,
-    )
-    .all();
-  const topics = projectKeys.flatMap((row) => listTopics(db, row.key));
+  const topics = listAllTopicsCached(db);
   const hitRows = db
     .prepare<{ topicId: number; hits: number }>(
       `SELECT top_topic_id AS topicId, COUNT(*) AS hits FROM knowledge_query

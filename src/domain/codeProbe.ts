@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import type { Db } from '../db/index.js';
@@ -459,7 +459,11 @@ export function probeTopicCode(
 }
 
 const MAX_DIGEST_CACHE_ENTRIES = 4_000;
-const digestCache = new Map<string, { mtimeMs: number; size: number; digest: string }>();
+const DIGEST_PATH_REVALIDATE_MS = 15_000;
+const digestCache = new Map<
+  string,
+  { absolute: string; mtimeMs: number; size: number; digest: string; validatedAtMs: number }
+>();
 
 function safeJoin(root: string, path: string): string | null {
   try {
@@ -470,23 +474,57 @@ function safeJoin(root: string, path: string): string | null {
 }
 
 export function fileDigest(root: string, path: string): string | null {
+  const cacheKey = `${root}\0${path}`;
+  const now = Date.now();
+  const cached = digestCache.get(cacheKey);
+  if (cached && now - cached.validatedAtMs < DIGEST_PATH_REVALIDATE_MS) {
+    try {
+      // Single lstat fast-path: catches edits, deletions, and file-replaced-by-symlink immediately
+      // while avoiding ~20 redundant per-segment lstat/realpath syscalls on repeated dashboard polls.
+      const st = lstatSync(cached.absolute);
+      if (!st.isSymbolicLink() && st.isFile() && st.mtimeMs === cached.mtimeMs && st.size === cached.size) {
+        return cached.digest;
+      }
+    } catch {
+      // File missing or unreadable -> fall through to full safeJoin check & cache eviction
+    }
+  }
+
   const absolute = safeJoin(root, path);
-  if (!absolute || !existsSync(absolute)) return null;
+  if (!absolute) {
+    if (cached) digestCache.delete(cacheKey);
+    return null;
+  }
   try {
     const stat = statSync(absolute);
-    if (!stat.isFile()) return null;
-    const cached = digestCache.get(absolute);
-    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    if (!stat.isFile()) {
+      if (cached) digestCache.delete(cacheKey);
+      return null;
+    }
+    if (
+      cached &&
+      cached.absolute === absolute &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.size === stat.size
+    ) {
+      cached.validatedAtMs = now;
       return cached.digest;
     }
     const digest = createHash('sha256').update(readFileSync(absolute)).digest('hex');
-    if (digestCache.size >= MAX_DIGEST_CACHE_ENTRIES && !digestCache.has(absolute)) {
+    if (digestCache.size >= MAX_DIGEST_CACHE_ENTRIES && !digestCache.has(cacheKey)) {
       const oldest = digestCache.keys().next().value;
       if (oldest !== undefined) digestCache.delete(oldest);
     }
-    digestCache.set(absolute, { mtimeMs: stat.mtimeMs, size: stat.size, digest });
+    digestCache.set(cacheKey, {
+      absolute,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      digest,
+      validatedAtMs: now,
+    });
     return digest;
   } catch {
+    if (cached) digestCache.delete(cacheKey);
     return null;
   }
 }

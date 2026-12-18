@@ -256,14 +256,19 @@ export function PipelineOverviewPage({
   const [quickTagSaving, setQuickTagSaving] = useState(false);
 
   const hasAutoSelectedRef = useRef(Boolean(initialSnapshot));
+  const hasLoadedOnceRef = useRef(Boolean(initialSnapshot));
+  const inFlightSnapshotRef = useRef(false);
   const quickTagHoverRef = useRef(false);
   const lastSyncedSpaceIdRef = useRef<string | null>(space?.selectedId ?? null);
 
   const loadSnapshot = useCallback(
     async (silent = false) => {
+      if (inFlightSnapshotRef.current) return;
+      inFlightSnapshotRef.current = true;
       if (!silent) setLoading(true);
       try {
         const next = await loadPipelineOverviewSnapshot();
+        hasLoadedOnceRef.current = true;
         setSnapshot(next);
         onInboxCountsChanged?.(next.intake.counts);
         if (!hasAutoSelectedRef.current) {
@@ -273,21 +278,18 @@ export function PipelineOverviewPage({
       } catch (err) {
         onNotice(`产线总览加载失败：${describeError(err).text}`);
       } finally {
+        inFlightSnapshotRef.current = false;
         setLoading(false);
       }
     },
     [onInboxCountsChanged, onNotice],
   );
 
+  // Single refresh driver: App.tsx increments `refreshSignal` every 30s when visible.
+  // Do NOT stack a second local 30s setInterval here (which previously doubled polling storms).
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    void loadSnapshot(Boolean(initialSnapshot));
-    const timer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && !document.hidden) {
-        void loadSnapshot(true);
-      }
-    }, 30_000);
-    return () => window.clearInterval(timer);
+    void loadSnapshot(hasLoadedOnceRef.current || Boolean(initialSnapshot));
   }, [loadSnapshot, refreshSignal, initialSnapshot]);
 
   // On-demand Item Detail (plainBrief + harvest + triggeredRules + agentSessions)

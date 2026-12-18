@@ -638,6 +638,28 @@ export interface WorkspaceRootSummary {
   diskRepoCount: number;
 }
 
+const WORKSPACE_ROOT_SCAN_TTL_MS = 30_000;
+const childGitRepoCountCache = new Map<string, { mtimeMs: number; atMs: number; count: number }>();
+
+function countChildGitReposCached(absRoot: string, dirMtimeMs: number, maxInspect = 120): number {
+  const isTest = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+  const now = Date.now();
+  if (!isTest) {
+    const cached = childGitRepoCountCache.get(absRoot);
+    if (cached && cached.mtimeMs === dirMtimeMs && now - cached.atMs < WORKSPACE_ROOT_SCAN_TTL_MS) {
+      return cached.count;
+    }
+  }
+  const count = safeCountChildGitRepos(absRoot, maxInspect);
+  if (!isTest) {
+    if (childGitRepoCountCache.size >= 64 && !childGitRepoCountCache.has(absRoot)) {
+      childGitRepoCountCache.clear();
+    }
+    childGitRepoCountCache.set(absRoot, { mtimeMs: dirMtimeMs, atMs: now, count });
+  }
+  return count;
+}
+
 export function inspectWorkspaceRoots(
   db: Db,
   roots: readonly string[],
@@ -648,35 +670,46 @@ export function inspectWorkspaceRoots(
     .prepare<{ project_id: number; path: string }>('SELECT project_id, path FROM checkout')
     .all();
 
+  const resolvedCheckouts = checkouts
+    .filter((row) => Boolean(row.path))
+    .map((row) => {
+      const rowAbs = resolve(row.path);
+      return {
+        projectId: row.project_id,
+        rowAbs,
+        rowReal: safeRealpath(rowAbs),
+      };
+    });
+
   return roots.map((rawRoot) => {
     const absRoot = expandTilde(rawRoot, baseHome);
     const realRoot = safeRealpath(absRoot);
     let exists = false;
+    let dirMtimeMs = 0;
     try {
-      exists = existsSync(absRoot) && statSync(absRoot).isDirectory();
+      const st = statSync(absRoot);
+      exists = st.isDirectory();
+      dirMtimeMs = st.mtimeMs;
     } catch {
       exists = false;
     }
 
     const matchedProjects = new Set<number>();
-    for (const row of checkouts) {
-      if (!row.path) continue;
-      const rowAbs = resolve(row.path);
-      const rowReal = safeRealpath(rowAbs);
+    for (const row of resolvedCheckouts) {
       if (
-        rowAbs === absRoot ||
-        rowAbs.startsWith(`${absRoot}${sep}`) ||
-        rowReal === realRoot ||
-        rowReal.startsWith(`${realRoot}${sep}`)
+        row.rowAbs === absRoot ||
+        row.rowAbs.startsWith(`${absRoot}${sep}`) ||
+        row.rowReal === realRoot ||
+        row.rowReal.startsWith(`${realRoot}${sep}`)
       ) {
-        matchedProjects.add(row.project_id);
+        matchedProjects.add(row.projectId);
       }
     }
 
     const diskRepoCount = exists
       ? safeIsGitRepo(absRoot)
         ? 1
-        : safeCountChildGitRepos(absRoot, 120)
+        : countChildGitReposCached(absRoot, dirMtimeMs, 120)
       : 0;
 
     return {

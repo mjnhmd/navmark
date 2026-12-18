@@ -199,7 +199,10 @@ import {
   type LocaleCode,
 } from '../../domain/types.js';
 import { getWorkbench } from '../../domain/workbench.js';
-import { getItemWorkbenchDetail, getWorkflowSummary } from '../../domain/workflow.js';
+import {
+  getItemWorkbenchDetail,
+  getWorkflowSummaryAsync,
+} from '../../domain/workflow.js';
 import { idempotentMutation } from '../../domain/worklinks.js';
 import {
   CONNECTABLE_AGENTS,
@@ -500,7 +503,7 @@ export function createApiRoutes(db: Db): Hono {
     const surface = await getActivePluginSurface();
     const runtimeQuota = await getPrimaryRuntimeQuota(db, surface);
     return c.json(
-      getWorkflowSummary(db, {
+      await getWorkflowSummaryAsync(db, {
         probeLocalGit: ownMachine,
         projectClassifier: surface.projectClassifier?.adapter ?? null,
         runtimeQuota,

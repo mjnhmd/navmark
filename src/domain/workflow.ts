@@ -5,7 +5,7 @@
  * plugin hook) — zero hardcoded business product lines in OSS core.
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 
@@ -176,6 +176,7 @@ export interface GetWorkflowSummaryOptions {
   probeLocalGit?: boolean;
   projectClassifier?: ProjectClassifierAdapter | null;
   runtimeQuota?: RuntimeQuotaSummary | null;
+  dirtyWorkspacesOverride?: WorkflowDirtyWorkspace[];
 }
 
 export interface ItemWorkbenchCheckoutOption {
@@ -380,16 +381,83 @@ function toSessionBrief(
   };
 }
 
-function probeLocalDirtyWorkspaces(
-  metaMap: Map<string, ProjectMeta>,
-  openItemsByProject: Map<string, string[]>,
-): WorkflowDirtyWorkspace[] {
-  const roots = configuredProjectRoots().map((r) => resolve(r));
-  const out: WorkflowDirtyWorkspace[] = [];
-  let probed = 0;
+interface CachedDirtyRepoSnapshot {
+  cwd: string;
+  projectKey: string | null;
+  repoName: string;
+  branch: string | null;
+  dirtyCount: number;
+  sampleFiles: string[];
+}
 
+const DIRTY_PROBE_TTL_MS = 20_000;
+const DIRTY_PROBE_CONCURRENCY = 4;
+const dirtyProbeCache = new Map<string, { atMs: number; items: CachedDirtyRepoSnapshot[] }>();
+const dirtyProbeInFlight = new Map<string, Promise<CachedDirtyRepoSnapshot[]>>();
+
+function parsePorcelainBranchHeader(headerLine: string): string | null {
+  if (!headerLine.startsWith('## ')) return null;
+  let rest = headerLine.slice(3).trim();
+  if (!rest) return null;
+  if (rest.startsWith('No commits yet on ')) {
+    rest = rest.slice('No commits yet on '.length).trim();
+  } else if (rest.startsWith('Initial commit on ')) {
+    rest = rest.slice('Initial commit on '.length).trim();
+  }
+  if (rest.startsWith('HEAD (')) return 'HEAD';
+  const dotsIdx = rest.indexOf('...');
+  if (dotsIdx >= 0) rest = rest.slice(0, dotsIdx).trim();
+  const bracketIdx = rest.indexOf(' [');
+  if (bracketIdx >= 0) rest = rest.slice(0, bracketIdx).trim();
+  return rest || null;
+}
+
+function execGitStatusWithBranchAsync(
+  cwd: string,
+): Promise<{ branch: string | null; files: string[] } | null> {
+  return new Promise((done) => {
+    execFile(
+      'git',
+      ['status', '--porcelain=v1', '-b', '-uall'],
+      {
+        cwd,
+        encoding: 'utf8',
+        timeout: 2000,
+        maxBuffer: 4 * 1024 * 1024,
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' },
+      },
+      (err, stdout) => {
+        if (err) {
+          done(null);
+          return;
+        }
+        const lines = String(stdout ?? '').split('\n');
+        let branch: string | null = null;
+        const files: string[] = [];
+        for (const line of lines) {
+          if (line.startsWith('## ')) {
+            branch = parsePorcelainBranchHeader(line);
+            continue;
+          }
+          if (line.length < 4) continue;
+          const filePart = line.slice(3).trim();
+          if (filePart) files.push(filePart);
+        }
+        done({ branch, files });
+      },
+    );
+  });
+}
+
+function selectDirtyProbeCandidates(metaMap: Map<string, ProjectMeta>): Array<{
+  resolvedPath: string;
+  projectKey: string;
+  repoName: string;
+}> {
+  const roots = configuredProjectRoots().map((r) => resolve(r));
+  const candidates: Array<{ resolvedPath: string; projectKey: string; repoName: string }> = [];
   for (const meta of metaMap.values()) {
-    if (probed >= 16) break;
+    if (candidates.length >= 16) break;
     if (!meta.localPath || !existsSync(meta.localPath)) continue;
     const resolvedPath = resolve(meta.localPath);
     if (
@@ -398,39 +466,135 @@ function probeLocalDirtyWorkspaces(
     ) {
       continue;
     }
-    probed += 1;
+    candidates.push({ resolvedPath, projectKey: meta.projectKey, repoName: meta.repo });
+  }
+  return candidates;
+}
+
+async function probeLocalDirtyWorkspacesAsync(
+  metaMap: Map<string, ProjectMeta>,
+): Promise<CachedDirtyRepoSnapshot[]> {
+  const candidates = selectDirtyProbeCandidates(metaMap);
+  if (candidates.length === 0) return [];
+
+  const cacheKey = candidates.map((c) => c.resolvedPath).join('\0');
+  const now = Date.now();
+  const isTest = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
+  if (!isTest) {
+    const cached = dirtyProbeCache.get(cacheKey);
+    if (cached && now - cached.atMs < DIRTY_PROBE_TTL_MS) {
+      return cached.items;
+    }
+    const inflight = dirtyProbeInFlight.get(cacheKey);
+    if (inflight) return inflight;
+  }
+
+  const runPromise = (async (): Promise<CachedDirtyRepoSnapshot[]> => {
+    const results: Array<CachedDirtyRepoSnapshot | null> = new Array(candidates.length).fill(null);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < candidates.length) {
+        const idx = cursor;
+        cursor += 1;
+        const cand = candidates[idx]!;
+        const status = await execGitStatusWithBranchAsync(cand.resolvedPath);
+        if (!status || status.files.length === 0) continue;
+        results[idx] = {
+          cwd: cand.resolvedPath,
+          projectKey: cand.projectKey,
+          repoName: cand.repoName,
+          branch: status.branch,
+          dirtyCount: status.files.length,
+          sampleFiles: status.files.slice(0, 5),
+        };
+      }
+    };
+    const workers = Array.from(
+      { length: Math.min(DIRTY_PROBE_CONCURRENCY, candidates.length) },
+      () => worker(),
+    );
+    await Promise.all(workers);
+    const items = results.filter((entry): entry is CachedDirtyRepoSnapshot => entry !== null);
+    if (!isTest) {
+      if (dirtyProbeCache.size >= 16 && !dirtyProbeCache.has(cacheKey)) {
+        dirtyProbeCache.clear();
+      }
+      dirtyProbeCache.set(cacheKey, { atMs: Date.now(), items });
+    }
+    return items;
+  })();
+
+  if (!isTest) {
+    dirtyProbeInFlight.set(cacheKey, runPromise);
+  }
+  try {
+    return await runPromise;
+  } finally {
+    dirtyProbeInFlight.delete(cacheKey);
+  }
+}
+
+function probeLocalDirtyWorkspaces(
+  metaMap: Map<string, ProjectMeta>,
+  openItemsByProject: Map<string, string[]>,
+): WorkflowDirtyWorkspace[] {
+  const candidates = selectDirtyProbeCandidates(metaMap);
+  const out: WorkflowDirtyWorkspace[] = [];
+
+  for (const cand of candidates) {
     try {
-      const statusOut = execFileSync('git', ['status', '--porcelain=v1', '-uall'], {
-        cwd: resolvedPath,
+      const statusOut = execFileSync('git', ['status', '--porcelain=v1', '-b', '-uall'], {
+        cwd: cand.resolvedPath,
         encoding: 'utf8',
         timeout: 2000,
         env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' },
       });
-      const files = statusOut
-        .split('\n')
-        .map((l) => l.slice(3).trim())
-        .filter(Boolean);
+      const lines = statusOut.split('\n');
+      let branch: string | null = null;
+      const files: string[] = [];
+      for (const line of lines) {
+        if (line.startsWith('## ')) {
+          branch = parsePorcelainBranchHeader(line);
+          continue;
+        }
+        if (line.length < 4) continue;
+        const filePart = line.slice(3).trim();
+        if (filePart) files.push(filePart);
+      }
       if (files.length === 0) continue;
-      const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
-        cwd: resolvedPath,
-        encoding: 'utf8',
-        timeout: 1500,
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
-      }).trim();
       out.push({
-        cwd: resolvedPath,
-        projectKey: meta.projectKey,
-        repoName: meta.repo,
-        branch: branch || null,
+        cwd: cand.resolvedPath,
+        projectKey: cand.projectKey,
+        repoName: cand.repoName,
+        branch,
         dirtyCount: files.length,
         sampleFiles: files.slice(0, 5),
-        relatedItemIds: openItemsByProject.get(meta.projectKey) ?? [],
+        relatedItemIds: openItemsByProject.get(cand.projectKey) ?? [],
       });
     } catch {
       // ignore git errors on transient workspaces
     }
   }
   return out;
+}
+
+export async function getWorkflowSummaryAsync(
+  db: Db,
+  options: GetWorkflowSummaryOptions = {},
+): Promise<WorkflowSummary> {
+  if (!options.probeLocalGit || options.dirtyWorkspacesOverride !== undefined) {
+    return getWorkflowSummary(db, options);
+  }
+  const metaMap = loadProjectMetaMap(db, options.projectClassifier);
+  const snapshots = await probeLocalDirtyWorkspacesAsync(metaMap);
+  const dirtyWorkspacesOverride: WorkflowDirtyWorkspace[] = snapshots.map((snap) => ({
+    ...snap,
+    relatedItemIds: [],
+  }));
+  return getWorkflowSummary(db, {
+    ...options,
+    dirtyWorkspacesOverride,
+  });
 }
 
 export function getWorkflowSummary(
@@ -500,9 +664,15 @@ export function getWorkflowSummary(
     }
   }
 
-  const dirtyWorkspaces = options.probeLocalGit
-    ? probeLocalDirtyWorkspaces(metaMap, openItemsByProject)
-    : [];
+  const dirtyWorkspaces: WorkflowDirtyWorkspace[] =
+    options.dirtyWorkspacesOverride !== undefined
+      ? options.dirtyWorkspacesOverride.map((d) => ({
+          ...d,
+          relatedItemIds: d.projectKey ? (openItemsByProject.get(d.projectKey) ?? []) : [],
+        }))
+      : options.probeLocalGit
+        ? probeLocalDirtyWorkspaces(metaMap, openItemsByProject)
+        : [];
   const dirtyByProject = new Map<string, WorkflowDirtyWorkspace>();
   for (const d of dirtyWorkspaces) {
     if (d.projectKey) dirtyByProject.set(d.projectKey, d);

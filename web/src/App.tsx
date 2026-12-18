@@ -162,7 +162,10 @@ export function App() {
   const neighbors = useMemo(() => firstNeighbors(graph, selectedId), [graph, selectedId]);
   const selected = graph.nodes.find((node) => node.id === selectedId);
 
+  const inFlightRefreshRef = useRef(false);
   const refresh = useCallback(async () => {
+    if (inFlightRefreshRef.current) return;
+    inFlightRefreshRef.current = true;
     try {
       setData(await getUniverse());
       setLoaded(true);
@@ -170,6 +173,8 @@ export function App() {
       setRevision((value) => value + 1);
     } catch (err) {
       setError(describeError(err).text);
+    } finally {
+      inFlightRefreshRef.current = false;
     }
   }, []);
 
