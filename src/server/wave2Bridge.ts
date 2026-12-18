@@ -11,8 +11,8 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { isAbsolute, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import {
@@ -29,20 +29,28 @@ import {
 } from '../domain/agentSessions.js';
 import { aiConfigOf, createAiTransport } from '../domain/aiProvider.js';
 import {
+  createDatabaseTelemetrySink,
   hasAutomationStepForTarget,
   recordAutomationStep,
 } from '../domain/automationAudit.js';
-import { collectLocalGitSignals } from '../domain/boardIntelligence.js';
+import {
+  collectLocalGitSignals,
+  evolveBoardIntelligence,
+  type BoardEvolutionResult,
+} from '../domain/boardIntelligence.js';
 import { ValidationError } from '../domain/errors.js';
 import { nowIso } from '../domain/ids.js';
 import {
+  ensureInboxAutoDispatchCutoverMs,
   getInboxCursor,
   getInboxEvent,
   ingestInboxBatch,
   promoteInboxEventToItem,
   queryRecentSignals,
   setInboxCursor,
+  triagePendingInboxEvents,
   updateInboxEventStatus,
+  type InboxTriageBatchResult,
 } from '../domain/inbox.js';
 import {
   expandTilde,
@@ -50,15 +58,20 @@ import {
   readInstallation,
 } from '../domain/installation.js';
 import { pickCheckout } from '../domain/itemContext.js';
-import { getItemDetail } from '../domain/items.js';
+import { getItem, getItemDetail } from '../domain/items.js';
+import { launch, type LaunchEffects } from '../domain/launch.js';
 import { resolvePluginImportTarget } from '../plugins/registry.js';
 import { redactText } from '../domain/projectKey.js';
 import { listCheckouts, requireProject } from '../domain/projects.js';
+import type { UntrustedSourceBlock } from '../domain/runContext.js';
 import { ingestSettledSessionTree } from '../domain/sessionHarvest.js';
+import { resolveGitWorkspaceFast } from '../hooks/gitFast.js';
 import type {
   AgentRuntimePlugin,
   BriefExtractorAdapter,
   DocProviderDescriptor,
+  ExternalIssueSnapshot,
+  HistoryAdapter,
   InboxSourceAdapter,
   IssueTrackerAdapter,
   LaunchTargetDescriptor,
@@ -66,18 +79,27 @@ import type {
   NavMarkPlugin,
   NormalizedInboxBatch,
   PluginContext,
+  PluginSecretProbeContext,
+  PluginSecurityPolicy,
   ProjectClassifierAdapter,
   RerankerAdapter,
   RuntimeSyncContext,
   TrackerCommentHistoryEntry,
   TrackerCommentPreview,
 } from '../shared/pluginSdk.js';
+import type { SecretLiteralProbe } from '../shared/redactor.js';
 import type {
   AgentSessionOrigin,
   AgentSessionRecord,
+  ExternalOriginImage,
   ExternalOriginThread,
+  InboxEventRecord,
+  Item,
   ItemDetail,
+  LaunchResult,
+  LaunchTarget,
   LocalizedText,
+  ManagedWorktreeRecord,
   RuntimeQuotaSummary,
 } from '../shared/types.js';
 
@@ -108,12 +130,15 @@ export interface ActivePluginSurface {
   inboxSources: Array<{ pluginId: string; adapter: InboxSourceAdapter }>;
   issueTrackers: Array<{ pluginId: string; adapter: IssueTrackerAdapter }>;
   agentRuntimes: Array<{ pluginId: string; adapter: AgentRuntimePlugin }>;
+  historyAdapters: Array<{ pluginId: string; adapter: HistoryAdapter }>;
   docProviders: DocProviderDescriptor[];
   launchTargets: LaunchTargetDescriptor[];
+  launchTargetEntries: Array<{ pluginId: string; adapter: LaunchTargetDescriptor }>;
   reranker: { pluginId: string; adapter: RerankerAdapter } | null;
   briefExtractor: { pluginId: string; adapter: BriefExtractorAdapter } | null;
   lifecyclePolicy: { pluginId: string; adapter: LifecyclePolicyAdapter } | null;
   projectClassifier: { pluginId: string; adapter: ProjectClassifierAdapter } | null;
+  securityPolicy: PluginSecurityPolicy;
   quickTags: LocalizedText[];
 }
 
@@ -172,8 +197,7 @@ export function createPluginContext(
   abortSignal?: AbortSignal,
 ): PluginContext {
   const home = navmarkHome();
-  const install = readInstallation();
-  const aiCfg = install.config?.ai ? aiConfigOf(install.config.ai) : null;
+  const telemetrySink = createDatabaseTelemetrySink(db);
 
   return {
     pluginId,
@@ -206,20 +230,32 @@ export function createPluginContext(
       hasStepForTarget: (params) => hasAutomationStepForTarget(db, params),
     },
     llm: {
-      enabled: Boolean(aiCfg),
+      get enabled(): boolean {
+        const install = readInstallation();
+        return Boolean(
+          install.config?.ai &&
+            install.config.ai.mode === 'openai-compatible' &&
+            install.config.ai.baseUrl &&
+            install.config.ai.model,
+        );
+      },
       async complete(params) {
+        const install = readInstallation();
+        const aiCfg = install.config?.ai
+          ? aiConfigOf(install.config.ai, {
+              source: 'plugin',
+              feature: `plugin:${pluginId}:${params.feature}`,
+              runId: params.runId ?? undefined,
+              targetRef: params.targetRef,
+              sink: telemetrySink,
+            })
+          : null;
         if (!aiCfg) {
           throw new Error('Remote AI Brain is not configured in ~/.navmark/config.json');
         }
         const transport = createAiTransport({
           ...aiCfg,
           timeoutMs: params.timeoutMs ?? 45_000,
-          telemetry: {
-            source: 'plugin',
-            feature: `plugin:${pluginId}:${params.feature}`,
-            runId: params.runId ?? undefined,
-            targetRef: params.targetRef,
-          },
         });
         const res = await transport({
           model: aiCfg.model,
@@ -235,7 +271,7 @@ export function createPluginContext(
                 completionTokens: res.usage.completionTokens ?? 0,
                 cachedTokens: res.usage.cachedTokens ?? 0,
                 totalTokens: res.usage.totalTokens ?? 0,
-                estimated: false,
+                estimated: Boolean(res.usage.estimated),
               }
             : undefined,
         };
@@ -555,8 +591,11 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
         : createBuiltinCliRuntimeDescriptor('codex-cli', 'Codex CLI'),
   });
 
+  const historyAdapters: Array<{ pluginId: string; adapter: HistoryAdapter }> = [];
   const docProviders: DocProviderDescriptor[] = [];
   const launchTargets: LaunchTargetDescriptor[] = [];
+  const launchTargetEntries: Array<{ pluginId: string; adapter: LaunchTargetDescriptor }> = [];
+  const securityPolicies: PluginSecurityPolicy[] = [];
   const quickTags: LocalizedText[] = [];
   let reranker: { pluginId: string; adapter: RerankerAdapter } | null = null;
   let briefExtractor: { pluginId: string; adapter: BriefExtractorAdapter } | null = null;
@@ -567,9 +606,14 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
     for (const s of p.inboxSources ?? []) inboxSources.push({ pluginId: p.id, adapter: s });
     for (const t of p.issueTrackers ?? []) issueTrackers.push({ pluginId: p.id, adapter: t });
     for (const r of p.agentRuntimes ?? []) agentRuntimes.push({ pluginId: p.id, adapter: r });
+    for (const h of p.historyAdapters ?? []) historyAdapters.push({ pluginId: p.id, adapter: h });
     for (const d of p.docProviders ?? []) docProviders.push(d);
-    for (const l of p.launchTargets ?? []) launchTargets.push(l);
+    for (const l of p.launchTargets ?? []) {
+      launchTargets.push(l);
+      launchTargetEntries.push({ pluginId: p.id, adapter: l });
+    }
     for (const q of p.quickTags ?? []) quickTags.push(q);
+    if (p.securityPolicy) securityPolicies.push(p.securityPolicy);
     if (p.reranker && !reranker) reranker = { pluginId: p.id, adapter: p.reranker };
     if (p.briefExtractor && !briefExtractor) briefExtractor = { pluginId: p.id, adapter: p.briefExtractor };
     if (p.lifecyclePolicy && !lifecyclePolicy) lifecyclePolicy = { pluginId: p.id, adapter: p.lifecyclePolicy };
@@ -578,18 +622,63 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
     }
   }
 
+  let cachedSecrets: { expiresAtMs: number; probes: SecretLiteralProbe[] } | null = null;
+  const securityPolicy: PluginSecurityPolicy =
+    securityPolicies.length === 0
+      ? {}
+      : {
+          extraLeakPathGlobs: [
+            ...new Set(securityPolicies.flatMap((sp) => sp.extraLeakPathGlobs ?? [])),
+          ],
+          preserveSignedMediaHost: (hostname: string): boolean => {
+            for (const sp of securityPolicies) {
+              if (!sp.preserveSignedMediaHost) continue;
+              try {
+                if (sp.preserveSignedMediaHost(hostname)) return true;
+              } catch {
+                // isolate plugin securityPolicy hook errors
+              }
+            }
+            return false;
+          },
+          collectLiveSecrets: (probeCtx: PluginSecretProbeContext): SecretLiteralProbe[] => {
+            const now = Date.now();
+            if (cachedSecrets && now < cachedSecrets.expiresAtMs) {
+              return cachedSecrets.probes;
+            }
+            const probes: SecretLiteralProbe[] = [];
+            for (const sp of securityPolicies) {
+              if (!sp.collectLiveSecrets) continue;
+              try {
+                for (const item of sp.collectLiveSecrets(probeCtx)) {
+                  if (item && typeof item.literal === 'string' && item.literal.length >= 8) {
+                    probes.push(item);
+                  }
+                }
+              } catch {
+                // isolate plugin secret probe errors
+              }
+            }
+            cachedSecrets = { expiresAtMs: now + 60_000, probes };
+            return probes;
+          },
+        };
+
   const surface: ActivePluginSurface = {
     plugins,
     summaries,
     inboxSources,
     issueTrackers,
     agentRuntimes,
+    historyAdapters,
     docProviders,
     launchTargets,
+    launchTargetEntries,
     reranker,
     briefExtractor,
     lifecyclePolicy,
     projectClassifier,
+    securityPolicy,
     quickTags,
   };
   cachedSurface = { key: cacheKey, at: Date.now(), surface };
@@ -626,6 +715,34 @@ export async function collectItemExternalOrigins(
   if (origins.length > 0) return origins;
 
   // Fallback: materialize any linked `inbox_event` rows stored directly in `navmark.db`
+  const normalizeOriginImages = (raw: unknown): ExternalOriginImage[] => {
+    if (!Array.isArray(raw)) return [];
+    const out: ExternalOriginImage[] = [];
+    raw.forEach((entry, idx) => {
+      if (typeof entry === 'string' && entry.trim()) {
+        out.push({ index: idx, url: entry.trim() });
+      } else if (entry && typeof entry === 'object') {
+        const rec = entry as Record<string, unknown>;
+        const url =
+          typeof rec.url === 'string' && rec.url.trim()
+            ? rec.url.trim()
+            : typeof rec.proxyUrl === 'string' && rec.proxyUrl.trim()
+              ? rec.proxyUrl.trim()
+              : typeof rec.src === 'string' && rec.src.trim()
+                ? rec.src.trim()
+                : '';
+        if (url) {
+          out.push({
+            index: typeof rec.index === 'number' ? rec.index : idx,
+            url,
+            ...(typeof rec.alt === 'string' && rec.alt.trim() ? { alt: rec.alt.trim() } : {}),
+          });
+        }
+      }
+    });
+    return out;
+  };
+
   try {
     const linkedRows = db
       .prepare<{ event_id: string }>(
@@ -638,10 +755,16 @@ export async function collectItemExternalOrigins(
       const rawMessages = Array.isArray(ev.payload.messages)
         ? (ev.payload.messages as Array<Record<string, unknown>>)
         : [];
+      const payloadImages = normalizeOriginImages(ev.payload.images);
       const fallbackText =
         typeof ev.payload.description === 'string'
           ? ev.payload.description
           : ev.handlingReason ?? ev.title;
+
+      const anyMessageHasImages = rawMessages.some(
+        (m) => normalizeOriginImages(m.images).length > 0,
+      );
+
       origins.push({
         providerId: ev.sourcePlugin,
         badgeLabel: ev.sourcePlugin.toUpperCase(),
@@ -652,17 +775,35 @@ export async function collectItemExternalOrigins(
         ...(ev.trackerUrl ? { externalUrl: ev.trackerUrl } : {}),
         messages:
           rawMessages.length > 0
-            ? rawMessages.map((m) => ({
-                sender: String(m.sender ?? ev.sender ?? 'reporter'),
-                tsMs: typeof m.tsMs === 'number' ? m.tsMs : ev.firstTsMs,
-                markdownText: String(m.content ?? m.markdownText ?? m.text ?? ''),
-                ...(m.recalled === true ? { recalled: true } : {}),
-              }))
+            ? rawMessages.map((m, idx) => {
+                const rawTs = m.tsMs ?? m.ts_ms;
+                const tsMs =
+                  typeof rawTs === 'number' && Number.isFinite(rawTs)
+                    ? rawTs
+                    : typeof rawTs === 'string' && rawTs.trim() && Number.isFinite(Number(rawTs))
+                      ? Number(rawTs)
+                      : ev.firstTsMs;
+                const msgImages = normalizeOriginImages(m.images);
+                const effectiveImages =
+                  msgImages.length > 0
+                    ? msgImages
+                    : idx === 0 && !anyMessageHasImages && payloadImages.length > 0
+                      ? payloadImages
+                      : [];
+                return {
+                  sender: String(m.sender ?? ev.sender ?? 'reporter'),
+                  tsMs,
+                  markdownText: String(m.content ?? m.markdownText ?? m.text ?? ''),
+                  ...(m.recalled === true ? { recalled: true } : {}),
+                  ...(effectiveImages.length > 0 ? { images: effectiveImages } : {}),
+                };
+              })
             : [
                 {
                   sender: ev.sender || 'reporter',
                   tsMs: ev.firstTsMs,
                   markdownText: fallbackText,
+                  ...(payloadImages.length > 0 ? { images: payloadImages } : {}),
                 },
               ],
       });
@@ -696,6 +837,31 @@ export async function getPrimaryRuntimeQuota(
   );
 }
 
+export async function lookupExternalIssueViaPlugins(
+  db: Db,
+  trackerKey: string,
+  surfaceArg?: ActivePluginSurface,
+): Promise<ExternalIssueSnapshot | null> {
+  const key = trackerKey.trim();
+  if (!key) return null;
+  const surface = surfaceArg ?? (await getActivePluginSurface());
+  for (const { pluginId, adapter } of surface.issueTrackers) {
+    if (!adapter.fetchIssue) continue;
+    const snap = await withPluginBoundary<ExternalIssueSnapshot | null>(
+      db,
+      {
+        pluginId,
+        hookName: `tracker.${adapter.id}.fetchIssue`,
+        timeoutMs: 10_000,
+        fallback: null,
+      },
+      (signal) => adapter.fetchIssue!(createPluginContext(db, pluginId, signal), key),
+    );
+    if (snap) return snap;
+  }
+  return null;
+}
+
 /**
  * Unified dispatch entrypoint for both Web/CLI manual launches and auto-triage launches.
  * Always fires `InboxSourceAdapter.onEventDispatched` outside the DB transaction when
@@ -718,8 +884,14 @@ export async function dispatchAgentSession(
   },
 ): Promise<{
   session: AgentSessionRecord;
+  runtimeId: string;
+  runtimeName: LocalizedText;
+  item: Item | null;
   itemId: string | null;
+  inboxEvent: InboxEventRecord | null;
+  worktree: ManagedWorktreeRecord | null;
   downgradedReadOnly: boolean;
+  downgradedToReadonly: boolean;
   downgradeReason?: string;
 }> {
   const surface = await getActivePluginSurface();
@@ -770,7 +942,48 @@ export async function dispatchAgentSession(
     input.title?.trim() ||
     (detail ? `${detail.id} ${detail.title}` : inboxEvent?.title ?? 'NavMark Agent Session');
 
-  // Check if peer `src/runtime/index.js` exposes `PipelineRunner` / `dispatchRuntimePipeline`
+  const untrustedBlocks: UntrustedSourceBlock[] = [];
+  if (inboxEvent) {
+    const rawMsgs = Array.isArray(inboxEvent.payload.messages)
+      ? (inboxEvent.payload.messages as Array<Record<string, unknown>>)
+      : [];
+    const msgContent =
+      rawMsgs.length > 0
+        ? rawMsgs
+            .map((m) => `[${String(m.sender ?? inboxEvent!.sender)}] ${String(m.content ?? m.markdownText ?? m.text ?? '')}`)
+            .join('\n')
+        : typeof inboxEvent.payload.description === 'string'
+          ? inboxEvent.payload.description
+          : typeof inboxEvent.payload.body === 'string'
+            ? inboxEvent.payload.body
+            : inboxEvent.title;
+    if (msgContent.trim()) {
+      untrustedBlocks.push({
+        name: 'inbox',
+        source: `${inboxEvent.sourcePlugin}:${inboxEvent.channelName || inboxEvent.externalEventId}`,
+        content: msgContent,
+      });
+    }
+  }
+  const effectiveTrackerKey = inboxEvent?.trackerKey ?? detail?.trackerKey ?? null;
+  if (effectiveTrackerKey) {
+    const issueSnap = await lookupExternalIssueViaPlugins(db, effectiveTrackerKey, surface);
+    if (issueSnap) {
+      untrustedBlocks.push({
+        name: 'tracker',
+        source: `${issueSnap.trackerId}:${issueSnap.key}`,
+        content: [
+          `Key: ${issueSnap.key}`,
+          `Title: ${issueSnap.title}`,
+          `Status: ${issueSnap.status}`,
+          ...(issueSnap.assignee ? [`Assignee: ${issueSnap.assignee}`] : []),
+          ...(issueSnap.description ? ['', issueSnap.description] : []),
+        ].join('\n'),
+      });
+    }
+  }
+
+  // Check if peer `src/runtime/index.js` exposes `startManagedRuntimeSession`
   let peerRuntimeMod: Record<string, unknown> = {};
   try {
     peerRuntimeMod = (await import('../runtime/index.js')) as Record<string, unknown>;
@@ -779,6 +992,7 @@ export async function dispatchAgentSession(
   }
 
   let session: AgentSessionRecord;
+  let managedWorktree: ManagedWorktreeRecord | null = null;
   let downgradedReadOnly = false;
   let downgradeReason: string | undefined;
 
@@ -786,11 +1000,13 @@ export async function dispatchAgentSession(
   if (typeof peerDispatch === 'function') {
     const res = (await (peerDispatch as (d: Db, opts: unknown) => Promise<{
       session: AgentSessionRecord;
+      worktree?: ManagedWorktreeRecord | null;
       downgradedReadOnly?: boolean;
       downgradeReason?: string;
     }>)(db, {
       runtime: picked.adapter,
       pluginId: picked.pluginId,
+      securityPolicy: surface.securityPolicy,
       itemId,
       projectKey,
       cwd,
@@ -798,9 +1014,12 @@ export async function dispatchAgentSession(
       prompt: input.prompt ?? null,
       useWorktree: input.useWorktree ?? 'auto',
       origin,
+      inboxEventId: inboxEvent?.id ?? null,
       inboxEventRef: inboxEvent ? `${inboxEvent.sourcePlugin}:${inboxEvent.externalEventId}` : null,
+      untrustedBlocks,
     }));
     session = res.session;
+    managedWorktree = res.worktree ?? null;
     downgradedReadOnly = Boolean(res.downgradedReadOnly);
     downgradeReason = res.downgradeReason;
   } else {
@@ -879,24 +1098,199 @@ export async function dispatchAgentSession(
     );
   }
 
+  let resolvedItem: Item | null = null;
+  if (itemId) {
+    try {
+      resolvedItem = getItem(db, itemId);
+    } catch {
+      resolvedItem = null;
+    }
+  }
+
   return {
     session: getAgentSession(db, session.sessionId) ?? session,
+    runtimeId: picked.adapter.id,
+    runtimeName: picked.adapter.displayName,
+    item: resolvedItem,
     itemId,
+    inboxEvent,
+    worktree: managedWorktree,
     downgradedReadOnly,
+    downgradedToReadonly: downgradedReadOnly,
     ...(downgradeReason ? { downgradeReason } : {}),
   };
 }
 
+function safeRealpathBridge(targetPath: string): string {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return resolve(targetPath);
+  }
+}
+
 export async function syncExternalRuntimeSessions(
   db: Db,
-): Promise<{ seen: number; updated: number; warnings: string[] }> {
+): Promise<{ seen: number; updated: number; harvestedCount: number; warnings: string[] }> {
   const surface = await getActivePluginSurface();
   let seen = 0;
   let updated = 0;
+  let harvestedCount = 0;
   const warnings: string[] = [];
+
+  const checkoutEntries = (() => {
+    try {
+      return db
+        .prepare<{ project_key: string; path: string }>(
+          `SELECT p.project_key, COALESCE(c.local_path, c.path) AS path
+             FROM checkout c
+             JOIN project p ON p.id = c.project_id
+            WHERE c.project_id IS NOT NULL AND c.path NOT LIKE 'navmark-device://%'`,
+        )
+        .all()
+        .filter((r) => Boolean(r.path))
+        .map((r) => ({
+          projectKey: r.project_key,
+          absPath: resolve(r.path),
+          realPath: safeRealpathBridge(r.path),
+        }))
+        .sort((a, b) => b.realPath.length - a.realPath.length);
+    } catch {
+      return [];
+    }
+  })();
+
+  const managedWtEntries = (() => {
+    try {
+      return db
+        .prepare<{ project_key: string; worktree_path: string; branch: string | null }>(
+          'SELECT project_key, worktree_path, branch FROM managed_worktree',
+        )
+        .all()
+        .filter((r) => Boolean(r.worktree_path))
+        .map((r) => ({
+          projectKey: r.project_key,
+          absPath: resolve(r.worktree_path),
+          realPath: safeRealpathBridge(r.worktree_path),
+          branch: r.branch,
+        }))
+        .sort((a, b) => b.realPath.length - a.realPath.length);
+    } catch {
+      return [];
+    }
+  })();
+
+  const configuredRoots = (readInstallation().config?.projectRoots ?? []).map((r) => {
+    const abs = expandTilde(r);
+    return { absPath: abs, realPath: safeRealpathBridge(abs) };
+  });
+
+  const scopeCache = new Map<
+    string,
+    {
+      inScope: boolean;
+      projectKey: string | null;
+      worktreePath: string | null;
+      branch: string | null;
+    }
+  >();
+
+  const isInsidePath = (targetAbs: string, targetReal: string, baseAbs: string, baseReal: string) =>
+    targetAbs === baseAbs ||
+    targetAbs.startsWith(`${baseAbs}${sep}`) ||
+    targetReal === baseReal ||
+    targetReal.startsWith(`${baseReal}${sep}`);
+
+  const resolveCwdScope = (rawCwd: string, rawWorktreePath?: string | null) => {
+    const key = `${rawCwd}::${rawWorktreePath ?? ''}`;
+    const cached = scopeCache.get(key);
+    if (cached) return cached;
+
+    const probeDir = (rawWorktreePath?.trim() || rawCwd || '').trim();
+    if (!probeDir) {
+      const empty = { inScope: false, projectKey: null, worktreePath: null, branch: null };
+      scopeCache.set(key, empty);
+      return empty;
+    }
+
+    const abs = resolve(probeDir);
+    const real = safeRealpathBridge(probeDir);
+    const cwdAbs = rawCwd ? resolve(rawCwd) : abs;
+    const cwdReal = rawCwd ? safeRealpathBridge(rawCwd) : real;
+
+    for (const wt of managedWtEntries) {
+      if (
+        isInsidePath(abs, real, wt.absPath, wt.realPath) ||
+        isInsidePath(cwdAbs, cwdReal, wt.absPath, wt.realPath)
+      ) {
+        const hit = {
+          inScope: true,
+          projectKey: wt.projectKey,
+          worktreePath: wt.absPath,
+          branch: wt.branch,
+        };
+        scopeCache.set(key, hit);
+        return hit;
+      }
+    }
+
+    const gitWs = resolveGitWorkspaceFast(probeDir) ?? (rawCwd ? resolveGitWorkspaceFast(rawCwd) : null);
+    const isLinkedGitWorktree = Boolean(gitWs && gitWs.checkoutRoot !== gitWs.mainRepoRoot);
+
+    for (const co of checkoutEntries) {
+      if (
+        isInsidePath(abs, real, co.absPath, co.realPath) ||
+        isInsidePath(cwdAbs, cwdReal, co.absPath, co.realPath) ||
+        (gitWs &&
+          (isInsidePath(
+            gitWs.logicalMainRepoRoot,
+            gitWs.mainRepoRoot,
+            co.absPath,
+            co.realPath,
+          ) ||
+            isInsidePath(gitWs.checkoutRoot, gitWs.checkoutRoot, co.absPath, co.realPath)))
+      ) {
+        const hit = {
+          inScope: true,
+          projectKey: co.projectKey,
+          worktreePath: isLinkedGitWorktree ? gitWs!.checkoutRoot : null,
+          branch: gitWs?.branch ?? null,
+        };
+        scopeCache.set(key, hit);
+        return hit;
+      }
+    }
+
+    const insideConfiguredRoot = configuredRoots.some(
+      (root) =>
+        isInsidePath(abs, real, root.absPath, root.realPath) ||
+        isInsidePath(cwdAbs, cwdReal, root.absPath, root.realPath) ||
+        Boolean(
+          gitWs &&
+            isInsidePath(
+              gitWs.logicalMainRepoRoot,
+              gitWs.mainRepoRoot,
+              root.absPath,
+              root.realPath,
+            ),
+        ),
+    );
+
+    const out = {
+      inScope: insideConfiguredRoot,
+      projectKey: null,
+      worktreePath: isLinkedGitWorktree ? gitWs!.checkoutRoot : null,
+      branch: gitWs?.branch ?? null,
+    };
+    scopeCache.set(key, out);
+    return out;
+  };
 
   for (const { pluginId, adapter } of surface.agentRuntimes) {
     if (!adapter.syncExternalSessions) continue;
+    const ignoredOutOfScopeIds = new Set<string>();
+    let skippedInAdapter = 0;
+
     const res = await withPluginBoundary(
       db,
       {
@@ -911,25 +1305,136 @@ export async function syncExternalRuntimeSessions(
         const syncCtx: RuntimeSyncContext = {
           ...baseCtx,
           upsertExternalSession(extInput) {
+            if (
+              extInput.parentSessionId &&
+              ignoredOutOfScopeIds.has(extInput.parentSessionId)
+            ) {
+              ignoredOutOfScopeIds.add(extInput.sessionId);
+              skippedInAdapter += 1;
+              return;
+            }
+            const existing = getAgentSession(db, extInput.sessionId);
+            const effectiveOrigin = extInput.origin ?? existing?.origin ?? 'external';
+            const scope = resolveCwdScope(extInput.cwd, extInput.worktreePath);
+
+            if (effectiveOrigin === 'external' && !scope.inScope && !existing) {
+              ignoredOutOfScopeIds.add(extInput.sessionId);
+              skippedInAdapter += 1;
+              return;
+            }
+
             upsertAgentSession(db, {
               ...extInput,
+              projectKey: extInput.projectKey ?? scope.projectKey ?? null,
+              worktreePath: extInput.worktreePath ?? scope.worktreePath ?? null,
+              branch: extInput.branch ?? scope.branch ?? null,
               runtimePlugin: adapter.id,
-              origin: extInput.origin ?? 'external',
+              origin: effectiveOrigin,
             });
           },
           async ingestSettledSessionTree(submission) {
-            await ingestSettledSessionTree(db, submission);
+            if (ignoredOutOfScopeIds.has(submission.mainSessionId)) {
+              return;
+            }
+            if (!getAgentSession(db, submission.mainSessionId)) {
+              return;
+            }
+            await ingestSettledSessionTree(db, {
+              ...submission,
+              runtimePlugin: submission.runtimePlugin || adapter.id,
+            });
+            harvestedCount += 1;
           },
         };
         return adapter.syncExternalSessions!(syncCtx);
       },
     );
     seen += res.seen;
-    updated += res.updated;
+    updated += Math.max(0, res.updated - skippedInAdapter);
     warnings.push(...res.warnings);
+
+    if (
+      adapter.capabilities.archiveQuotaRelease &&
+      adapter.getQuotaSummary &&
+      adapter.reclaimQuota
+    ) {
+      const quota = await withPluginBoundary(
+        db,
+        {
+          pluginId,
+          hookName: `runtime.${adapter.id}.getQuotaSummary`,
+          timeoutMs: 5_000,
+          fallback: null,
+        },
+        (signal) => adapter.getQuotaSummary!(createPluginContext(db, pluginId, signal)),
+      );
+      if (
+        quota &&
+        quota.maxSessions !== null &&
+        quota.activeSessions >= quota.maxSessions &&
+        quota.archivableIdleSessions > 0
+      ) {
+        const neededSlots = Math.max(1, quota.activeSessions - quota.maxSessions + 1);
+        await withPluginBoundary(
+          db,
+          {
+            pluginId,
+            hookName: `runtime.${adapter.id}.reclaimQuota`,
+            timeoutMs: 15_000,
+            fallback: 0,
+            targetKind: 'agent_runtime',
+            targetId: adapter.id,
+            recordWarningOnFail: true,
+          },
+          (signal) =>
+            adapter.reclaimQuota!(neededSlots, createPluginContext(db, pluginId, signal)),
+        );
+      }
+    }
   }
 
-  return { seen, updated, warnings };
+  try {
+    const runtimeMod = await import('../runtime/index.js');
+    if (typeof runtimeMod.sweepFinishedCleanWorktrees === 'function') {
+      await runtimeMod.sweepFinishedCleanWorktrees(db);
+    }
+  } catch {
+    // ignore if peer runtime module or git unavailable
+  }
+
+  return { seen, updated, harvestedCount, warnings };
+}
+
+export async function launchWithPlugins(
+  db: Db,
+  input: {
+    target: LaunchTarget;
+    itemId?: string;
+    projectKey?: string;
+  },
+  effects?: LaunchEffects,
+): Promise<LaunchResult> {
+  const surface = await getActivePluginSurface();
+  const matchedEntry = surface.launchTargetEntries.find((e) => e.adapter.id === input.target);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  timer.unref?.();
+  try {
+    const pluginContext = matchedEntry
+      ? createPluginContext(db, matchedEntry.pluginId, controller.signal)
+      : null;
+    return await launch(
+      db,
+      {
+        ...input,
+        pluginTargets: surface.launchTargets,
+        pluginContext,
+      },
+      effects,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function syncItemTrackerCommentViaPlugins(
@@ -1091,17 +1596,79 @@ export function scheduleItemTrackerCommentSync(db: Db, itemId: string): void {
   pendingCommentSyncTimers.set(itemId, timer);
 }
 
+export async function syncTrackerCommentsBatchViaPlugins(
+  db: Db,
+  opts: {
+    trigger: 'manual' | 'poll' | 'item_update' | 'board_lifecycle';
+    limit?: number;
+    runId?: string | null;
+  },
+): Promise<{ attempted: number; posted: number; skipped: number; failed: number }> {
+  const surface = await getActivePluginSurface();
+  const hasCommentSync = surface.issueTrackers.some((t) => Boolean(t.adapter.syncItemComment));
+  if (!hasCommentSync) {
+    return { attempted: 0, posted: 0, skipped: 0, failed: 0 };
+  }
+
+  const limit = Math.min(Math.max(opts.limit ?? 15, 1), 50);
+  let candidateIds: string[] = [];
+  try {
+    candidateIds = db
+      .prepare<{ id: string }>(
+        `SELECT id FROM item
+          WHERE tracker_key IS NOT NULL
+            AND trim(tracker_key) <> ''
+          ORDER BY updated_at DESC
+          LIMIT ?`,
+      )
+      .all(limit)
+      .map((r) => r.id);
+  } catch {
+    return { attempted: 0, posted: 0, skipped: 0, failed: 0 };
+  }
+
+  let attempted = 0;
+  let posted = 0;
+  let skipped = 0;
+  let failed = 0;
+
+  for (const id of candidateIds) {
+    const res = await syncItemTrackerCommentViaPlugins(db, id, {
+      trigger: opts.trigger,
+      dryRun: false,
+      runId: opts.runId ?? null,
+    });
+    if (res.attempted) attempted += 1;
+    if (res.posted) posted += 1;
+    else if (res.error) failed += 1;
+    else skipped += 1;
+  }
+
+  return { attempted, posted, skipped, failed };
+}
+
 export async function drainHookSpoolSafe(db: Db): Promise<number> {
   try {
-    const mod = await import('../hooks/index.js');
+    const [mod, surface] = await Promise.all([
+      import('../hooks/index.js'),
+      getActivePluginSurface(),
+    ]);
     if (typeof mod.drainSpoolEvents === 'function') {
-      const res = await mod.drainSpoolEvents(db);
+      const res = await mod.drainSpoolEvents(db, {
+        securityPolicy: surface.securityPolicy,
+      });
       return res.processed;
     }
   } catch {
     // peer hooks module not active or no spool events
   }
   return 0;
+}
+
+const lastInboxPollAtByAdapter = new Map<string, string>();
+
+export function getLastInboxPollAt(sourceId: string): string | null {
+  return lastInboxPollAtByAdapter.get(sourceId) ?? null;
 }
 
 export async function pollPluginInboxSources(
@@ -1119,13 +1686,14 @@ export async function pollPluginInboxSources(
       {
         pluginId,
         hookName: `inbox.${adapter.id}.pollEvents`,
-        timeoutMs: 20_000,
+        timeoutMs: 45_000,
         fallback: null,
         recordWarningOnFail: true,
       },
       (signal) => adapter.pollEvents!(createPluginContext(db, pluginId, signal)),
     );
     if (batch) {
+      lastInboxPollAtByAdapter.set(adapter.id, new Date().toISOString());
       const res = ingestInboxBatch(db, adapter.id, batch);
       upsertedEvents += res.upsertedEvents;
       insertedSignals += res.insertedSignals;
@@ -1137,4 +1705,121 @@ export async function pollPluginInboxSources(
     }
   }
   return { polled, upsertedEvents, insertedSignals };
+}
+
+const MAX_DAILY_AUTO_DISPATCHES = 8;
+
+export async function triageInboxWithPlugins(
+  db: Db,
+  opts: {
+    limit?: number;
+    sourcePlugin?: string;
+    triggerSource?: 'manual' | 'poll';
+    force?: boolean;
+    autoPromote?: boolean;
+    autoDispatch?: boolean;
+  } = {},
+): Promise<InboxTriageBatchResult> {
+  const surface = await getActivePluginSurface();
+  const triggerSource = opts.triggerSource ?? 'manual';
+  const cutoverMs = ensureInboxAutoDispatchCutoverMs(db);
+
+  const hasIssueFetcher = surface.issueTrackers.some((t) => Boolean(t.adapter.fetchIssue));
+  const issueLookup = hasIssueFetcher
+    ? (trackerKey: string) => lookupExternalIssueViaPlugins(db, trackerKey, surface)
+    : undefined;
+
+  const allowAutoDispatch =
+    opts.autoDispatch ??
+    (triggerSource === 'poll' && Boolean(readInstallation().config?.defaultRuntime));
+
+  const friendlyLabelFn = surface.projectClassifier?.adapter.friendlyProjectLabel
+    ? (project: { projectKey: string; repo: string; displayName: string; alias: string | null }) => {
+        try {
+          return surface.projectClassifier!.adapter.friendlyProjectLabel!(project);
+        } catch {
+          return null;
+        }
+      }
+    : undefined;
+
+  return triagePendingInboxEvents(db, {
+    ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+    ...(opts.sourcePlugin ? { sourcePlugin: opts.sourcePlugin } : {}),
+    triggerSource,
+    ...(opts.force !== undefined ? { force: opts.force } : {}),
+    autoPromote: opts.autoPromote !== false,
+    autoDispatch: allowAutoDispatch,
+    autoDispatchCutoverMs: cutoverMs,
+    ...(issueLookup ? { issueLookup } : {}),
+    ...(friendlyLabelFn ? { formatProjectLabel: friendlyLabelFn } : {}),
+    dispatchEvent: async ({ event, item, projectKey, runId }) => {
+      const todayPrefix = new Date().toISOString().slice(0, 10);
+      const countRow = db
+        .prepare<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM agent_session WHERE origin = 'navmark_auto' AND session_role = 'main' AND created_at >= ?",
+        )
+        .get(`${todayPrefix}T00:00:00.000Z`);
+      if (Number(countRow?.cnt ?? 0) >= MAX_DAILY_AUTO_DISPATCHES) {
+        return null;
+      }
+      const launched = await dispatchAgentSession(db, {
+        inboxEventId: event.id,
+        itemId: item.id,
+        projectKey,
+        origin: 'navmark_auto',
+        runId,
+      });
+      return { sessionId: launched.session.sessionId };
+    },
+  });
+}
+
+export async function evolveBoardWithPlugins(
+  db: Db,
+  opts: {
+    triggerSource?: 'manual' | 'poll';
+  } = {},
+): Promise<BoardEvolutionResult> {
+  const surface = await getActivePluginSurface();
+  const triggerSource = opts.triggerSource ?? 'poll';
+  const result = await evolveBoardIntelligence(db, {
+    triggerSource,
+    autoApplyHighConfidence: true,
+    ...(surface.lifecyclePolicy
+      ? {
+          lifecyclePolicy: surface.lifecyclePolicy.adapter,
+          pluginContext: createPluginContext(db, surface.lifecyclePolicy.pluginId),
+        }
+      : {}),
+  });
+
+  if (result.autoAppliedTransitions.length > 0) {
+    await syncTrackerCommentsBatchViaPlugins(db, {
+      trigger: 'board_lifecycle',
+      limit: Math.max(15, result.autoAppliedTransitions.length),
+      runId: result.runId || null,
+    });
+  }
+
+  for (const { pluginId, adapter } of surface.issueTrackers) {
+    if (!adapter.onSyncCheckpoint) continue;
+    await withPluginBoundary(
+      db,
+      {
+        pluginId,
+        hookName: `tracker.${adapter.id}.onSyncCheckpoint`,
+        timeoutMs: 45_000,
+        fallback: undefined,
+        recordWarningOnFail: true,
+      },
+      (signal) =>
+        adapter.onSyncCheckpoint!(createPluginContext(db, pluginId, signal), {
+          trigger: triggerSource === 'poll' ? 'poll' : 'manual',
+          runId: result.runId || null,
+        }),
+    );
+  }
+
+  return result;
 }

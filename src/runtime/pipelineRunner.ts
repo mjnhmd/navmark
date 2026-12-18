@@ -11,12 +11,13 @@
  * 4. Out-of-transaction `notifyInboxEventDispatched` callbacks for both auto and manual dispatches.
  */
 
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 import type { Db } from '../db/index.js';
 import {
+  getAgentSession,
   linkAgentSessionToItem,
   updateAgentSessionStatus,
   upsertAgentSession,
@@ -48,9 +49,12 @@ import {
 } from '../domain/runContext.js';
 import { ingestSettledSessionTree } from '../domain/sessionHarvest.js';
 import type {
+  AgentSessionOrigin,
+  AgentSessionRecord,
   ForensicBriefPayload,
   HarvestedCommandRun,
   Item,
+  ManagedWorktreeRecord,
   ReviewFindingEntry,
   ReviewVerdict,
   SessionHarvest,
@@ -65,6 +69,7 @@ import {
   commitCleanSessionChanges,
   getCleanWorkspaceDiff,
 } from '../domain/workspaceGitReview.js';
+import { computeCodeFingerprint } from '../domain/workspaceRunmark.js';
 import { PLUGIN_TIMEOUT_DEFAULTS, withPluginBoundary } from '../plugins/boundary.js';
 import { createRuntimeContext, createRuntimeSyncContext } from '../plugins/context.js';
 import type { PluginRegistry } from '../plugins/registry.js';
@@ -72,6 +77,7 @@ import type {
   AgentRuntimePlugin,
   ExternalSessionTurnUsage,
   PipelineStageRole,
+  PluginSecurityPolicy,
   RuntimeStreamEvent,
 } from '../shared/pluginSdk.js';
 import { installReadOnlyGitHooksGuard } from './gitGuard.js';
@@ -115,13 +121,17 @@ export interface PipelineStreamNotification extends RuntimeStreamEvent {
 
 export interface RunAgentPipelineOptions {
   runtime: AgentRuntimePlugin;
+  pluginId?: string;
   reviewRuntime?: AgentRuntimePlugin;
+  reviewPluginId?: string;
   registry?: PluginRegistry;
+  securityPolicy?: PluginSecurityPolicy;
   projectKey: string;
   repoRoot: string;
   baseBranch?: string | null;
   itemId?: string | null;
   inboxEventId?: string | null;
+  inboxEventRef?: string | null;
   origin?: 'navmark_auto' | 'navmark_manual';
   title?: string | null;
   rawPrompt?: string | null;
@@ -144,6 +154,7 @@ export interface RunAgentPipelineOptions {
   extraSecretsForTripwire?: readonly string[];
   triggerEvolution?: boolean;
   abortSignal?: AbortSignal;
+  onWorkspaceAcquired?: (workspace: AcquiredExecutionWorkspace) => void;
   onStreamEvent?: (ev: PipelineStreamNotification) => void;
   execTrustedCommandImpl?: TrustedCommandExecFn;
 }
@@ -251,10 +262,122 @@ function createChildAbortSignal(
   };
 }
 
+function rebaseRunmarkForExternalWorktree(
+  worktreeDir: string,
+  baseRunmark: BuiltRunContextTree['preRunmark'],
+): { branch: string | null; preRunmark: BuiltRunContextTree['preRunmark'] } {
+  const git = (args: string[]) =>
+    spawnSync('git', args, {
+      cwd: worktreeDir,
+      encoding: 'utf8',
+      timeout: 5_000,
+      maxBuffer: 1024 * 1024,
+    });
+  const branchRes = git(['symbolic-ref', '--short', 'HEAD']);
+  const branch =
+    !branchRes.error && branchRes.status === 0 && branchRes.stdout.trim()
+      ? branchRes.stdout.trim()
+      : baseRunmark.branch;
+  const headRes = git(['rev-parse', '--verify', 'HEAD']);
+  const curHead =
+    !headRes.error && headRes.status === 0 && headRes.stdout.trim()
+      ? headRes.stdout.trim()
+      : baseRunmark.headSha;
+
+  let baseSha: string | null = baseRunmark.headSha;
+  if (baseSha && curHead && baseSha !== curHead) {
+    const anc = git(['merge-base', '--is-ancestor', baseSha, curHead]);
+    if (anc.error || anc.status !== 0) {
+      // External runtime branched from a different base ref (e.g. origin/dev) than the base checkout
+      let foundBase: string | null = null;
+      for (const ref of ['@{upstream}', 'origin/HEAD', 'origin/main', 'origin/dev', 'main']) {
+        const mb = git(['merge-base', curHead, ref]);
+        if (!mb.error && mb.status === 0 && mb.stdout.trim()) {
+          foundBase = mb.stdout.trim();
+          break;
+        }
+      }
+      baseSha = foundBase ?? curHead;
+    }
+  } else if (!baseSha) {
+    baseSha = curHead;
+  }
+
+  return {
+    branch,
+    preRunmark: {
+      ...baseRunmark,
+      headSha: baseSha,
+      branch,
+      dirtyFileHashes: {},
+      codeFingerprint: computeCodeFingerprint(baseSha, {}),
+    },
+  };
+}
+
+function formatReviewOutcomeNotice(params: {
+  verdict: ReviewVerdict;
+  summary: string;
+  findings: ReadonlyArray<{ severity: string; file?: string; summary: string }>;
+  reviewRuntimeId: string;
+  reworkRoundsUsed: number;
+  verifyPassed: boolean;
+  reviewArchived: boolean;
+}): string {
+  const hasActionableNonBlocking = params.findings.some(
+    (f) => f.severity === 'should_fix' || f.severity === 'must_fix',
+  );
+  let verdictLabel: string;
+  if (!params.verifyPassed) {
+    verdictLabel = `返工后宿主校验未通过（最新审查：${params.verdict}）`;
+  } else if (params.verdict === 'pass') {
+    verdictLabel =
+      params.findings.length > 0 ? '有条件通过（PASS，含非阻塞建议）' : '通过（PASS）';
+  } else if (params.verdict === 'block') {
+    verdictLabel = `阻塞（BLOCK，已达最大返工轮次 ${params.reworkRoundsUsed}）`;
+  } else {
+    verdictLabel = '已降级跳过（SKIPPED_FALLBACK）';
+  }
+
+  const lines: string[] = [
+    `[NavMark 自动独立审查结果 · ${params.reviewRuntimeId}]`,
+    `结论：**${verdictLabel}**${params.reviewArchived ? '（独立审查子会话已自动归档）' : ''}`,
+  ];
+  if (params.summary.trim()) {
+    lines.push(`摘要：${params.summary.trim()}`);
+  }
+  if (params.findings.length > 0) {
+    lines.push('', '审查意见：');
+    for (const f of params.findings) {
+      lines.push(`- [${f.severity}] ${f.file ? `\`${f.file}\`: ` : ''}${f.summary}`);
+    }
+  }
+  lines.push('');
+  if (!params.verifyPassed) {
+    lines.push('返工后宿主校验未通过，请向用户说明失败原因并等待下一步指示；严禁 `git push`。');
+  } else if (params.verdict === 'pass' && !hasActionableNonBlocking) {
+    lines.push(
+      '本消息仅向当前主会话同步审查结论（原独立审查子会话已自动归档）。本次审查已通过，请简短向用户确认审查通过即可，无需再修改代码，严禁 `git push`。',
+    );
+  } else if (params.verdict === 'pass') {
+    lines.push(
+      '本消息同步自动审查结论：无阻塞项（PASS），以上为非阻塞改进建议，请向用户呈现并按需收口；严禁 `git push`。',
+    );
+  } else if (params.verdict === 'block') {
+    lines.push('自动返工已达上限但仍存在阻塞项，请向用户呈现上述剩余缺陷并等待指示；严禁 `git push`。');
+  } else {
+    lines.push('本次自动独立审查未能产出结构化结果，请向用户说明上述原因并决定是否补审；严禁 `git push`。');
+  }
+  return lines.join('\n');
+}
+
 function buildStagePrompt(params: {
   baseMission: string;
   stage: PipelineStageRole;
   runContextDir: string;
+  workspaceCwd?: string;
+  branch?: string | null;
+  hostManagesReview?: boolean;
   forensicBrief?: ForensicBriefPayload | null;
   extraDirective?: string;
 }): string {
@@ -272,6 +395,11 @@ function buildStagePrompt(params: {
       '- Apply minimal, targeted code changes inside the workspace to satisfy `TASK.md`.',
       '- Open any matching `rules/RULE-<id>.md` referenced in `RULES_INDEX.md` before editing guarded modules, and list opened IDs in `openedRuleIds`.',
       '- Do NOT run `git commit` or `git push`; NavMark Host runs trusted verification checks and commits clean changes automatically.',
+      ...(params.hostManagesReview
+        ? [
+            '- Independent code review is orchestrated automatically by NavMark Host after this stage completes; do NOT attempt to spawn nested review sessions yourself.',
+          ]
+        : []),
     );
     if (params.forensicBrief) {
       sections.push(
@@ -285,8 +413,13 @@ function buildStagePrompt(params: {
   } else if (params.stage === 'review') {
     sections.push(
       '## Stage: Independent Adversarial Review (READ-ONLY)',
-      `- Inspect the clean session diff at \`${join(params.runContextDir, 'REVIEW.diff')}\` alongside \`TASK.md\` and \`RULES_INDEX.md\`.`,
-      '- Do NOT modify any files.',
+      ...(params.workspaceCwd
+        ? [
+            `- Target workspace: \`${params.workspaceCwd}\`${params.branch ? ` (branch: \`${params.branch}\`)` : ''}`,
+          ]
+        : []),
+      `- Inspect the clean session diff at \`${join(params.runContextDir, 'REVIEW.diff')}\` alongside \`TASK.md\`, \`RULES_INDEX.md\`, and the target workspace files.`,
+      '- Do NOT modify any files and do NOT run git commit / git push.',
       '- Set `verdict` to `"block"` ONLY for concrete correctness, regression, security, or scope defects (`severity: "must_fix"`).',
     );
   }
@@ -356,14 +489,22 @@ export async function runAgentPipeline(
   const maxReworkRounds = Math.max(0, options.maxReworkRounds ?? 1);
   const execTrustedFn = options.execTrustedCommandImpl ?? defaultExecTrustedCommand;
 
-  const runtimeCtx = createRuntimeContext(db, runtime.id, {
+  const effectivePluginId =
+    options.pluginId ?? options.registry?.findAgentRuntime(runtime.id)?.pluginId ?? runtime.id;
+  const effectiveReviewPluginId =
+    options.reviewPluginId ??
+    (reviewRuntime.id === runtime.id
+      ? effectivePluginId
+      : options.registry?.findAgentRuntime(reviewRuntime.id)?.pluginId ?? reviewRuntime.id);
+
+  const runtimeCtx = createRuntimeContext(db, effectivePluginId, {
     navmarkHome: options.navmarkHome,
     userHome: options.homeDir,
   });
   const reviewRuntimeCtx =
-    reviewRuntime.id === runtime.id
+    reviewRuntime.id === runtime.id && effectiveReviewPluginId === effectivePluginId
       ? runtimeCtx
-      : createRuntimeContext(db, reviewRuntime.id, {
+      : createRuntimeContext(db, effectiveReviewPluginId, {
           navmarkHome: options.navmarkHome,
           userHome: options.homeDir,
         });
@@ -372,7 +513,7 @@ export async function runAgentPipeline(
     // Reclaim external control-plane quota before dispatch when near cap
     if (runtime.getQuotaSummary && runtime.reclaimQuota) {
       const quota = await withPluginBoundary({
-        pluginId: runtime.id,
+        pluginId: effectivePluginId,
         hookName: 'agentRuntime.getQuotaSummary',
         timeoutMs: PLUGIN_TIMEOUT_DEFAULTS.probeStatus,
         fallback: null,
@@ -383,7 +524,7 @@ export async function runAgentPipeline(
       });
       if (quota && quota.maxSessions !== null && quota.activeSessions >= quota.maxSessions) {
         await withPluginBoundary({
-          pluginId: runtime.id,
+          pluginId: effectivePluginId,
           hookName: 'agentRuntime.reclaimQuota',
           timeoutMs: PLUGIN_TIMEOUT_DEFAULTS.archiveSession,
           fallback: 0,
@@ -405,8 +546,10 @@ export async function runAgentPipeline(
       homeDir: options.homeDir,
       runId,
     });
+    options.onWorkspaceAcquired?.(workspace);
 
-    const securityPolicy = options.registry?.getCombinedSecurityPolicy({ db });
+    const securityPolicy =
+      options.securityPolicy ?? options.registry?.getCombinedSecurityPolicy({ db });
     const runCtx: BuiltRunContextTree = await buildRunContextTree(db, {
       itemId: item?.id ?? null,
       projectKey: options.projectKey,
@@ -459,6 +602,7 @@ export async function runAgentPipeline(
 
     const maybeArchiveChildSession = async (
       targetRuntime: AgentRuntimePlugin,
+      targetPluginId: string,
       targetCtx: ReturnType<typeof createRuntimeContext>,
       childId: string,
     ) => {
@@ -466,7 +610,7 @@ export async function runAgentPipeline(
         return;
       }
       const archived = await withPluginBoundary<boolean>({
-        pluginId: targetRuntime.id,
+        pluginId: targetPluginId,
         hookName: `agentRuntime(${targetRuntime.id}).archiveSession`,
         timeoutMs: PLUGIN_TIMEOUT_DEFAULTS.archiveSession,
         fallback: false,
@@ -484,6 +628,8 @@ export async function runAgentPipeline(
       }
     };
 
+    const effectiveInboxEventRef = options.inboxEventRef ?? options.inboxEventId ?? null;
+
     const runSingleStage = async <TPayload>(params: {
       stageRuntime: AgentRuntimePlugin;
       stageCtx: ReturnType<typeof createRuntimeContext>;
@@ -495,6 +641,7 @@ export async function runAgentPipeline(
       modelOverride?: string;
     }) => {
       const { signal, cleanup } = createChildAbortSignal(options.abortSignal, stageTimeoutMs);
+      let earlyStartedSid: string | null = null;
       try {
         const res = await params.stageRuntime.executeStage<TPayload>(
           {
@@ -514,6 +661,82 @@ export async function runAgentPipeline(
             ...(options.effort ? { effort: options.effort } : {}),
             abortSignal: signal,
             onStreamEvent: (ev) => {
+              if (!earlyStartedSid && ev.kind === 'status' && typeof ev.text === 'string') {
+                const match = /^Started\s+\S+\s+session\s+(\S+)/i.exec(ev.text.trim());
+                if (match?.[1]) {
+                  earlyStartedSid = match[1];
+                  const isMainStage =
+                    params.stage === 'edit' ||
+                    (params.stage === 'forensic' && workspace.downgradedReadOnly);
+                  if (isMainStage) {
+                    mainSessionId = earlyStartedSid;
+                    upsertAgentSession(db, {
+                      sessionId: earlyStartedSid,
+                      sessionRole: 'main',
+                      runtimePlugin: params.stageRuntime.id,
+                      origin,
+                      projectKey: options.projectKey,
+                      cwd: workspace.repoRoot,
+                      worktreePath: workspace.worktreePath,
+                      branch: workspace.branch,
+                      itemId: item?.id ?? null,
+                      inboxEventRef: effectiveInboxEventRef,
+                      title: runTitle,
+                      status: 'running',
+                      model: params.modelOverride ?? options.model ?? null,
+                      settled: false,
+                      turnCount: Math.max(1, turnCounter + 1),
+                      lastUserMessage: options.rawPrompt ?? runTitle,
+                      preRunmark: runCtx.preRunmark,
+                      runContextDir: runCtx.runContextDir,
+                    });
+                    linkRunContextToSession(db, {
+                      sessionId: earlyStartedSid,
+                      runContextDir: runCtx.runContextDir,
+                      preRunmark: runCtx.preRunmark,
+                      homeDir: options.homeDir,
+                      env: options.env,
+                    });
+                    if (item) {
+                      linkAgentSessionToItem(db, earlyStartedSid, item.id);
+                    }
+                    if (workspace.managedWorktree) {
+                      const now = nowIso();
+                      db.prepare(
+                        'UPDATE managed_worktree SET session_id = ?, updated_at = ? WHERE id = ?',
+                      ).run(earlyStartedSid, now, workspace.managedWorktree.id);
+                      workspace.managedWorktree = {
+                        ...workspace.managedWorktree,
+                        sessionId: earlyStartedSid,
+                        updatedAt: now,
+                      };
+                    }
+                  } else {
+                    upsertAgentSession(db, {
+                      sessionId: earlyStartedSid,
+                      ...(mainSessionId ? { parentSessionId: mainSessionId } : {}),
+                      sessionRole: params.stage === 'forensic' ? 'forensic' : 'review',
+                      runtimePlugin: params.stageRuntime.id,
+                      origin,
+                      projectKey: options.projectKey,
+                      cwd: workspace.repoRoot,
+                      worktreePath: workspace.worktreePath,
+                      branch: workspace.branch,
+                      itemId: item?.id ?? null,
+                      title: `[${params.stage === 'forensic' ? 'Forensic' : 'Review'}] ${runTitle}`,
+                      status: 'running',
+                      model:
+                        params.modelOverride ??
+                        (params.stage === 'review' ? null : options.model ?? null),
+                      settled: false,
+                      ephemeralReadonly: true,
+                      turnCount: 1,
+                      preRunmark: runCtx.preRunmark,
+                      runContextDir: runCtx.runContextDir,
+                    });
+                  }
+                }
+              }
               options.onStreamEvent?.({ ...ev, stage: params.stage });
             },
           },
@@ -522,7 +745,8 @@ export async function runAgentPipeline(
         turnCounter += 1;
         turnUsages.push({
           turnNumber: turnCounter,
-          model: params.modelOverride ?? options.model ?? null,
+          model:
+            params.modelOverride ?? (params.stage === 'review' ? null : options.model ?? null),
           promptTokens: res.usage.promptTokens,
           completionTokens: res.usage.completionTokens,
           cachedTokens: res.usage.cachedTokens,
@@ -594,7 +818,7 @@ export async function runAgentPipeline(
           worktreePath: workspace.worktreePath,
           branch: workspace.branch,
           itemId: item?.id ?? null,
-          inboxEventRef: options.inboxEventId ?? null,
+          inboxEventRef: effectiveInboxEventRef,
           title: runTitle,
           status: 'completed',
           model: options.model ?? null,
@@ -674,7 +898,7 @@ export async function runAgentPipeline(
       }
 
       // Immediately release quota slot on external control planes once forensic child settles
-      await maybeArchiveChildSession(runtime, runtimeCtx, forensicSessionId);
+      await maybeArchiveChildSession(runtime, effectivePluginId, runtimeCtx, forensicSessionId);
     }
 
     // ========================================================================
@@ -684,6 +908,7 @@ export async function runAgentPipeline(
       baseMission: runCtx.missionPrompt,
       stage: 'edit',
       runContextDir: runCtx.runContextDir,
+      hostManagesReview: shouldRunReview,
       forensicBrief,
     });
     const editRes = await runSingleStage<EditStagePayload>({
@@ -697,13 +922,24 @@ export async function runAgentPipeline(
     });
 
     mainSessionId = editRes.externalSessionId;
+    let effectivePreRunmark = runCtx.preRunmark;
     const effectiveWorktreePath =
       editRes.worktreePathOverride !== undefined
         ? editRes.worktreePathOverride
         : workspace.worktreePath;
     if (effectiveWorktreePath) {
-      workspace.worktreePath = resolve(effectiveWorktreePath);
-      workspace.cwd = resolve(effectiveWorktreePath);
+      const resolvedWt = resolve(effectiveWorktreePath);
+      workspace.worktreePath = resolvedWt;
+      workspace.cwd = resolvedWt;
+      if (
+        runtime.capabilities.managesOwnWorktree &&
+        resolvedWt !== resolve(workspace.repoRoot) &&
+        existsSync(resolvedWt)
+      ) {
+        const rebased = rebaseRunmarkForExternalWorktree(resolvedWt, runCtx.preRunmark);
+        workspace.branch = rebased.branch;
+        effectivePreRunmark = rebased.preRunmark;
+      }
     }
 
     const consumeEditOutput = (
@@ -731,20 +967,20 @@ export async function runAgentPipeline(
       worktreePath: workspace.worktreePath,
       branch: workspace.branch,
       itemId: item?.id ?? null,
-      inboxEventRef: options.inboxEventId ?? null,
+      inboxEventRef: effectiveInboxEventRef,
       title: runTitle,
       status: 'running',
       model: options.model ?? null,
       settled: false,
       turnCount: turnCounter,
       lastAssistantMessage: editSummary,
-      preRunmark: runCtx.preRunmark,
+      preRunmark: effectivePreRunmark,
       runContextDir: runCtx.runContextDir,
     });
     linkRunContextToSession(db, {
       sessionId: mainSessionId,
       runContextDir: runCtx.runContextDir,
-      preRunmark: runCtx.preRunmark,
+      preRunmark: effectivePreRunmark,
       homeDir: options.homeDir,
       env: options.env,
     });
@@ -922,7 +1158,7 @@ export async function runAgentPipeline(
     const executeReviewRound = async (
       isReworkVerification: boolean,
     ): Promise<ReviewStagePayload> => {
-      const cleanDiff = getCleanWorkspaceDiff(db, mainSessionId!);
+      const cleanDiff = getCleanWorkspaceDiff(db, mainSessionId!, { securityPolicy });
       if (!cleanDiff.tripwireClean) {
         return {
           verdict: 'block',
@@ -955,20 +1191,44 @@ export async function runAgentPipeline(
         baseMission: runCtx.missionPrompt,
         stage: 'review',
         runContextDir: runCtx.runContextDir,
+        workspaceCwd: workspace.cwd,
+        branch: workspace.branch,
         extraDirective: isReworkVerification
           ? 'Verify that all previous `must_fix` findings have been resolved cleanly without introducing regressions.'
           : undefined,
       });
 
-      const revRes = await runSingleStage<ReviewStagePayload>({
-        stageRuntime: reviewRuntime,
-        stageCtx: reviewRuntimeCtx,
-        stage: 'review',
-        readOnly: true,
-        schema: REVIEW_STAGE_SCHEMA,
-        prompt: reviewPrompt,
-        modelOverride: options.reviewModel ?? options.model,
-      });
+      let revRes;
+      try {
+        revRes = await runSingleStage<ReviewStagePayload>({
+          stageRuntime: reviewRuntime,
+          stageCtx: reviewRuntimeCtx,
+          stage: 'review',
+          readOnly: true,
+          schema: REVIEW_STAGE_SCHEMA,
+          prompt: reviewPrompt,
+          modelOverride: options.reviewModel ?? undefined,
+        });
+      } catch (revErr) {
+        const msg = redactText(revErr instanceof Error ? revErr.message : String(revErr)).slice(0, 320);
+        recordAutomationStep(db, {
+          runId,
+          stage: 'guard',
+          module: 'agent_execution',
+          action: 'review_stage_failed',
+          targetKind: item ? 'item' : 'agent_session',
+          targetId: item?.id ?? mainSessionId!,
+          title: `Independent review unavailable (${reviewRuntime.id})`,
+          reason: msg,
+          status: 'warning',
+        });
+        return {
+          verdict: 'skipped_fallback',
+          summary: `Independent review unavailable: ${msg}`,
+          findings: [],
+          openedRuleIds: [],
+        };
+      }
 
       reviewSessionId = revRes.externalSessionId;
       if (reviewSessionId && reviewSessionId !== mainSessionId && !childSessionIds.includes(reviewSessionId)) {
@@ -986,7 +1246,7 @@ export async function runAgentPipeline(
           itemId: item?.id ?? null,
           title: `[Review] ${runTitle}`,
           status: 'completed',
-          model: options.reviewModel ?? options.model ?? null,
+          model: options.reviewModel ?? null,
           settled: true,
           ephemeralReadonly: true,
           turnCount: 1,
@@ -994,7 +1254,12 @@ export async function runAgentPipeline(
         });
       }
 
-      await maybeArchiveChildSession(reviewRuntime, reviewRuntimeCtx, revRes.externalSessionId);
+      await maybeArchiveChildSession(
+        reviewRuntime,
+        effectiveReviewPluginId,
+        reviewRuntimeCtx,
+        revRes.externalSessionId,
+      );
 
       const parsed = validateReviewPayload(revRes.structured, revRes.rawLastMessage);
       if (parsed) {
@@ -1093,6 +1358,46 @@ export async function runAgentPipeline(
           reviewFindings = reviewFindingsToEntries(currentReview.findings, false);
         }
       }
+      if (runtime.capabilities.externalSessionSync && typeof runtime.sendMessage === 'function') {
+        const noticeText = formatReviewOutcomeNotice({
+          verdict: currentReview.verdict,
+          summary: currentReview.summary,
+          findings: currentReview.findings,
+          reviewRuntimeId: reviewRuntime.id,
+          reworkRoundsUsed,
+          verifyPassed: verifyPass.allPassed,
+          reviewArchived: Boolean(
+            reviewSessionId && archivedChildSessionIds.includes(reviewSessionId),
+          ),
+        });
+        const forwarded = await withPluginBoundary<boolean>({
+          pluginId: effectivePluginId,
+          hookName: `agentRuntime(${runtime.id}).sendMessage`,
+          timeoutMs: 20_000,
+          fallback: false,
+          db,
+          runId,
+          targetKind: 'agent_session',
+          targetId: mainSessionId,
+          fn: async () => {
+            await runtime.sendMessage!(mainSessionId!, noticeText, runtimeCtx);
+            return true;
+          },
+        });
+        recordAutomationStep(db, {
+          runId,
+          stage: 'guard',
+          module: 'agent_execution',
+          action: forwarded ? 'review_result_forwarded' : 'review_result_forward_failed',
+          targetKind: 'agent_session',
+          targetId: mainSessionId,
+          title: forwarded
+            ? `Forwarded review outcome (${currentReview.verdict}) to main session`
+            : `Failed to forward review outcome (${currentReview.verdict}) to main session`,
+          reason: currentReview.summary.slice(0, 240) || currentReview.verdict,
+          status: forwarded ? 'ok' : 'warning',
+        });
+      }
     }
 
     // ========================================================================
@@ -1106,7 +1411,7 @@ export async function runAgentPipeline(
       verifyPass.allPassed &&
       finalReviewVerdict !== 'block'
     ) {
-      const preCommitDiff = getCleanWorkspaceDiff(db, mainSessionId);
+      const preCommitDiff = getCleanWorkspaceDiff(db, mainSessionId, { securityPolicy });
       if (preCommitDiff.tripwireClean && preCommitDiff.changedFiles.length > 0) {
         const defaultMsg = item
           ? `${item.id}: ${item.title.slice(0, 64)}`
@@ -1114,6 +1419,7 @@ export async function runAgentPipeline(
         try {
           const committed = commitCleanSessionChanges(db, mainSessionId, {
             message: options.commitMessage?.trim() || defaultMsg,
+            securityPolicy,
           });
           commitSha = committed.commitSha;
           committedFiles = committed.filesCommitted;
@@ -1286,18 +1592,26 @@ export async function dispatchInboxEventToRuntime(
     throw new NotFoundError(`Inbox event ${input.eventId} not found`);
   }
 
-  const resolvedRuntime =
-    input.runtime ??
-    (input.runtimeId ? registry.findAgentRuntime(input.runtimeId)?.adapter : null) ??
-    registry.getAgentRuntimes()[0]?.adapter ??
-    null;
-  if (!resolvedRuntime) {
+  const resolvedEntry = input.runtime
+    ? {
+        pluginId:
+          registry.findAgentRuntime(input.runtime.id)?.pluginId ?? input.runtime.id,
+        adapter: input.runtime,
+      }
+    : (input.runtimeId ? registry.findAgentRuntime(input.runtimeId) : null) ??
+      registry.getAgentRuntimes()[0] ??
+      null;
+  if (!resolvedEntry) {
     throw new ValidationError(
       input.runtimeId
         ? `AgentRuntimePlugin '${input.runtimeId}' is not registered`
         : 'No AgentRuntimePlugin is registered',
     );
   }
+  const resolvedRuntime = resolvedEntry.adapter;
+  const resolvedReviewPluginId = input.reviewRuntime
+    ? registry.findAgentRuntime(input.reviewRuntime.id)?.pluginId ?? input.reviewRuntime.id
+    : undefined;
 
   const promoted = promoteInboxEventToItem(db, existingEvent.id, {
     projectKeys: [input.projectKey],
@@ -1321,7 +1635,9 @@ export async function dispatchInboxEventToRuntime(
 
   const pipeline = await runAgentPipeline(db, {
     runtime: resolvedRuntime,
+    pluginId: resolvedEntry.pluginId,
     reviewRuntime: input.reviewRuntime,
+    ...(resolvedReviewPluginId ? { reviewPluginId: resolvedReviewPluginId } : {}),
     registry,
     projectKey: input.projectKey,
     repoRoot: input.repoRoot,
@@ -1424,7 +1740,8 @@ export async function syncExternalRuntimeSessions(
       targetId: adapter.id,
       healthTracker: registry.health,
       fn: (abortSignal) => {
-        const syncCtx = createRuntimeSyncContext(db, adapter.id, {
+        const syncCtx = createRuntimeSyncContext(db, pluginId, {
+          runtimeId: adapter.id,
           abortSignal,
           navmarkHome: options.navmarkHome,
           userHome: options.userHome,
@@ -1445,7 +1762,7 @@ export async function syncExternalRuntimeSessions(
       adapter.getQuotaSummary &&
       adapter.reclaimQuota
     ) {
-      const runtimeCtx = createRuntimeContext(db, adapter.id, {
+      const runtimeCtx = createRuntimeContext(db, pluginId, {
         navmarkHome: options.navmarkHome,
         userHome: options.userHome,
       });
@@ -1466,6 +1783,7 @@ export async function syncExternalRuntimeSessions(
         quota.activeSessions >= quota.maxSessions &&
         quota.archivableIdleSessions > 0
       ) {
+        const neededSlots = Math.max(1, quota.activeSessions - quota.maxSessions + 1);
         const reclaimed = await withPluginBoundary({
           pluginId,
           hookName: `agentRuntime(${adapter.id}).reclaimQuota`,
@@ -1476,7 +1794,7 @@ export async function syncExternalRuntimeSessions(
           targetKind: 'agent_runtime',
           targetId: adapter.id,
           healthTracker: registry.health,
-          fn: () => adapter.reclaimQuota!(1, runtimeCtx),
+          fn: () => adapter.reclaimQuota!(neededSlots, runtimeCtx),
         });
         reclaimedSlots += reclaimed;
       }
@@ -1490,4 +1808,282 @@ export async function syncExternalRuntimeSessions(
     reclaimedSlots,
     warnings,
   };
+}
+
+export interface StartManagedRuntimeSessionInput {
+  runtime: AgentRuntimePlugin;
+  pluginId?: string;
+  reviewRuntime?: AgentRuntimePlugin;
+  reviewPluginId?: string;
+  securityPolicy?: PluginSecurityPolicy;
+  enableForensic?: boolean;
+  enableReview?: boolean;
+  itemId?: string | null;
+  projectKey?: string | null;
+  cwd: string;
+  title: string;
+  prompt?: string | null;
+  useWorktree?: WorktreeMode;
+  origin?: AgentSessionOrigin;
+  inboxEventId?: string | null;
+  inboxEventRef?: string | null;
+  untrustedBlocks?: readonly UntrustedSourceBlock[];
+}
+
+export interface StartManagedRuntimeSessionResult {
+  session: AgentSessionRecord;
+  worktree?: ManagedWorktreeRecord | null;
+  downgradedReadOnly?: boolean;
+  downgradeReason?: string;
+}
+
+function findGitRepoRoot(startDir: string): string | null {
+  let cur = resolve(startDir);
+  for (let i = 0; i < 12; i += 1) {
+    if (existsSync(join(cur, '.git'))) return cur;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+/**
+ * Non-blocking managed session launcher used by Web/CLI `/dispatch` and background inbox auto-triage.
+ *
+ * Starts the runtime pipeline in the background, captures the external session ID as soon as the
+ * runtime spawns it (within seconds on external desktop control planes), and lets the multi-turn
+ * execution & harvest complete asynchronously without blocking HTTP requests or 60s poll loops.
+ */
+export async function startManagedRuntimeSession(
+  db: Db,
+  opts: StartManagedRuntimeSessionInput,
+): Promise<StartManagedRuntimeSessionResult> {
+  const origin: 'navmark_auto' | 'navmark_manual' =
+    opts.origin === 'navmark_auto' ? 'navmark_auto' : 'navmark_manual';
+  const itemId = opts.itemId?.trim() || null;
+  const projectKey = opts.projectKey?.trim() || null;
+  const inboxEventRef = opts.inboxEventRef?.trim() || null;
+
+  const createFallbackQueuedSession = (): StartManagedRuntimeSessionResult => {
+    const sessionId = `${opts.runtime.id}:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const session = upsertAgentSession(db, {
+      sessionId,
+      runtimePlugin: opts.runtime.id,
+      origin,
+      projectKey,
+      cwd: opts.cwd,
+      itemId,
+      inboxEventRef,
+      title: opts.title,
+      status: 'queued',
+      settled: false,
+      lastUserMessage: opts.prompt ?? opts.title,
+    });
+    return { session };
+  };
+
+  // Never spawn real host `claude` / `codex` CLI binaries inside isolated unit tests
+  const effectivePluginId = opts.pluginId ?? opts.runtime.id;
+  if (
+    (process.env.VITEST || process.env.NODE_ENV === 'test') &&
+    (effectivePluginId === 'builtin' || effectivePluginId === 'builtin-oss')
+  ) {
+    return createFallbackQueuedSession();
+  }
+
+  const gitRoot = findGitRepoRoot(opts.cwd);
+  if (!gitRoot || !projectKey) {
+    return createFallbackQueuedSession();
+  }
+
+  // Idempotent in-flight guard: avoid double-launching concurrent sessions for the same item/event
+  if (itemId || inboxEventRef) {
+    const existingActive = db
+      .prepare<{ session_id: string }>(
+        `SELECT session_id
+           FROM agent_session
+          WHERE session_role = 'main'
+            AND settled = 0
+            AND status IN ('queued', 'running', 'waiting')
+            AND ((? IS NOT NULL AND item_id = ?) OR (? IS NOT NULL AND inbox_event_ref = ?))
+          ORDER BY updated_at DESC
+          LIMIT 1`,
+      )
+      .get(itemId, itemId, inboxEventRef, inboxEventRef);
+    if (existingActive) {
+      const found = getAgentSession(db, existingActive.session_id);
+      if (found) return { session: found };
+    }
+  }
+
+  // External desktop control planes cannot spawn nested child sessions from inside
+  // depth-1 edit sessions; skip upfront forensic by default while keeping Host-driven Stage 4
+  // independent review enabled so NavMark Host fans out depth-0 -> depth-1 review cleanly.
+  const isExternalControlPlane = Boolean(
+    opts.runtime.capabilities.externalSessionSync &&
+      !opts.runtime.capabilities.enforcesReadOnlySandbox,
+  );
+
+  let capturedSessionId: string | null = null;
+  let capturedWorkspace: AcquiredExecutionWorkspace | null = null;
+  let callerReturned = false;
+  let resolveStarted!: (sid: string) => void;
+  const startedPromise = new Promise<string>((r) => {
+    resolveStarted = r;
+  });
+
+  const enableForensic =
+    opts.enableForensic !== undefined
+      ? opts.enableForensic
+      : isExternalControlPlane
+        ? false
+        : undefined;
+  const enableReview = opts.enableReview;
+
+  const pipelinePromise = runAgentPipeline(db, {
+    runtime: opts.runtime,
+    pluginId: effectivePluginId,
+    ...(opts.reviewRuntime ? { reviewRuntime: opts.reviewRuntime } : {}),
+    ...(opts.reviewPluginId ? { reviewPluginId: opts.reviewPluginId } : {}),
+    ...(opts.securityPolicy ? { securityPolicy: opts.securityPolicy } : {}),
+    projectKey,
+    repoRoot: gitRoot,
+    itemId,
+    inboxEventId: opts.inboxEventId ?? inboxEventRef,
+    inboxEventRef,
+    origin,
+    title: opts.title,
+    rawPrompt: opts.prompt ?? null,
+    ...(opts.untrustedBlocks ? { untrustedBlocks: opts.untrustedBlocks } : {}),
+    worktreeMode: opts.useWorktree ?? 'auto',
+    ...(enableForensic !== undefined ? { enableForensic } : {}),
+    ...(enableReview !== undefined ? { enableReview } : {}),
+    onWorkspaceAcquired: (ws) => {
+      capturedWorkspace = ws;
+    },
+    onStreamEvent: (ev) => {
+      if (!capturedSessionId && ev.kind === 'status' && typeof ev.text === 'string') {
+        const match = /^Started\s+\S+\s+session\s+(\S+)/i.exec(ev.text.trim());
+        const isMainStage =
+          ev.stage === 'edit' ||
+          (ev.stage === 'forensic' && Boolean(capturedWorkspace?.downgradedReadOnly));
+        if (match?.[1] && isMainStage) {
+          capturedSessionId = match[1];
+          resolveStarted(capturedSessionId);
+        }
+      }
+    },
+  });
+
+  // Prevent unhandled rejections when background execution finishes minutes later
+  pipelinePromise.catch((err) => {
+    if (!callerReturned) return;
+    try {
+      const msg = redactText(err instanceof Error ? err.message : String(err)).slice(0, 280);
+      if (capturedSessionId) {
+        updateAgentSessionStatus(db, capturedSessionId, {
+          status: 'failed',
+          settled: true,
+        });
+      }
+      recordAutomationStep(db, {
+        stage: 'guard',
+        module: 'agent_execution',
+        action: 'background_pipeline_failed',
+        targetKind: itemId ? 'item' : 'agent_runtime',
+        targetId: itemId ?? opts.runtime.id,
+        title: `Background session execution failed (${opts.runtime.id})`,
+        reason: msg,
+        status: 'warning',
+      });
+    } catch {
+      // ignore if DB was already closed on server shutdown
+    }
+  });
+
+  type RaceWinner =
+    | { kind: 'started'; sessionId: string }
+    | { kind: 'settled'; result: PipelineRunResult }
+    | { kind: 'timeout' };
+
+  let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const winner: RaceWinner = await Promise.race([
+      startedPromise.then((sessionId): RaceWinner => ({ kind: 'started', sessionId })),
+      pipelinePromise.then((result): RaceWinner => ({ kind: 'settled', result })),
+      new Promise<RaceWinner>((resolveTimeout) => {
+        timeoutTimer = setTimeout(() => resolveTimeout({ kind: 'timeout' }), 15_000);
+        timeoutTimer.unref?.();
+      }),
+    ]);
+
+    callerReturned = true;
+
+    if (winner.kind === 'settled') {
+      const res = winner.result;
+      const sid =
+        res.sessionId ??
+        `${opts.runtime.id}:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const existing = getAgentSession(db, sid);
+      const session =
+        existing ??
+        upsertAgentSession(db, {
+          sessionId: sid,
+          runtimePlugin: opts.runtime.id,
+          origin,
+          projectKey,
+          cwd: res.workspace?.repoRoot ?? gitRoot,
+          worktreePath: res.workspace?.worktreePath ?? null,
+          branch: res.workspace?.branch ?? null,
+          itemId,
+          inboxEventRef,
+          title: opts.title,
+          status: res.status === 'circuit_broken' ? 'failed' : 'completed',
+          settled: true,
+          lastUserMessage: opts.prompt ?? opts.title,
+        });
+      return {
+        session,
+        worktree: res.workspace?.managedWorktree ?? null,
+        downgradedReadOnly: Boolean(res.workspace?.downgradedReadOnly),
+        ...(res.workspace?.downgradeReason
+          ? { downgradeReason: res.workspace.downgradeReason }
+          : {}),
+      };
+    }
+
+    if (winner.kind === 'started') {
+      const ws = capturedWorkspace as AcquiredExecutionWorkspace | null;
+      const existing = getAgentSession(db, winner.sessionId);
+      const session =
+        existing ??
+        upsertAgentSession(db, {
+          sessionId: winner.sessionId,
+          runtimePlugin: opts.runtime.id,
+          origin,
+          projectKey,
+          cwd: ws?.repoRoot ?? gitRoot,
+          worktreePath: ws?.worktreePath ?? null,
+          branch: ws?.branch ?? null,
+          itemId,
+          inboxEventRef,
+          title: opts.title,
+          status: 'running',
+          settled: false,
+          lastUserMessage: opts.prompt ?? opts.title,
+        });
+      return {
+        session,
+        worktree: ws?.managedWorktree ?? null,
+        downgradedReadOnly: Boolean(ws?.downgradedReadOnly),
+        ...(ws?.downgradeReason ? { downgradeReason: ws.downgradeReason } : {}),
+      };
+    }
+
+    return createFallbackQueuedSession();
+  } finally {
+    callerReturned = true;
+    if (timeoutTimer) clearTimeout(timeoutTimer);
+  }
 }

@@ -5,9 +5,11 @@ import {
   getInboxCountsApi,
   getLaunchTargets,
   getUniverse,
+  registerPluginLaunchTargets,
   updateSystemLocaleApi,
   type InboxCounts,
   type LaunchTarget,
+  type PluginLaunchTargetOption,
   type UniverseData,
 } from './api';
 import { GlobalSearch } from './components/GlobalSearch';
@@ -48,6 +50,7 @@ export function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [inboxPending, setInboxPending] = useState<number | null>(null);
   const [launchTargets, setLaunchTargets] = useState<LaunchTarget[]>([]);
+  const [pluginLaunchTargets, setPluginLaunchTargets] = useState<PluginLaunchTargetOption[]>([]);
   const [launchLocal, setLaunchLocal] = useState(true);
   const [revision, setRevision] = useState(0);
   const [autoRotate, setAutoRotate] = useState(
@@ -210,18 +213,33 @@ export function App() {
         if (!cancelled) {
           setLaunchLocal(result.local);
           setLaunchTargets(result.local ? result.targets : []);
+          const nextPluginTargets = result.local ? (result.pluginTargets ?? []) : [];
+          registerPluginLaunchTargets(nextPluginTargets);
+          setPluginLaunchTargets(nextPluginTargets);
         }
       })
       .catch(() => {
         if (!cancelled) {
           setLaunchLocal(false);
           setLaunchTargets([]);
+          setPluginLaunchTargets([]);
         }
       });
     return () => {
       cancelled = true;
     };
   }, []);
+
+  const handleLaunchTargetsChanged = useCallback(
+    (targets: LaunchTarget[], nextPluginTargets?: PluginLaunchTargetOption[]) => {
+      setLaunchTargets(targets);
+      if (nextPluginTargets) {
+        registerPluginLaunchTargets(nextPluginTargets);
+        setPluginLaunchTargets(nextPluginTargets);
+      }
+    },
+    [],
+  );
 
   const navigate = useCallback((to: string) => {
     const previous = window.location.pathname + window.location.search;
@@ -597,6 +615,7 @@ export function App() {
                   view={route.view}
                   drawerItemId={route.itemId}
                   launchTargets={launchTargets}
+                  pluginLaunchTargets={pluginLaunchTargets}
                   localLaunchEnabled={launchLocal}
                   onOpen={openItem}
                   onNavigate={navigate}
@@ -610,6 +629,7 @@ export function App() {
                   onNotice={setNotice}
                   onCounts={noteInboxCounts}
                   launchTargets={launchTargets}
+                  pluginLaunchTargets={pluginLaunchTargets}
                 />
               ) : null}
               {loaded && route.name === 'evolution' ? (
@@ -629,6 +649,7 @@ export function App() {
                   onNavigate={navigate}
                   onNotice={setNotice}
                   launchTargets={launchTargets}
+                  pluginLaunchTargets={pluginLaunchTargets}
                 />
               ) : null}
               {loaded && route.name === 'item' ? (
@@ -643,12 +664,13 @@ export function App() {
                     onChanged={() => void refresh()}
                     onNotice={setNotice}
                     launchTargets={launchTargets}
+                    pluginLaunchTargets={pluginLaunchTargets}
                   />
                 </div>
               ) : null}
               {loaded && route.name === 'system' ? (
                 <SystemPage
-                  onLaunchTargetsChanged={setLaunchTargets}
+                  onLaunchTargetsChanged={handleLaunchTargetsChanged}
                   onWorkspacesChanged={() => void refresh()}
                 />
               ) : null}

@@ -10,7 +10,6 @@ import {
   listInboxEvents,
   promoteInboxEventToItem,
   queryRecentSignals,
-  triagePendingInboxEvents,
   updateInboxEventStatus,
 } from '../../domain/inbox.js';
 import { readInstallation } from '../../domain/installation.js';
@@ -29,7 +28,9 @@ import {
   createPluginContext,
   dispatchAgentSession,
   getActivePluginSurface,
+  getLastInboxPollAt,
   pollPluginInboxSources,
+  triageInboxWithPlugins,
   withPluginBoundary,
 } from '../wave2Bridge.js';
 
@@ -112,15 +113,39 @@ export function createInboxRoutes(db: Db): Hono {
 
   api.get('/inbox/sources', async (c) => {
     const surface = await getActivePluginSurface();
-    const sources = surface.inboxSources.map(({ pluginId, adapter }) => ({
-      id: adapter.id,
-      pluginId,
-      label: adapter.label,
-      supportsWebhook: Boolean(adapter.handleWebhook),
-      supportsPoll: Boolean(adapter.pollEvents),
-      supportsAssetProxy: Boolean(adapter.proxyAsset),
-      counts: computeInboxCounts(db, adapter.id),
-    }));
+    const sources = surface.inboxSources.map(({ pluginId, adapter }) => {
+      let lastSignalAt: string | null = null;
+      let cursorUpdatedAt: string | null = null;
+      try {
+        const sigRow = db
+          .prepare<{ ts: number | null }>(
+            'SELECT MAX(ts_ms) AS ts FROM inbox_signal WHERE source_plugin = ?',
+          )
+          .get(adapter.id);
+        if (sigRow?.ts && Number.isFinite(sigRow.ts) && sigRow.ts > 0) {
+          lastSignalAt = new Date(sigRow.ts).toISOString();
+        }
+        const curRow = db
+          .prepare<{ ts: string | null }>(
+            'SELECT MAX(updated_at) AS ts FROM inbox_source_cursor WHERE source_plugin = ?',
+          )
+          .get(adapter.id);
+        if (curRow?.ts) cursorUpdatedAt = curRow.ts;
+      } catch {
+        // ignore minimal DB test fixtures
+      }
+      return {
+        id: adapter.id,
+        pluginId,
+        label: adapter.label,
+        supportsWebhook: Boolean(adapter.handleWebhook),
+        supportsPoll: Boolean(adapter.pollEvents),
+        supportsAssetProxy: Boolean(adapter.proxyAsset),
+        lastPolledAt: getLastInboxPollAt(adapter.id) ?? cursorUpdatedAt,
+        lastSignalAt,
+        counts: computeInboxCounts(db, adapter.id),
+      };
+    });
     return c.json({
       sources,
       totals: computeInboxCounts(db),
@@ -213,15 +238,24 @@ export function createInboxRoutes(db: Db): Hono {
       handlingSource: 'human',
       handlingReason: reason,
     });
-    const surface = await getActivePluginSurface();
-    const locale: LocaleCode = readInstallation().config?.locale ?? 'en';
+    const negativeSampleId = event.negativeSampleId ?? null;
+    if (negativeSampleId !== null) {
+      const surface = await getActivePluginSurface();
+      const locale: LocaleCode = readInstallation().config?.locale ?? 'en';
+      return c.json({
+        event,
+        counts: computeInboxCounts(db),
+        negativeSampleId,
+        suggestedQuickTags: suggestedQuickTagsForModule('inbox', {
+          locale,
+          pluginTags: surface.quickTags,
+        }),
+      });
+    }
     return c.json({
       event,
       counts: computeInboxCounts(db),
-      suggestedQuickTags: suggestedQuickTagsForModule('inbox', {
-        locale,
-        pluginTags: surface.quickTags,
-      }),
+      negativeSampleId: null,
     });
   });
 
@@ -295,21 +329,29 @@ export function createInboxRoutes(db: Db): Hono {
   api.post('/inbox/triage', async (c) => {
     if (!isOwnMachineRequest(c)) return localOnly(c);
     const body = await readBody(c).catch(() => ({} as Body));
-    const shouldPoll = body.poll !== false;
+    const shouldPoll = body.poll !== false && body.pollFirst !== false;
     const polled = shouldPoll
       ? await pollPluginInboxSources(db)
       : { polled: 0, upsertedEvents: 0, insertedSignals: 0 };
     const limit =
       typeof body.limit === 'number' && Number.isFinite(body.limit) ? body.limit : undefined;
-    const triage = await triagePendingInboxEvents(db, {
+    const sourcePlugin =
+      typeof body.sourcePlugin === 'string' && body.sourcePlugin.trim()
+        ? body.sourcePlugin.trim()
+        : undefined;
+    const triage = await triageInboxWithPlugins(db, {
       ...(limit !== undefined ? { limit } : {}),
+      ...(sourcePlugin ? { sourcePlugin } : {}),
       triggerSource: 'manual',
       autoPromote: body.autoPromote !== false,
+      autoDispatch: body.autoDispatch === true,
     });
     return c.json({
+      ...triage,
       polled,
+      polledCount: polled.upsertedEvents,
       triage,
-      counts: computeInboxCounts(db),
+      counts: computeInboxCounts(db, sourcePlugin),
     });
   });
 

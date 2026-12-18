@@ -15,6 +15,7 @@ import {
 } from '../../domain/agentSessions.js';
 import { suggestedQuickTagsForModule } from '../../domain/correctionLoop.js';
 import { NotFoundError, ValidationError } from '../../domain/errors.js';
+import { nowIso } from '../../domain/ids.js';
 import { readInstallation } from '../../domain/installation.js';
 import type { LocaleCode, ManagedWorktreeStatus } from '../../domain/types.js';
 import {
@@ -105,7 +106,7 @@ export function createSessionRoutes(db: Db): Hono {
     });
   });
 
-  api.get('/sessions', (c) => {
+  api.get('/sessions', async (c) => {
     const itemId = c.req.query('itemId') || undefined;
     const projectKey = c.req.query('projectKey') || undefined;
     const runtimePlugin = c.req.query('runtimePlugin') || undefined;
@@ -113,16 +114,28 @@ export function createSessionRoutes(db: Db): Hono {
     const includeEphemeral = c.req.query('includeEphemeral') !== '0';
     const limit = Math.min(Math.max(Number(c.req.query('limit') ?? 60) || 60, 1), 300);
 
-    return c.json({
-      sessions: listAgentSessions(db, {
-        ...(itemId ? { itemId } : {}),
-        ...(projectKey ? { projectKey } : {}),
-        ...(runtimePlugin ? { runtimePlugin } : {}),
-        includeChildren,
-        includeEphemeral,
-        limit,
-      }),
+    const surface = await getActivePluginSurface();
+    const cleaner = surface.projectClassifier?.adapter.cleanAssistantSnippet;
+    const rawSessions = listAgentSessions(db, {
+      ...(itemId ? { itemId } : {}),
+      ...(projectKey ? { projectKey } : {}),
+      ...(runtimePlugin ? { runtimePlugin } : {}),
+      includeChildren,
+      includeEphemeral,
+      limit,
     });
+    const sessions = cleaner
+      ? rawSessions.map((s) => {
+          if (!s.lastAssistantMessage) return s;
+          try {
+            return { ...s, lastAssistantMessage: cleaner(s.lastAssistantMessage) };
+          } catch {
+            return s;
+          }
+        })
+      : rawSessions;
+
+    return c.json({ sessions });
   });
 
   api.get('/sessions/:id', (c) => {
@@ -139,6 +152,8 @@ export function createSessionRoutes(db: Db): Hono {
     return c.json({
       drainedHooks,
       ...ext,
+      syncedCount: ext.updated,
+      harvestedCount: ext.harvestedCount ?? 0,
     });
   });
 
@@ -170,11 +185,91 @@ export function createSessionRoutes(db: Db): Hono {
     const existing = getAgentSession(db, id);
     if (!existing) throw new NotFoundError(`Agent session not found: ${id}`);
 
+    const surface = await getActivePluginSurface();
+    const rt = surface.agentRuntimes.find((r) => r.adapter.id === existing.runtimePlugin);
+    if (rt?.adapter.stopSession) {
+      await withPluginBoundary(
+        db,
+        {
+          pluginId: rt.pluginId,
+          hookName: `runtime.${rt.adapter.id}.stopSession`,
+          timeoutMs: 15_000,
+          fallback: undefined,
+          targetKind: 'agent_session',
+          targetId: id,
+          recordWarningOnFail: true,
+        },
+        (signal) =>
+          rt.adapter.stopSession!(id, createPluginContext(db, rt.pluginId, signal)),
+      );
+    }
+
     const session = updateAgentSessionStatus(db, id, {
       status: 'stopped',
       settled: true,
     });
     return c.json({ session });
+  });
+
+  api.post('/sessions/:id/message', async (c) => {
+    if (!isOwnMachineRequest(c)) return localOnly(c);
+    const id = decodeURIComponent(c.req.param('id'));
+    const existing = getAgentSession(db, id);
+    if (!existing) throw new NotFoundError(`Agent session not found: ${id}`);
+
+    const body = await readBody(c);
+    const text =
+      typeof body.text === 'string'
+        ? body.text.trim()
+        : typeof body.message === 'string'
+          ? body.message.trim()
+          : '';
+    if (!text) {
+      throw new ValidationError('text is required');
+    }
+
+    const surface = await getActivePluginSurface();
+    const rt = surface.agentRuntimes.find((r) => r.adapter.id === existing.runtimePlugin);
+    if (!rt?.adapter.sendMessage) {
+      throw new ValidationError(
+        `Runtime '${existing.runtimePlugin}' does not support interactive sendMessage.`,
+      );
+    }
+
+    const sent = await withPluginBoundary(
+      db,
+      {
+        pluginId: rt.pluginId,
+        hookName: `runtime.${rt.adapter.id}.sendMessage`,
+        timeoutMs: 15_000,
+        fallback: false,
+        targetKind: 'agent_session',
+        targetId: id,
+        recordWarningOnFail: true,
+      },
+      async (signal) => {
+        await rt.adapter.sendMessage!(id, text, createPluginContext(db, rt.pluginId, signal));
+        return true;
+      },
+    );
+
+    if (sent) {
+      db.prepare(
+        `UPDATE agent_session
+            SET status = 'running',
+                settled = 0,
+                last_user_message = ?,
+                turn_count = turn_count + 1,
+                updated_at = ?
+          WHERE session_id = ?`,
+      ).run(text.slice(0, 4_000), nowIso(), id);
+    }
+
+    return c.json({
+      ok: sent,
+      sent,
+      session: getAgentSession(db, id),
+    });
   });
 
   api.post('/sessions/:id/archive', async (c) => {
@@ -225,10 +320,26 @@ export function createSessionRoutes(db: Db): Hono {
     return c.json({ session });
   });
 
-  api.get('/sessions/:id/diff', (c) => {
+  api.get('/sessions/:id/diff', async (c) => {
     if (!isOwnMachineRequest(c)) return localOnly(c);
     const id = decodeURIComponent(c.req.param('id'));
-    return c.json(getCleanWorkspaceDiff(db, id));
+    const surface = await getActivePluginSurface();
+    const diffInfo = getCleanWorkspaceDiff(db, id, {
+      securityPolicy: surface.securityPolicy,
+    });
+    return c.json({
+      ...diffInfo,
+      diff: diffInfo.diffText,
+      cwd: diffInfo.effectiveDir,
+      files: diffInfo.changedFiles,
+      uncommittedFiles: diffInfo.sessionDirtyFiles,
+      preDirtyFilesExcluded: diffInfo.preDirtyProtectedFiles,
+      canCommit: diffInfo.tripwireClean && diffInfo.sessionDirtyFiles.length > 0,
+      canRollback:
+        diffInfo.isManagedWorktree ||
+        diffInfo.commitShas.length > 0 ||
+        diffInfo.sessionDirtyFiles.length > 0,
+    });
   });
 
   api.post('/sessions/:id/commit', async (c) => {
@@ -236,7 +347,13 @@ export function createSessionRoutes(db: Db): Hono {
     const id = decodeURIComponent(c.req.param('id'));
     const body = await readBody(c);
     const message = typeof body.message === 'string' ? body.message : '';
-    return c.json(commitCleanSessionChanges(db, id, { message }));
+    const surface = await getActivePluginSurface();
+    return c.json(
+      commitCleanSessionChanges(db, id, {
+        message,
+        securityPolicy: surface.securityPolicy,
+      }),
+    );
   });
 
   api.post('/sessions/:id/rollback', async (c) => {
@@ -253,6 +370,7 @@ export function createSessionRoutes(db: Db): Hono {
     const locale: LocaleCode = readInstallation().config?.locale ?? 'en';
     return c.json({
       ...reverted,
+      negativeSampleId: reverted.negativeSampleId ?? null,
       suggestedQuickTags: suggestedQuickTagsForModule('agent_execution', {
         locale,
         pluginTags: surface.quickTags,
@@ -280,10 +398,16 @@ export function createSessionRoutes(db: Db): Hono {
       surface.agentRuntimes.find(
         (r) => r.adapter.id === targetRuntimeId && r.adapter.capabilities.openDesktopApp,
       ) ?? surface.agentRuntimes.find((r) => r.adapter.capabilities.openDesktopApp);
+    const resolvedRuntimeId =
+      entry?.adapter.id ??
+      targetRuntimeId ??
+      surface.agentRuntimes[0]?.adapter.id ??
+      'claude-cli';
 
     if (!entry?.adapter.openDesktopApp) {
       return c.json({
         opened: false,
+        runtimeId: resolvedRuntimeId,
         reason: 'Active runtime does not expose a native desktop app opener.',
       });
     }
@@ -311,11 +435,17 @@ export function createSessionRoutes(db: Db): Hono {
   api.get('/worktrees', (c) => {
     const projectKey = c.req.query('projectKey') || undefined;
     const status = (c.req.query('status') || 'all') as ManagedWorktreeStatus | 'all';
+    const includeCleaned = c.req.query('includeCleaned');
+    const showCleaned = includeCleaned === '1' || includeCleaned === 'true';
+    let worktrees = listManagedWorktrees(db, {
+      ...(projectKey ? { projectKey } : {}),
+      status,
+    });
+    if (status === 'all' && !showCleaned) {
+      worktrees = worktrees.filter((w) => w.status !== 'cleaned' && w.status !== 'missing');
+    }
     return c.json({
-      worktrees: listManagedWorktrees(db, {
-        ...(projectKey ? { projectKey } : {}),
-        status,
-      }),
+      worktrees,
       policy: getWorktreePolicy(db),
       quota: getWorktreeQuotaSummary(db),
     });

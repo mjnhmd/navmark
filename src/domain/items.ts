@@ -555,7 +555,7 @@ function handleHumanBackwardStatusTransition(
           WHERE target_kind = 'item'
             AND target_id = ?
             AND module = 'board_lifecycle'
-            AND action IN ('auto_advance_item', 'auto_release_item')
+            AND action IN ('auto_advance_status', 'auto_advance_item', 'auto_release_item')
             AND status = 'ok'
             AND undone_at IS NULL
           ORDER BY id DESC

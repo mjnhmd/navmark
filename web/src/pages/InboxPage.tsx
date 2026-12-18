@@ -22,6 +22,7 @@ import {
   type InboxHandlingStatus,
   type InboxSourceSummaryView,
   type LaunchTarget,
+  type PluginLaunchTargetOption,
   type ProjectSummary,
   type RuntimeDescriptorView,
 } from '../api';
@@ -38,6 +39,7 @@ interface Props {
   onNotice: (message: string) => void;
   onCounts: (counts: InboxCounts) => void;
   launchTargets: LaunchTarget[];
+  pluginLaunchTargets?: PluginLaunchTargetOption[];
 }
 
 function extractPayloadMessages(event: InboxEventRecord): Array<{
@@ -89,7 +91,14 @@ function extractPayloadMessages(event: InboxEventRecord): Array<{
   ];
 }
 
-export function InboxPage({ id, onNavigate, onNotice, onCounts, launchTargets }: Props) {
+export function InboxPage({
+  id,
+  onNavigate,
+  onNotice,
+  onCounts,
+  launchTargets,
+  pluginLaunchTargets,
+}: Props) {
   const { t, pick, resolveText } = useI18n();
   const [statusFilter, setStatusFilter] = useState<InboxHandlingStatus | 'all'>('pending');
   const [kindFilter, setKindFilter] = useState<InboxEventKind | 'all'>('all');
@@ -115,8 +124,8 @@ export function InboxPage({ id, onNavigate, onNotice, onCounts, launchTargets }:
   const [triaging, setTriaging] = useState(false);
   const [quickTagState, setQuickTagState] = useState<QuickTagFeedback | null>(null);
 
-  const loadInbox = useCallback(async () => {
-    setLoading(true);
+  const loadInbox = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!opts?.silent) setLoading(true);
     try {
       const [srcRes, evRes] = await Promise.all([
         getInboxSourcesApi().catch(() => ({ sources: [], totals: { pending: 0, processed: 0, ignored: 0, total: 0 } })),
@@ -134,15 +143,24 @@ export function InboxPage({ id, onNavigate, onNotice, onCounts, launchTargets }:
       onCounts(srcRes.totals.total > 0 || srcRes.sources.length > 0 ? srcRes.totals : evRes.counts);
       setError(null);
     } catch (err) {
-      setError(describeError(err).text);
+      if (!opts?.silent) setError(describeError(err).text);
     } finally {
-      setLoading(false);
+      if (!opts?.silent) setLoading(false);
     }
   }, [statusFilter, kindFilter, sourceFilter, searchText, onCounts]);
 
   useEffect(() => {
     void loadInbox();
   }, [loadInbox]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && !triaging) {
+        void loadInbox({ silent: true });
+      }
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [loadInbox, triaging]);
 
   useEffect(() => {
     listProjects(false)
@@ -179,8 +197,8 @@ export function InboxPage({ id, onNavigate, onNotice, onCounts, launchTargets }:
       });
       onNotice(
         pick(
-          `Triage complete: ${res.scanned} scanned (${res.promoted.length} promoted, ${res.ignored} noise filtered)`,
-          `分诊完成：扫描 ${res.scanned} 条（已立项 ${res.promoted.length} 条，过滤噪音 ${res.ignored} 条）`,
+          `Triage complete: ${res.scanned} scanned (${res.promoted.length} promoted, ${(res.resolved ?? 0) + res.linkedDuplicates} resolved, ${res.ignored} ignored)`,
+          `分诊完成：扫描 ${res.scanned} 条（已立项 ${res.promoted.length} 条，已闭环 ${(res.resolved ?? 0) + res.linkedDuplicates} 条，忽略噪音 ${res.ignored} 条）`,
         ),
       );
       await loadInbox();
@@ -255,9 +273,14 @@ export function InboxPage({ id, onNavigate, onNotice, onCounts, launchTargets }:
             ? pick('Reopened signal as pending', '已重新放回待处理')
             : pick('Marked signal as processed', '已标记为已处理'),
       );
-      if (res.suggestedQuickTags && res.suggestedQuickTags.length > 0) {
+      if (
+        typeof res.negativeSampleId === 'number' &&
+        res.negativeSampleId > 0 &&
+        res.suggestedQuickTags &&
+        res.suggestedQuickTags.length > 0
+      ) {
         setQuickTagState({
-          id: 0,
+          id: res.negativeSampleId,
           summary:
             nextStatus === 'ignored'
               ? pick('Signal ignored', '已忽略该信号')
@@ -294,7 +317,18 @@ export function InboxPage({ id, onNavigate, onNotice, onCounts, launchTargets }:
         <div>
           <span className="eyebrow">SIGNAL INBOX</span>
           <h1>{t('inbox.title')}</h1>
-          <p className="muted">{t('inbox.subtitle')}</p>
+          <p className="muted">
+            {t('inbox.subtitle')}
+            {(() => {
+              const latestPoll = sources
+                .map((s) => s.lastPolledAt)
+                .filter((v): v is string => Boolean(v))
+                .sort()
+                .pop();
+              if (!latestPoll) return '';
+              return ` · ${pick('Auto-polled', '最近自动轮询')} ${formatRelativeTime(latestPoll)} (${formatTime(latestPoll)})`;
+            })()}
+          </p>
         </div>
         <div className="row-actions">
           <button
@@ -587,6 +621,7 @@ export function InboxPage({ id, onNavigate, onNotice, onCounts, launchTargets }:
                     <LaunchButtons
                       itemId={selectedEvent.linkedItemId}
                       targets={launchTargets}
+                      pluginTargets={pluginLaunchTargets}
                       compact
                       onNotice={onNotice}
                     />

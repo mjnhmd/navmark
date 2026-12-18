@@ -35,11 +35,32 @@ export const TUNING_CATEGORIES = [
   'improvement',
   'release_rule',
   'worktree_policy',
+  'triage_rule',
+  'lifecycle_rule',
+  'project_mapping',
+  'noise_filter',
+  'prompt_hint',
 ] as const;
 export type TuningCategory = (typeof TUNING_CATEGORIES)[number];
 
 export const TUNING_PRIORITIES = ['high', 'normal', 'low'] as const;
 export type TuningPriority = (typeof TUNING_PRIORITIES)[number];
+export type TuningPriorityInput = TuningPriority | 'medium';
+
+export function isValidTuningPriority(raw: unknown): raw is TuningPriorityInput {
+  return (
+    raw === 'medium' ||
+    (typeof raw === 'string' && (TUNING_PRIORITIES as readonly string[]).includes(raw))
+  );
+}
+
+export function normalizeTuningPriority(raw: unknown): TuningPriority {
+  if (raw === 'medium') return 'normal';
+  if (typeof raw === 'string' && (TUNING_PRIORITIES as readonly string[]).includes(raw)) {
+    return raw as TuningPriority;
+  }
+  return 'normal';
+}
 
 export const TUNING_STATUSES = ['open', 'answered', 'applied', 'dismissed'] as const;
 export type TuningStatus = (typeof TUNING_STATUSES)[number];
@@ -112,7 +133,8 @@ function startOfLocalDayIso(now = new Date()): string {
 }
 
 export function getDailyTokenLimit(db: Db): number {
-  const raw = readMeta(db, DAILY_TOKEN_LIMIT_META_KEY);
+  const raw =
+    readMeta(db, DAILY_TOKEN_LIMIT_META_KEY) ?? readMeta(db, 'automation_daily_token_limit');
   if (raw === null) return DEFAULT_DAILY_TOKEN_LIMIT;
   const parsed = Number(raw);
   if (!Number.isSafeInteger(parsed) || parsed < 0) return DEFAULT_DAILY_TOKEN_LIMIT;
@@ -133,14 +155,16 @@ export function todayBrainTokensUsed(db: Db, now = new Date()): number {
     .prepare<{ used: number }>(
       `SELECT COALESCE(SUM(total_tokens), 0) AS used
          FROM ai_usage_log
-        WHERE source = 'navmark_brain' AND status = 'ok' AND created_at >= ?`,
+        WHERE source IN ('navmark_brain', 'plugin') AND status = 'ok' AND created_at >= ?`,
     )
     .get(since);
   return Number(row?.used ?? 0);
 }
 
 export function getDailyAgentTokenLimit(db: Db): number {
-  const raw = readMeta(db, DAILY_AGENT_TOKEN_LIMIT_META_KEY);
+  const raw =
+    readMeta(db, DAILY_AGENT_TOKEN_LIMIT_META_KEY) ??
+    readMeta(db, 'agent_runtime_daily_token_limit');
   if (raw === null) return DEFAULT_DAILY_AGENT_TOKEN_LIMIT;
   const parsed = Number(raw);
   if (!Number.isSafeInteger(parsed) || parsed < 0) return DEFAULT_DAILY_AGENT_TOKEN_LIMIT;
@@ -277,15 +301,28 @@ export function compactNoisyAutomationLogs(db: Db, retainDays = 30): number {
   return info.changes;
 }
 
+const BULK_KNOWLEDGE_FEATURES = new Set([
+  'knowledge_topic',
+  'knowledge_digest',
+  'knowledge_summary',
+]);
+
 export function createDatabaseTelemetrySink(db: Db): AiTelemetrySink {
   return {
-    checkBudget(_feature: string, source: AiUsageSource): AiBudgetCheck {
-      if (source !== 'navmark_brain') {
+    checkBudget(feature: string, source: AiUsageSource): AiBudgetCheck {
+      if (source !== 'navmark_brain' && source !== 'plugin') {
         return { allowed: true, used: 0, limit: 0 };
       }
       const limit = getDailyTokenLimit(db);
       const used = todayBrainTokensUsed(db);
-      return { allowed: limit === 0 || used < limit, used, limit };
+      if (limit === 0) {
+        return { allowed: true, used, limit: 0 };
+      }
+      // Reserve 15% of daily Brain budget so overnight bulk knowledge compilation never starves real-time inbox triage
+      const effectiveLimit = BULK_KNOWLEDGE_FEATURES.has(feature)
+        ? Math.max(1, Math.floor(limit * 0.85))
+        : limit;
+      return { allowed: used < effectiveLimit, used, limit: effectiveLimit };
     },
     record(entry: AiTelemetryRecord): void {
       db.prepare(
@@ -500,6 +537,7 @@ export function listAutomationSteps(
     module?: string;
     stage?: AutomationStepStageFilter;
     runId?: string;
+    q?: string;
     days?: number;
     limit?: number;
   } = {},
@@ -517,6 +555,13 @@ export function listAutomationSteps(
   if (opts.runId) {
     clauses.push('run_id = ?');
     params.push(opts.runId);
+  }
+  if (opts.q?.trim()) {
+    const escaped = `%${opts.q.trim().toLowerCase().replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
+    clauses.push(
+      "(lower(title) LIKE ? ESCAPE '\\' OR lower(COALESCE(reason, '')) LIKE ? ESCAPE '\\' OR lower(action) LIKE ? ESCAPE '\\' OR lower(module) LIKE ? ESCAPE '\\' OR lower(COALESCE(target_id, '')) LIKE ? ESCAPE '\\')",
+    );
+    params.push(escaped, escaped, escaped, escaped, escaped);
   }
   if (opts.days) {
     const since = new Date(Date.now() - opts.days * 24 * 60 * 60 * 1000).toISOString();
@@ -656,7 +701,11 @@ export function undoAutomationStep(
   return { step: updated, negativeSampleId: negId };
 }
 
-export function getAutomationOverview(db: Db, now = new Date()): {
+export function getAutomationOverview(
+  db: Db,
+  nowOrOpts: Date | { days?: number; now?: Date } = new Date(),
+): {
+  windowDays: number;
   dailyTokenLimit: number;
   todayTokensUsed: number;
   circuitBroken: boolean;
@@ -664,13 +713,24 @@ export function getAutomationOverview(db: Db, now = new Date()): {
   openTuningNotes: number;
   byFeature: Array<{ feature: string; source: string; calls: number; tokens: number }>;
 } {
-  const since = startOfLocalDayIso(now);
+  const isDate = nowOrOpts instanceof Date;
+  const now = isDate ? nowOrOpts : (nowOrOpts.now ?? new Date());
+  const rawDays =
+    !isDate && typeof nowOrOpts.days === 'number' && Number.isFinite(nowOrOpts.days)
+      ? Math.round(nowOrOpts.days)
+      : 1;
+  const windowDays = Math.min(Math.max(rawDays, 1), 90);
+  const todaySince = startOfLocalDayIso(now);
+  const featureSince =
+    windowDays <= 1
+      ? todaySince
+      : new Date(now.getTime() - windowDays * 24 * 60 * 60 * 1000).toISOString();
   const dailyTokenLimit = getDailyTokenLimit(db);
   const todayTokensUsed = todayBrainTokensUsed(db, now);
   const runsToday =
     db
       .prepare<{ n: number }>('SELECT COUNT(*) AS n FROM automation_run WHERE started_at >= ?')
-      .get(since)?.n ?? 0;
+      .get(todaySince)?.n ?? 0;
   const openTuningNotes =
     db
       .prepare<{ n: number }>("SELECT COUNT(*) AS n FROM tuning_note WHERE status = 'open'")
@@ -683,9 +743,10 @@ export function getAutomationOverview(db: Db, now = new Date()): {
         GROUP BY feature, source
         ORDER BY tokens DESC`,
     )
-    .all(since);
+    .all(featureSince);
 
   return {
+    windowDays,
     dailyTokenLimit,
     todayTokensUsed,
     circuitBroken: dailyTokenLimit > 0 && todayTokensUsed >= dailyTokenLimit,
@@ -718,21 +779,38 @@ function mapTuningRow(row: Record<string, unknown>): TuningNoteRecord {
 
 export function listTuningNotes(
   db: Db,
-  opts: { status?: TuningStatus | 'all'; limit?: number } = {},
+  opts: {
+    status?: TuningStatus | 'all';
+    category?: TuningCategory | 'all';
+    module?: string;
+    limit?: number;
+  } = {},
 ): TuningNoteRecord[] {
   const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
-  const rows =
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (opts.status && opts.status !== 'all') {
+    clauses.push('status = ?');
+    params.push(opts.status);
+  }
+  if (opts.category && opts.category !== 'all') {
+    clauses.push('category = ?');
+    params.push(opts.category);
+  }
+  if (opts.module && opts.module !== 'all') {
+    clauses.push('module = ?');
+    params.push(opts.module);
+  }
+  const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const orderClause =
     !opts.status || opts.status === 'all'
-      ? db
-          .prepare<Record<string, unknown>>(
-            'SELECT * FROM tuning_note ORDER BY status = \'open\' DESC, updated_at DESC, id DESC LIMIT ?',
-          )
-          .all(limit)
-      : db
-          .prepare<Record<string, unknown>>(
-            'SELECT * FROM tuning_note WHERE status = ? ORDER BY updated_at DESC, id DESC LIMIT ?',
-          )
-          .all(opts.status, limit);
+      ? "ORDER BY status = 'open' DESC, updated_at DESC, id DESC"
+      : 'ORDER BY updated_at DESC, id DESC';
+  const rows = db
+    .prepare<Record<string, unknown>>(
+      `SELECT * FROM tuning_note ${whereClause} ${orderClause} LIMIT ?`,
+    )
+    .all(...params, limit);
   return rows.map(mapTuningRow);
 }
 
@@ -742,7 +820,7 @@ export function createTuningNote(
     slug?: string | null;
     category: TuningCategory;
     module: string;
-    priority?: TuningPriority;
+    priority?: TuningPriorityInput;
     title: string;
     contextText: string;
     question: string;
@@ -754,10 +832,10 @@ export function createTuningNote(
   if (!(TUNING_CATEGORIES as readonly string[]).includes(input.category)) {
     throw new ValidationError(`Invalid tuning category: ${input.category}`);
   }
-  const priority: TuningPriority =
-    input.priority && (TUNING_PRIORITIES as readonly string[]).includes(input.priority)
-      ? input.priority
-      : 'normal';
+  if (input.priority !== undefined && !isValidTuningPriority(input.priority)) {
+    throw new ValidationError(`Invalid tuning priority: ${String(input.priority)}`);
+  }
+  const priority: TuningPriority = normalizeTuningPriority(input.priority);
   const now = nowIso();
 
   if (input.slug) {
@@ -798,22 +876,30 @@ export function answerTuningNote(
   db: Db,
   id: number,
   answer: string,
-  opts: { injectToAi?: boolean } = {},
+  opts: { injectToAi?: boolean; status?: 'answered' | 'applied' } = {},
 ): TuningNoteRecord {
   const row = db.prepare<Record<string, unknown>>('SELECT * FROM tuning_note WHERE id = ?').get(id);
   if (!row) throw new NotFoundError(`Tuning note #${id} does not exist`);
   const clean = redactText(answer.trim()).slice(0, 2000);
   if (!clean) throw new ValidationError('Answer cannot be empty');
+  const nextStatus: TuningStatus = opts.status === 'applied' ? 'applied' : 'answered';
   const now = nowIso();
   db.prepare(
     `UPDATE tuning_note
         SET user_answer = ?,
-            status = 'answered',
+            status = ?,
             inject_to_ai = COALESCE(?, inject_to_ai),
             answered_at = ?,
             updated_at = ?
       WHERE id = ?`,
-  ).run(clean, opts.injectToAi === undefined ? null : opts.injectToAi ? 1 : 0, now, now, id);
+  ).run(
+    clean,
+    nextStatus,
+    opts.injectToAi === undefined ? null : opts.injectToAi ? 1 : 0,
+    now,
+    now,
+    id,
+  );
   return mapTuningRow(
     db.prepare<Record<string, unknown>>('SELECT * FROM tuning_note WHERE id = ?').get(id)!,
   );

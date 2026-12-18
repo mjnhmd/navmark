@@ -102,7 +102,7 @@ export function createPluginContext(
   const llm: PluginLlmHelper = {
     get enabled(): boolean {
       const ai = readInstallation(options.userHome).config?.ai;
-      return Boolean(ai && ai.mode === 'openai-compatible' && ai.baseUrl);
+      return Boolean(ai && ai.mode === 'openai-compatible' && ai.baseUrl && ai.model);
     },
     async complete(params) {
       const ai = readInstallation(options.userHome).config?.ai;
@@ -188,15 +188,20 @@ export function createRuntimeContext(
 export function createRuntimeSyncContext(
   db: Db,
   runtimePluginId: string,
-  options: CreatePluginContextOptions & { runId?: string | null; triggerEvolution?: boolean } = {},
+  options: CreatePluginContextOptions & {
+    runtimeId?: string;
+    runId?: string | null;
+    triggerEvolution?: boolean;
+  } = {},
 ): RuntimeSyncContext {
   const base = createPluginContext(db, runtimePluginId, options);
+  const effectiveRuntimeId = options.runtimeId?.trim() || runtimePluginId;
   return {
     ...base,
     upsertExternalSession(input) {
       upsertAgentSession(db, {
         ...input,
-        runtimePlugin: runtimePluginId,
+        runtimePlugin: effectiveRuntimeId,
         origin: input.origin ?? 'external',
       });
     },
@@ -205,7 +210,7 @@ export function createRuntimeSyncContext(
         db,
         {
           ...submission,
-          runtimePlugin: submission.runtimePlugin || runtimePluginId,
+          runtimePlugin: submission.runtimePlugin || effectiveRuntimeId,
         },
         {
           triggerEvolution: options.triggerEvolution ?? true,

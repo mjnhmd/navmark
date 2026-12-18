@@ -361,22 +361,31 @@ export async function ingestSettledSessionTree(
     now,
   );
 
+  const canClearArchiveBlocked = wsDiff.sessionDirtyFiles.length === 0 ? 1 : 0;
   db.prepare(
     `UPDATE agent_session
         SET changed_files_json = ?,
             harvested_updated_at = COALESCE(external_updated_at, ?),
+            archive_blocked = CASE WHEN ? = 1 THEN 0 ELSE archive_blocked END,
             updated_at = ?
       WHERE session_id = ?`,
-  ).run(JSON.stringify(wsDiff.allChangedFiles), now, now, session.sessionId);
+  ).run(
+    JSON.stringify(wsDiff.allChangedFiles),
+    now,
+    canClearArchiveBlocked,
+    now,
+    session.sessionId,
+  );
 
   if (submission.childSessionIds?.length) {
     const placeholders = submission.childSessionIds.map(() => '?').join(',');
     db.prepare(
       `UPDATE agent_session
           SET harvested_updated_at = COALESCE(external_updated_at, ?),
+              archive_blocked = CASE WHEN ? = 1 THEN 0 ELSE archive_blocked END,
               updated_at = ?
         WHERE session_id IN (${placeholders})`,
-    ).run(now, now, ...submission.childSessionIds);
+    ).run(now, canClearArchiveBlocked, now, ...submission.childSessionIds);
   }
 
   const digestChanged = !existing || existing.distilledDigest !== distilledDigest;

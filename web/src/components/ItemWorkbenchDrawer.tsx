@@ -24,6 +24,7 @@ import {
   type ItemStatus,
   type ItemWorkbenchDetail,
   type LaunchTarget,
+  type PluginLaunchTargetOption,
   type ReviewVerdict,
   type RuleEvaluation,
   type RuntimeDescriptorView,
@@ -54,6 +55,7 @@ export interface ItemWorkbenchDrawerProps {
   initialData?: ItemWorkbenchDetail | null;
   initialStatusFeedback?: DrawerStatusFeedback | null;
   launchTargets?: LaunchTarget[];
+  pluginLaunchTargets?: PluginLaunchTargetOption[];
   localLaunchEnabled?: boolean;
   onClose: () => void;
   onNavigate: (to: string) => void;
@@ -71,6 +73,7 @@ export function ItemWorkbenchDrawer({
   initialData = null,
   initialStatusFeedback = null,
   launchTargets = [],
+  pluginLaunchTargets,
   localLaunchEnabled = true,
   onClose,
   onNavigate,
@@ -1763,6 +1766,8 @@ export function ItemWorkbenchDrawer({
                     {localLaunchEnabled ? (
                       <LaunchButtons
                         targets={launchTargets}
+                        pluginTargets={pluginLaunchTargets}
+                        itemId={item.id}
                         instruction={launchInstruction}
                         cwd={selectedCwd || data?.defaultCwd || undefined}
                         subjectLabel={item.id}

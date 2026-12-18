@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -38,6 +38,7 @@ import {
   listManagedWorktrees,
   runAgentPipeline,
   setWorktreePolicy,
+  startManagedRuntimeSession,
   sweepFinishedCleanWorktrees,
   syncExternalRuntimeSessions,
   type AgentRuntimePlugin,
@@ -784,5 +785,158 @@ describe('Host-Driven AgentRuntimePlugin SPI, Git Guards, Worktree Quotas & Mult
       true,
     );
     expect(getSessionHarvest(db, 'ext-parent-10')?.reviewVerdict).toBe('pass');
+  });
+
+  it('auto-runs Host-driven Stage 4 review for external control planes with own worktree and degrades gracefully if review throws', async () => {
+    const repoDir = join(tempDir, 'repos', 'ext-auto-review-repo');
+    initTestGitRepo(repoDir, { 'src/feature.ts': 'export const enabled = false;\n' });
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/runtime-repo.git');
+    registerCheckoutRow(db, project.id, repoDir);
+
+    // Pre-create a real git worktree to simulate an external runtime managing its own worktree
+    const extWtDir = join(tempDir, 'ext-worktrees', 'wt-bug-99');
+    mkdirSync(join(tempDir, 'ext-worktrees'), { recursive: true });
+    const wtAdd = spawnSync('git', ['worktree', 'add', '-b', 'ext/bug-99', extWtDir, 'HEAD'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+    });
+    expect(wtAdd.status).toBe(0);
+
+    const bug = createItem(db, {
+      kind: 'bug',
+      title: 'Enable feature flag safely',
+      projects: [project.projectKey],
+      actor: 'human',
+    }).item;
+
+    const stageCalls: Array<{ stage: string; model?: string; cwd: string; prompt: string }> = [];
+    const archivedIds: string[] = [];
+    const forwardedMessages: Array<{ sessionId: string; text: string }> = [];
+    let failReview = false;
+    let editSeq = 0;
+
+    const extRuntime: AgentRuntimePlugin = {
+      id: 'ext-managed-cp',
+      displayName: { en: 'External Managed CP', 'zh-CN': '外部托管控制面' },
+      capabilities: {
+        structuredOutput: 'history_schema_validated',
+        supportsResume: true,
+        enforcesReadOnlySandbox: false,
+        managesOwnWorktree: true,
+        openDesktopApp: true,
+        archiveQuotaRelease: true,
+        subSessionRoles: true,
+        externalSessionSync: true,
+      },
+      async probeStatus() {
+        return { installed: true, reachable: true };
+      },
+      async sendMessage(sessionId, text) {
+        forwardedMessages.push({ sessionId, text });
+      },
+      async archiveSession(sessionId) {
+        archivedIds.push(sessionId);
+      },
+      async executeStage<T>(req: StageExecutionRequest) {
+        stageCalls.push({ stage: req.stage, model: req.model, cwd: req.cwd, prompt: req.missionPrompt });
+        if (req.stage === 'edit') {
+          editSeq += 1;
+          const sid = `ext-edit-${editSeq}`;
+          writeFileSync(join(extWtDir, 'src/feature.ts'), `export const enabled = true; // pass ${editSeq}\n`, 'utf8');
+          req.onStreamEvent?.({
+            kind: 'status',
+            text: `Started ext-managed-cp session ${sid}`,
+            timestamp: '2026-12-17T00:00:00.000Z',
+          });
+          return {
+            externalSessionId: sid,
+            worktreePathOverride: extWtDir,
+            structured: {
+              summary: 'Enabled feature flag in external worktree',
+              rootCauseMechanism: 'Flag defaulted to false',
+              touchedFiles: ['src/feature.ts'],
+              openedRuleIds: [],
+              detours: [],
+            } as unknown as T,
+            rawLastMessage: 'Done',
+            usage: { promptTokens: 300, completionTokens: 100, cachedTokens: 0, estimated: false },
+          };
+        }
+        if (req.stage === 'review') {
+          if (failReview) {
+            throw new Error('Review model unavailable on host');
+          }
+          const diffOnDisk = readFileSync(join(req.runContextDir, 'REVIEW.diff'), 'utf8');
+          expect(diffOnDisk).toContain('export const enabled = true;');
+          return {
+            externalSessionId: `ext-review-${editSeq}`,
+            structured: {
+              verdict: 'pass',
+              summary: 'Clean change',
+              findings: [],
+              openedRuleIds: [],
+            } as unknown as T,
+            rawLastMessage: 'LGTM',
+            usage: { promptTokens: 200, completionTokens: 60, cachedTokens: 0, estimated: false },
+          };
+        }
+        throw new Error(`Unexpected stage ${req.stage}`);
+      },
+    };
+
+    // 1. startManagedRuntimeSession with default options runs edit -> review (skipping upfront forensic)
+    const managed = await startManagedRuntimeSession(db, {
+      runtime: extRuntime,
+      projectKey: project.projectKey,
+      cwd: repoDir,
+      title: 'Enable feature flag safely',
+      itemId: bug.id,
+    });
+    expect(managed.session.sessionId).toBe('ext-edit-1');
+    for (let i = 0; i < 60 && !getAgentSession(db, 'ext-edit-1')?.settled; i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    expect(getAgentSession(db, 'ext-edit-1')?.settled).toBe(true);
+    expect(stageCalls.map((c) => c.stage)).toEqual(['edit', 'review']);
+    expect(stageCalls[0]!.prompt).toContain('do NOT attempt to spawn nested review sessions');
+    expect(stageCalls[1]!.model).toBeUndefined();
+    expect(stageCalls[1]!.cwd).toBe(resolve(extWtDir));
+    expect(stageCalls[1]!.prompt).toContain(resolve(extWtDir));
+    expect(archivedIds).toEqual(['ext-review-1']);
+    expect(getAgentSession(db, 'ext-review-1')?.model).toBeNull();
+    expect(getSessionHarvest(db, 'ext-edit-1')?.reviewVerdict).toBe('pass');
+    expect(forwardedMessages).toHaveLength(1);
+    expect(forwardedMessages[0]!.sessionId).toBe('ext-edit-1');
+    expect(forwardedMessages[0]!.text).toContain('通过（PASS）');
+    expect(forwardedMessages[0]!.text).toContain('Clean change');
+
+    // 2. When review stage throws, pipeline degrades cleanly to skipped_fallback + warning audit step
+    //    AND still forwards the degraded outcome back to the main session so the user sees it.
+    failReview = true;
+    const res2 = await runAgentPipeline(db, {
+      runtime: extRuntime,
+      projectKey: project.projectKey,
+      repoRoot: repoDir,
+      itemId: bug.id,
+      model: 'edit-default-model',
+      enableForensic: false,
+      enableReview: true,
+      navmarkHome: navHome,
+      homeDir: agentHome,
+      triggerEvolution: false,
+    });
+    expect(res2.status).toBe('succeeded');
+    expect(res2.finalReviewVerdict).toBe('skipped_fallback');
+    expect(stageCalls[stageCalls.length - 1]!.model).toBeUndefined();
+    expect(forwardedMessages).toHaveLength(2);
+    expect(forwardedMessages[1]!.sessionId).toBe('ext-edit-2');
+    expect(forwardedMessages[1]!.text).toContain('SKIPPED_FALLBACK');
+    expect(forwardedMessages[1]!.text).toContain('Review model unavailable on host');
+    expect(
+      listAutomationSteps(db, { module: 'agent_execution' }).some(
+        (s) => s.action === 'review_stage_failed' && s.status === 'warning',
+      ),
+    ).toBe(true);
   });
 });

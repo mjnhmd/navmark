@@ -116,9 +116,19 @@ export interface WorktreePolicy {
 }
 
 export type AutomationStepStage = 'fetch' | 'analyze' | 'decide' | 'dispatch' | 'undo' | 'guard';
-export type TuningCategory = 'triage_rule' | 'lifecycle_rule' | 'project_mapping' | 'noise_filter' | 'prompt_hint';
-export type TuningPriority = 'high' | 'medium' | 'low';
-export type TuningStatus = 'open' | 'answered' | 'dismissed';
+export type TuningCategory =
+  | 'decision_blocker'
+  | 'workbench_issue'
+  | 'improvement'
+  | 'release_rule'
+  | 'worktree_policy'
+  | 'triage_rule'
+  | 'lifecycle_rule'
+  | 'project_mapping'
+  | 'noise_filter'
+  | 'prompt_hint';
+export type TuningPriority = 'high' | 'normal' | 'medium' | 'low';
+export type TuningStatus = 'open' | 'answered' | 'applied' | 'dismissed';
 
 export interface AutomationRunRecord {
   id: string;
@@ -205,6 +215,8 @@ export interface InboxTriageBatchResult {
   promoted: Item[];
   linkedDuplicates: number;
   ignored: number;
+  resolved?: number;
+  dispatched?: number;
   budgetExceeded: boolean;
 }
 
@@ -854,6 +866,8 @@ export interface InboxSourceSummaryView {
   supportsWebhook?: boolean;
   supportsPoll?: boolean;
   supportsAssetProxy?: boolean;
+  lastPolledAt?: string | null;
+  lastSignalAt?: string | null;
   counts?: InboxCounts;
 }
 
@@ -1227,8 +1241,14 @@ export function getHealth(): Promise<{
   return request('/api/health');
 }
 
-export function getBootstrapApi(): Promise<BootstrapResponse> {
-  return request('/api/bootstrap');
+export async function getBootstrapApi(): Promise<BootstrapResponse> {
+  const res = await request<BootstrapResponse>('/api/bootstrap');
+  registerPluginLaunchTargets(
+    res.launchTargets
+      ?.filter((lt) => lt.source === 'plugin')
+      .map((lt) => ({ id: lt.id, label: lt.label, hint: lt.hint })),
+  );
+  return res;
 }
 
 export function getPluginsApi(reload = false): Promise<PluginsOverviewResponse> {
@@ -1368,12 +1388,64 @@ export interface PluginLaunchTargetOption {
   hint: LocalizedText;
 }
 
-export function getLaunchTargets(): Promise<{
+const pluginLaunchTargetRegistry = new Map<string, PluginLaunchTargetOption>();
+
+export function registerPluginLaunchTargets(
+  entries: readonly PluginLaunchTargetOption[] | undefined | null,
+): void {
+  if (!entries) return;
+  for (const entry of entries) {
+    if (entry && typeof entry.id === 'string' && entry.id.trim()) {
+      pluginLaunchTargetRegistry.set(entry.id.trim(), entry);
+    }
+  }
+}
+
+export function getRegisteredPluginLaunchTarget(
+  id: string,
+): PluginLaunchTargetOption | undefined {
+  return pluginLaunchTargetRegistry.get(id) ?? pluginLaunchTargetRegistry.get(id.toLowerCase());
+}
+
+export async function getLaunchTargets(): Promise<{
   targets: LaunchTarget[];
   pluginTargets?: PluginLaunchTargetOption[];
   local: boolean;
 }> {
-  return request('/api/system/launch-targets', { timeoutMs: 8_000 });
+  const res = await request<{
+    targets: LaunchTarget[];
+    pluginTargets?: PluginLaunchTargetOption[];
+    local: boolean;
+  }>('/api/system/launch-targets', { timeoutMs: 8_000 });
+  registerPluginLaunchTargets(res.pluginTargets);
+  return res;
+}
+
+export interface DesktopLaunchResponse {
+  launched?: boolean;
+  target?: LaunchTarget;
+  subject?: 'item' | 'project';
+  projectKey?: string | null;
+  cwd?: string | null;
+  branch?: string | null;
+  prompt?: string | null;
+  command?: string | null;
+  opened?: string | null;
+  deepLink?: string | null;
+  clipboardCopied?: boolean;
+  message?: string;
+  reason?: string;
+  result?: LaunchResult;
+}
+
+export function launchDesktopTargetApi(input: {
+  target: string;
+  subject: 'item' | 'project';
+  itemId?: string;
+  projectKey?: string;
+  prompt?: string;
+}): Promise<DesktopLaunchResponse> {
+  return request('/api/launch', { method: 'POST', body: input });
 }
 
 export interface MaintenanceResponse {
@@ -2033,6 +2105,7 @@ export function setInboxEventStatusApi(
 ): Promise<{
   event: InboxEventRecord;
   counts: InboxCounts;
+  negativeSampleId?: number | null;
   suggestedQuickTags?: string[];
 }> {
   return request(`/api/inbox/events/${encodeURIComponent(id)}/status`, {
@@ -2162,12 +2235,22 @@ export function getAgentSessionApi(sessionId: string): Promise<{ session: AgentS
   return request(`/api/sessions/${encodeURIComponent(sessionId)}`);
 }
 
-export function syncAgentSessionsApi(): Promise<{
+export async function syncAgentSessionsApi(): Promise<{
   drainedHooks: number;
   syncedCount: number;
   harvestedCount: number;
 }> {
-  return request('/api/sessions/sync', { method: 'POST', body: {}, timeoutMs: 30_000 });
+  const raw =
+    (await request<Record<string, unknown>>('/api/sessions/sync', {
+      method: 'POST',
+      body: {},
+      timeoutMs: 30_000,
+    })) ?? {};
+  return {
+    drainedHooks: Number(raw.drainedHooks ?? 0) || 0,
+    syncedCount: Number(raw.syncedCount ?? raw.updated ?? 0) || 0,
+    harvestedCount: Number(raw.harvestedCount ?? 0) || 0,
+  };
 }
 
 export function startAgentSessionApi(input: {
@@ -2210,13 +2293,24 @@ export function linkAgentSessionApi(
   });
 }
 
-export function openRuntimeAppApi(input: {
+export async function openRuntimeAppApi(input: {
   runtimeId?: string;
   sessionId?: string;
   cwd?: string;
-} = {}): Promise<{ opened: boolean; runtimeId: string }> {
-  return request('/api/sessions/app/open', { method: 'POST', body: input });
+} = {}): Promise<{ opened: boolean; runtimeId: string; reason?: string }> {
+  const raw =
+    (await request<Record<string, unknown>>('/api/sessions/app/open', {
+      method: 'POST',
+      body: input,
+    })) ?? {};
+  return {
+    opened: raw.opened === true,
+    runtimeId: String(raw.runtimeId || input.runtimeId || 'runtime'),
+    ...(typeof raw.reason === 'string' ? { reason: raw.reason } : {}),
+  };
 }
+
+export const openSessionDesktopAppApi = openRuntimeAppApi;
 
 export function listWorktreesApi(includeCleaned = false): Promise<{
   policy: WorktreePolicy;
@@ -2269,35 +2363,44 @@ export interface AgentSessionDiffResult {
 }
 
 export async function getAgentSessionDiffApi(sessionId: string): Promise<AgentSessionDiffResult> {
-  const raw = await request<Record<string, unknown>>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/diff`,
-    { timeoutMs: 25_000 },
-  );
-  const strArr = (v: unknown): string[] =>
+  const raw =
+    (await request<Record<string, unknown>>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/diff`,
+      { timeoutMs: 25_000 },
+    )) ?? {};
+  const asStrArr = (v: unknown): string[] =>
     Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
-  const committedFiles = strArr(raw.committedFiles);
-  const uncommittedFiles = strArr(raw.uncommittedFiles ?? raw.uncommittedChangedFiles ?? raw.sessionDirtyFiles);
-  const files = strArr(raw.files ?? raw.changedFiles ?? raw.allChangedFiles);
+  const committedFiles = asStrArr(raw.committedFiles);
+  const uncommittedFiles = asStrArr(
+    raw.uncommittedFiles ??
+      raw.uncommittedChangedFiles ??
+      raw.sessionDirtyFiles ??
+      raw.changedFiles,
+  );
+  const files = asStrArr(raw.files ?? raw.changedFiles ?? raw.allChangedFiles);
   const mergedFiles = files.length > 0 ? files : [...new Set([...committedFiles, ...uncommittedFiles])];
+  const rawCwd = raw.effectiveDir ?? raw.cwd ?? '';
+  const rawDiff = raw.diffText ?? raw.diff ?? raw.diffPatch ?? raw.patch ?? '';
   return {
     sessionId: typeof raw.sessionId === 'string' ? raw.sessionId : sessionId,
-    cwd: typeof raw.cwd === 'string' ? raw.cwd : '',
+    cwd: typeof rawCwd === 'string' ? rawCwd : '',
     branch: typeof raw.branch === 'string' ? raw.branch : null,
     files: mergedFiles,
     committedFiles,
     uncommittedFiles,
-    commitShas: strArr(raw.commitShas),
-    preDirtyFilesExcluded: strArr(raw.preDirtyFilesExcluded ?? raw.preDirtyFiles ?? raw.excludedPreDirtyFiles),
-    diff:
-      typeof raw.diff === 'string'
-        ? raw.diff
-        : typeof raw.diffPatch === 'string'
-          ? raw.diffPatch
-          : typeof raw.patch === 'string'
-            ? raw.patch
-            : '',
+    commitShas: asStrArr(raw.commitShas),
+    preDirtyFilesExcluded: asStrArr(
+      raw.preDirtyProtectedFiles ??
+        raw.preDirtyFilesExcluded ??
+        raw.preDirtyFiles ??
+        raw.excludedPreDirtyFiles,
+    ),
+    diff: typeof rawDiff === 'string' ? rawDiff : '',
     truncated: raw.truncated === true,
-    canCommit: typeof raw.canCommit === 'boolean' ? raw.canCommit : uncommittedFiles.length > 0,
+    canCommit:
+      typeof raw.canCommit === 'boolean'
+        ? raw.canCommit
+        : raw.tripwireClean !== false && uncommittedFiles.length > 0,
     canRollback:
       typeof raw.canRollback === 'boolean'
         ? raw.canRollback
@@ -2323,10 +2426,13 @@ export async function commitAgentSessionApi(
   sessionId: string,
   input: { message: string; confirm?: boolean },
 ): Promise<AgentSessionCommitResult> {
-  const raw = await request<Record<string, unknown>>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/commit`,
-    { method: 'POST', body: input, timeoutMs: 30_000 },
-  );
+  const raw =
+    (await request<Record<string, unknown>>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/commit`,
+      { method: 'POST', body: input, timeoutMs: 30_000 },
+    )) ?? {};
+  const asStrArr = (v: unknown): string[] =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
   return {
     commitSha:
       typeof raw.commitSha === 'string'
@@ -2335,11 +2441,7 @@ export async function commitAgentSessionApi(
           ? raw.sha
           : null,
     branch: typeof raw.branch === 'string' ? raw.branch : null,
-    committedFiles: Array.isArray(raw.committedFiles)
-      ? raw.committedFiles.filter((x): x is string => typeof x === 'string')
-      : Array.isArray(raw.files)
-        ? raw.files.filter((x): x is string => typeof x === 'string')
-        : [],
+    committedFiles: asStrArr(raw.filesCommitted ?? raw.committedFiles ?? raw.files),
     message:
       typeof raw.message === 'string'
         ? raw.message
@@ -2352,7 +2454,7 @@ export interface AgentSessionRollbackResult {
   revertedCommits: string[];
   mode?: string;
   message: string;
-  negativeSampleId?: number | null;
+  negativeSampleId: number | null;
   suggestedQuickTags?: string[];
 }
 

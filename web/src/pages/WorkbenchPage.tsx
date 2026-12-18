@@ -17,6 +17,7 @@ import {
   type Item,
   type ItemStatus,
   type LaunchTarget,
+  type PluginLaunchTargetOption,
   type ReviewVerdict,
   type WorkflowPipelineItem,
   type WorkflowSummary,
@@ -86,6 +87,7 @@ export interface WorkbenchPageProps {
   drawerItemId?: string | null;
   initialSummary?: WorkflowSummary | null;
   launchTargets?: LaunchTarget[];
+  pluginLaunchTargets?: PluginLaunchTargetOption[];
   localLaunchEnabled?: boolean;
   onOpen: (id: string) => void;
   onNavigate: (to: string) => void;
@@ -97,6 +99,7 @@ export function WorkbenchPage({
   drawerItemId = null,
   initialSummary = null,
   launchTargets = [],
+  pluginLaunchTargets,
   localLaunchEnabled = true,
   onOpen,
   onNavigate,
@@ -1547,6 +1550,7 @@ export function WorkbenchPage({
         open={Boolean(drawerItemId)}
         itemId={drawerItemId}
         launchTargets={launchTargets}
+        pluginLaunchTargets={pluginLaunchTargets}
         localLaunchEnabled={localLaunchEnabled}
         onClose={closeDrawer}
         onNavigate={onNavigate}

@@ -129,6 +129,7 @@ export interface UpsertAgentSessionInput {
   link?: string | null;
   settled?: boolean;
   archiveBlocked?: boolean;
+  clearArchiveBlocked?: boolean;
   ephemeralReadonly?: boolean;
   turnCount?: number;
   pendingRequestCount?: number;
@@ -173,7 +174,7 @@ export function upsertAgentSession(db: Db, input: UpsertAgentSessionInput): Agen
        model = COALESCE(excluded.model, agent_session.model),
        link = COALESCE(excluded.link, agent_session.link),
        settled = excluded.settled,
-       archive_blocked = MAX(agent_session.archive_blocked, excluded.archive_blocked),
+       archive_blocked = CASE WHEN ? = 1 THEN 0 ELSE MAX(agent_session.archive_blocked, excluded.archive_blocked) END,
        ephemeral_readonly = MAX(agent_session.ephemeral_readonly, excluded.ephemeral_readonly),
        turn_count = MAX(agent_session.turn_count, excluded.turn_count),
        pending_request_count = excluded.pending_request_count,
@@ -205,7 +206,7 @@ export function upsertAgentSession(db: Db, input: UpsertAgentSessionInput): Agen
     input.model ?? null,
     input.link ?? null,
     input.settled ? 1 : 0,
-    input.archiveBlocked ? 1 : 0,
+    input.clearArchiveBlocked ? 0 : input.archiveBlocked ? 1 : 0,
     input.ephemeralReadonly ? 1 : 0,
     input.turnCount ?? 0,
     input.pendingRequestCount ?? 0,
@@ -220,6 +221,7 @@ export function upsertAgentSession(db: Db, input: UpsertAgentSessionInput): Agen
     JSON.stringify(input.metadata ?? {}),
     now,
     now,
+    input.clearArchiveBlocked ? 1 : 0,
   );
 
   return getAgentSession(db, sessionId)!;

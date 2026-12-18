@@ -26,7 +26,9 @@ import {
   type LaunchTarget,
   type LocalAiProbeResult,
   type LocaleCode,
+  type LocalizedText,
   type MaintenanceResponse,
+  type PluginLaunchTargetOption,
   type PluginSummaryView,
   type RuntimeDescriptorView,
   type SystemStatusResponse,
@@ -99,7 +101,10 @@ export function SystemPage({
   onLaunchTargetsChanged,
   onWorkspacesChanged,
 }: {
-  onLaunchTargetsChanged?: (targets: LaunchTarget[]) => void;
+  onLaunchTargetsChanged?: (
+    targets: LaunchTarget[],
+    pluginTargets?: PluginLaunchTargetOption[],
+  ) => void;
   onWorkspacesChanged?: () => void;
 } = {}) {
   const { theme, setTheme } = useTheme();
@@ -370,7 +375,7 @@ export function SystemPage({
       const res = await toggleSystemAgentApi(agentId, enabled);
       setData(res.status);
       const lt = await getLaunchTargets().catch(() => null);
-      if (lt && onLaunchTargetsChanged) onLaunchTargetsChanged(lt.targets);
+      if (lt && onLaunchTargetsChanged) onLaunchTargetsChanged(lt.targets, lt.pluginTargets);
       showToast(
         agentId === 'all'
           ? pick(
@@ -669,7 +674,10 @@ export function SystemPage({
     setSavingPlugins(true);
     try {
       const res = await saveSystemSetupApi({
-        plugins: deduped.map((pkg) => ({ package: pkg })),
+        plugins: deduped.map((pkg) => {
+          const prev = configuredPlugins.find((p) => p.package === pkg);
+          return prev?.options ? { package: pkg, options: prev.options } : { package: pkg };
+        }),
       });
       setData(res.status);
       const [pluginOverview, lt] = await Promise.all([
@@ -680,7 +688,7 @@ export function SystemPage({
         setPlugins(pluginOverview.plugins);
         setRuntimes(pluginOverview.runtimes);
       }
-      if (lt && onLaunchTargetsChanged) onLaunchTargetsChanged(lt.targets);
+      if (lt && onLaunchTargetsChanged) onLaunchTargetsChanged(lt.targets, lt.pluginTargets);
       setNewPluginInput('');
       showToast(pick('Plugin configuration updated.', '插件列表已更新并热重载。'), 'ok');
     } catch (err) {
@@ -1992,22 +2000,39 @@ export function SystemPage({
             ) : (
               <div className="sys-plugin-cards">
                 {plugins.map((pl) => {
+                  const adapters = pl.adapters ?? {
+                    inboxSources: [],
+                    issueTrackers: [],
+                    agentRuntimes: [],
+                    hasReranker: false,
+                    hasBriefExtractor: false,
+                    hasLifecyclePolicy: false,
+                    launchTargets: [],
+                  };
                   const adapterSummary = [
-                    pl.adapters.inboxSources.length
-                      ? `inbox: ${pl.adapters.inboxSources.join(', ')}`
+                    adapters.inboxSources.length
+                      ? `inbox: ${adapters.inboxSources.join(', ')}`
                       : null,
-                    pl.adapters.issueTrackers.length
-                      ? `tracker: ${pl.adapters.issueTrackers.join(', ')}`
+                    adapters.issueTrackers.length
+                      ? `tracker: ${adapters.issueTrackers.join(', ')}`
                       : null,
-                    pl.adapters.agentRuntimes.length
-                      ? `runtime: ${pl.adapters.agentRuntimes.join(', ')}`
+                    adapters.agentRuntimes.length
+                      ? `runtime: ${adapters.agentRuntimes.join(', ')}`
                       : null,
-                    pl.adapters.hasReranker ? 'reranker' : null,
-                    pl.adapters.hasBriefExtractor ? 'briefExtractor' : null,
-                    pl.adapters.hasLifecyclePolicy ? 'lifecyclePolicy' : null,
+                    adapters.hasReranker ? 'reranker' : null,
+                    adapters.hasBriefExtractor ? 'briefExtractor' : null,
+                    adapters.hasLifecyclePolicy ? 'lifecyclePolicy' : null,
                   ]
                     .filter(Boolean)
                     .join(' · ');
+
+                  const pluginTitle =
+                    pl.name ??
+                    (pl as unknown as { displayName?: LocalizedText }).displayName ??
+                    pl.id;
+                  const pluginSource = pl.source ?? 'config';
+                  const isActive =
+                    pl.status === 'active' || (pl.status as string) === 'loaded';
 
                   const matchingEntry = configuredPlugins.find(
                     (entry) => entry.package === pl.id || entry.package.includes(pl.id),
@@ -2017,18 +2042,18 @@ export function SystemPage({
                     <div key={pl.id} className="sys-root-card">
                       <div className="sys-root-info">
                         <div className="sys-root-title-row">
-                          <strong>{resolveText(pl.name)}</strong>
+                          <strong>{resolveText(pluginTitle)}</strong>
                           <code className="mono">
-                            {pl.id}@{pl.version}
+                            {pl.id}@{pl.version || '0.0.0'}
                           </code>
                           <span
-                            className={`sys-mini-badge ${pl.status === 'active' ? 'is-ok' : 'is-warn'}`}
+                            className={`sys-mini-badge ${isActive ? 'is-ok' : 'is-warn'}`}
                           >
-                            {pl.status}
+                            {isActive ? 'active' : (pl.status ?? 'error')}
                           </span>
                         </div>
                         <small className="muted">
-                          [{pl.source}] {adapterSummary || pick('core hooks', '基础扩展')}
+                          [{pluginSource}] {adapterSummary || pick('core hooks', '基础扩展')}
                           {pl.error ? ` — ${pl.error}` : ''}
                         </small>
                       </div>

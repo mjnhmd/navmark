@@ -71,6 +71,49 @@ export function migrate(db: Db): void {
   for (const migration of pending) runMigration(db, migration);
   if (pending.length > 0) writeMeta(db, 'schema_updated_at', new Date().toISOString());
   if (current !== SCHEMA_VERSION) writeMeta(db, 'schema_version', String(SCHEMA_VERSION));
+
+  retrofitTuningNoteCategories(db);
+}
+
+function retrofitTuningNoteCategories(db: Db): void {
+  const row = db
+    .prepare<{ sql: string | null }>(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tuning_note'",
+    )
+    .get();
+  if (!row?.sql || row.sql.includes("'triage_rule'")) return;
+
+  db.pragma('foreign_keys = OFF');
+  try {
+    withTx(db, () => {
+      db.exec(`
+        CREATE TABLE tuning_note_v2 (
+          id                     INTEGER PRIMARY KEY,
+          slug                   TEXT UNIQUE,
+          category               TEXT NOT NULL CHECK (category IN ('decision_blocker','workbench_issue','improvement','release_rule','worktree_policy','triage_rule','lifecycle_rule','project_mapping','noise_filter','prompt_hint')),
+          module                 TEXT NOT NULL,
+          priority               TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('high','normal','low')),
+          title                  TEXT NOT NULL,
+          context_text           TEXT NOT NULL,
+          question               TEXT NOT NULL,
+          suggested_options_json TEXT NOT NULL DEFAULT '[]',
+          evidence_json          TEXT NOT NULL DEFAULT '[]',
+          status                 TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','answered','applied','dismissed')),
+          user_answer            TEXT,
+          inject_to_ai           INTEGER NOT NULL DEFAULT 1,
+          answered_at            TEXT,
+          created_at             TEXT NOT NULL,
+          updated_at             TEXT NOT NULL
+        );
+        INSERT INTO tuning_note_v2 SELECT * FROM tuning_note;
+        DROP TABLE tuning_note;
+        ALTER TABLE tuning_note_v2 RENAME TO tuning_note;
+        CREATE INDEX IF NOT EXISTS tuning_note_status_idx ON tuning_note(status, priority, updated_at DESC);
+      `);
+    });
+  } finally {
+    db.pragma('foreign_keys = ON');
+  }
 }
 
 export function migrateHistoryDb(db: Db): void {

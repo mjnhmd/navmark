@@ -17,6 +17,7 @@ import type {
   ProjectClassifierAdapter,
 } from '../shared/pluginSdk.js';
 import {
+  getAgentSession,
   getWorktreePolicy,
   getWorktreeQuotaSummary,
   listAgentSessions,
@@ -36,7 +37,7 @@ import { getProjectTrustedCommands } from './projects.js';
 import { redactText } from './projectKey.js';
 import { reproductionStepsOf } from './reproduction.js';
 import { listRuleEvaluationsForSession } from './ruleAttribution.js';
-import { getLatestItemHarvest } from './sessionHarvest.js';
+import { getLatestItemHarvest, getSessionHarvest } from './sessionHarvest.js';
 import type {
   AgentSessionRecord,
   DualTokenSummary,
@@ -627,6 +628,8 @@ export function getItemWorkbenchDetail(
     issueTrackers?: readonly IssueTrackerAdapter[];
     docProviders?: readonly DocProviderDescriptor[];
     briefExtractor?: BriefExtractorAdapter | null;
+    projectClassifier?: ProjectClassifierAdapter | null;
+    sessionId?: string | null;
     externalOrigins?: ExternalOriginThread[];
     runtimeQuota?: RuntimeQuotaSummary | null;
     probeLocalGit?: boolean;
@@ -661,15 +664,48 @@ export function getItemWorkbenchDetail(
     }
   }
 
+  const cleanAssistantMessage = (raw: string | null): string | null => {
+    if (!raw) return null;
+    if (!options.projectClassifier?.cleanAssistantSnippet) return raw;
+    try {
+      return options.projectClassifier.cleanAssistantSnippet(raw);
+    } catch {
+      return raw;
+    }
+  };
+
   const primaryCheckout = checkouts.find((c) => c.exists) ?? checkouts[0] ?? null;
-  const agentSessions = listAgentSessions(db, { itemId: detail.id, limit: 20 });
+  const requestedSessionId = options.sessionId?.trim() || null;
+  let agentSessions = listAgentSessions(db, { itemId: detail.id, limit: 20 }).map((s) => ({
+    ...s,
+    lastAssistantMessage: cleanAssistantMessage(s.lastAssistantMessage),
+  }));
+  if (requestedSessionId && !agentSessions.some((s) => s.sessionId === requestedSessionId)) {
+    const extra = getAgentSession(db, requestedSessionId);
+    if (extra && (extra.itemId === detail.id || extra.itemId === null)) {
+      agentSessions = [
+        {
+          ...extra,
+          lastAssistantMessage: cleanAssistantMessage(extra.lastAssistantMessage),
+        },
+        ...agentSessions,
+      ];
+    }
+  }
+
   const activeSession =
+    (requestedSessionId
+      ? agentSessions.find((s) => s.sessionId === requestedSessionId)
+      : undefined) ??
     agentSessions.find((s) => s.sessionRole === 'main' && !s.settled) ??
     agentSessions.find((s) => s.sessionRole === 'main') ??
     agentSessions[0] ??
     null;
 
-  const harvest = getLatestItemHarvest(db, detail.id);
+  const harvest =
+    (requestedSessionId ? getSessionHarvest(db, requestedSessionId) : null) ??
+    (activeSession ? getSessionHarvest(db, activeSession.sessionId) : null) ??
+    getLatestItemHarvest(db, detail.id);
   let staleness: RunmarkStalenessExplanation | null = null;
   if (harvest?.postRunmark && options.probeLocalGit && primaryCheckout?.exists) {
     const trusted = getProjectTrustedCommands(db, primaryCheckout.projectKey);

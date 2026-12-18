@@ -73,12 +73,15 @@ export {
 export {
   dispatchInboxEventToRuntime,
   runAgentPipeline,
+  startManagedRuntimeSession,
   syncExternalRuntimeSessions,
   type DispatchInboxEventInput,
   type DispatchInboxEventResult,
   type PipelineRunResult,
   type PipelineStreamNotification,
   type RunAgentPipelineOptions,
+  type StartManagedRuntimeSessionInput,
+  type StartManagedRuntimeSessionResult,
   type TrustedCommandExecFn,
   type TrustedCommandExecResult,
 } from './pipelineRunner.js';

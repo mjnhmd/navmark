@@ -1,6 +1,6 @@
 /**
- * Deep-link launchers for visitor-local AI coding tools (`claude`, `codex`, `cursor`, `windsurf`,
- * plus any custom `LaunchTarget` contributed by an external `NavMarkPlugin`).
+ * Deep-link and desktop launchers for visitor-local AI coding tools (`claude`, `codex`, `cursor`,
+ * `windsurf`, plus any custom `LaunchTarget` contributed by an external `NavMarkPlugin`).
  */
 import { useCallback, useState } from 'react';
 import {
@@ -8,21 +8,58 @@ import {
   itemLaunchInstruction,
   LAUNCH_TARGET_HINTS,
   LAUNCH_TARGET_LABELS,
+  projectLaunchInstruction,
 } from '../../../src/shared/launchLinks';
 import type { BuiltinLaunchTarget, LaunchTarget } from '../../../src/shared/types';
+import {
+  getRegisteredPluginLaunchTarget,
+  launchDesktopTargetApi,
+  type PluginLaunchTargetOption,
+} from '../api';
 import { writeBrowserClipboard } from '../clipboard';
 import { useI18n } from '../i18n';
 
 export interface LaunchButtonsProps {
   targets: LaunchTarget[];
-  /** Explicit prompt instruction; if omitted when `itemId` is provided, a concise brief prompt is synthesized. */
+  pluginTargets?: PluginLaunchTargetOption[];
+  /** Explicit prompt instruction; if omitted when `itemId` or `projectKey` is provided, a concise brief prompt is synthesized. */
   instruction?: string | null;
   itemId?: string;
+  projectKey?: string | null;
   cwd?: string | null;
   subjectLabel?: string;
   compact?: boolean;
   onNotice?: (message: string) => void;
   disabled?: boolean;
+}
+
+const KNOWN_TARGET_LABELS: Record<string, string> = {
+  antigravity: 'Antigravity',
+  codex: 'Codex',
+  claude: 'Claude',
+  'claude-cli': 'Claude',
+  'claude-code': 'Claude Code',
+  cursor: 'Cursor',
+  windsurf: 'Windsurf',
+  vscode: 'VS Code',
+  zed: 'Zed',
+};
+
+export function formatLaunchTargetLabel(rawId: string): string {
+  const trimmed = rawId.trim();
+  if (!trimmed) return rawId;
+  const known = KNOWN_TARGET_LABELS[trimmed.toLowerCase()];
+  if (known) return known;
+  return trimmed
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((part) => {
+      const lower = part.toLowerCase();
+      if (KNOWN_TARGET_LABELS[lower]) return KNOWN_TARGET_LABELS[lower]!;
+      if (lower === 'cli' || lower === 'ide' || lower === 'ai') return lower.toUpperCase();
+      return part.charAt(0).toUpperCase() + part.slice(1);
+    })
+    .join(' ');
 }
 
 function isBuiltinTarget(target: LaunchTarget): target is BuiltinLaunchTarget {
@@ -36,8 +73,10 @@ function isBuiltinTarget(target: LaunchTarget): target is BuiltinLaunchTarget {
 
 export function LaunchButtons({
   targets,
+  pluginTargets,
   instruction,
   itemId,
+  projectKey,
   cwd,
   subjectLabel,
   compact = false,
@@ -47,30 +86,122 @@ export function LaunchButtons({
   const { locale, pick, resolveText } = useI18n();
   const [pending, setPending] = useState<LaunchTarget | null>(null);
 
+  const cleanItemId = itemId?.trim() || undefined;
+  const cleanProjectKey = projectKey?.trim() || undefined;
+
   const effectiveInstruction =
     instruction ??
-    (itemId
+    (cleanItemId
       ? itemLaunchInstruction(
           {
-            id: itemId,
-            title: itemId,
+            id: cleanItemId,
+            title: cleanItemId,
             kind: 'bug',
-            projectKey: null,
+            projectKey: cleanProjectKey ?? null,
             branch: null,
           },
           locale,
         )
-      : null);
+      : cleanProjectKey
+        ? projectLaunchInstruction(
+            {
+              projectKey: cleanProjectKey,
+              label: subjectLabel || cleanProjectKey,
+              cwd: cwd ?? null,
+            },
+            locale,
+          )
+        : null);
 
   const available = [...new Set(targets)].filter((t) => Boolean(t && t.trim()));
 
-  const labelOf = (target: LaunchTarget): string =>
-    isBuiltinTarget(target) ? LAUNCH_TARGET_LABELS[target] : target;
+  const findPluginMeta = useCallback(
+    (target: LaunchTarget): PluginLaunchTargetOption | undefined =>
+      pluginTargets?.find((t) => t.id === target) ?? getRegisteredPluginLaunchTarget(target),
+    [pluginTargets],
+  );
 
-  const hintOf = (target: LaunchTarget): string =>
-    isBuiltinTarget(target)
-      ? resolveText(LAUNCH_TARGET_HINTS[target])
-      : pick(`Copy handoff prompt for ${target}`, `复制交接提示词到 ${target}`);
+  const labelOf = useCallback(
+    (target: LaunchTarget): string => {
+      const meta = findPluginMeta(target);
+      if (meta?.label) {
+        const resolved = resolveText(meta.label).trim();
+        if (resolved) {
+          return resolved === target ? formatLaunchTargetLabel(target) : resolved;
+        }
+      }
+      if (isBuiltinTarget(target)) return LAUNCH_TARGET_LABELS[target];
+      return formatLaunchTargetLabel(target);
+    },
+    [findPluginMeta, resolveText],
+  );
+
+  const hintOf = useCallback(
+    (target: LaunchTarget): string => {
+      const meta = findPluginMeta(target);
+      if (meta?.hint) {
+        const resolved = resolveText(meta.hint).trim();
+        if (resolved && resolved !== target) return resolved;
+      }
+      if (isBuiltinTarget(target)) return resolveText(LAUNCH_TARGET_HINTS[target]);
+      const label = labelOf(target);
+      return cleanItemId || cleanProjectKey
+        ? pick(
+            `Open in ${label} and copy handoff prompt`,
+            `调起 ${label} 并复制交接提示词`,
+          )
+        : pick(`Copy handoff prompt for ${label}`, `复制交接提示词到 ${label}`);
+    },
+    [cleanItemId, cleanProjectKey, findPluginMeta, labelOf, pick, resolveText],
+  );
+
+  const runBrowserFallback = useCallback(
+    async (target: LaunchTarget, label: string, alreadyCopied?: boolean) => {
+      if (!effectiveInstruction) return;
+      if (target === 'claude' || target === 'codex') {
+        const url = buildBuiltinDeepLink(target, {
+          cwd: cwd ?? null,
+          prompt: effectiveInstruction,
+        });
+        if (url) window.location.href = url;
+        onNotice?.(
+          pick(
+            `Requested ${label} with prefilled prompt (review before sending).`,
+            `已请求打开 ${label}；预填的指令不会自动发送，确认后再发送。`,
+          ),
+        );
+      } else if (target === 'cursor' || target === 'windsurf') {
+        const copied = alreadyCopied || (await writeBrowserClipboard(effectiveInstruction));
+        const url = buildBuiltinDeepLink(target, { cwd: cwd ?? null });
+        if (url) window.location.href = url;
+        onNotice?.(
+          copied
+            ? pick(
+                `Opened ${label} and copied handoff prompt to clipboard (Cmd/Ctrl+V to paste).`,
+                `已打开 ${label}，交接指令已复制到剪贴板，切过去 Cmd/Ctrl+V 即可。`,
+              )
+            : pick(
+                `Opened ${label}; copy prompt manually if clipboard access was blocked.`,
+                `已打开 ${label}；浏览器未允许复制，请手动复制提示词。`,
+              ),
+        );
+      } else {
+        const copied = alreadyCopied || (await writeBrowserClipboard(effectiveInstruction));
+        onNotice?.(
+          copied
+            ? pick(
+                `Copied handoff prompt for ${label} to clipboard.`,
+                `已将 ${label} 交接指令复制到剪贴板。`,
+              )
+            : pick(
+                `Clipboard blocked when preparing prompt for ${label}.`,
+                `浏览器未允许复制 ${label} 指令。`,
+              ),
+        );
+      }
+    },
+    [cwd, effectiveInstruction, onNotice, pick],
+  );
 
   const run = useCallback(
     async (target: LaunchTarget) => {
@@ -78,47 +209,83 @@ export function LaunchButtons({
       setPending(target);
       const label = labelOf(target);
       try {
-        if (target === 'claude' || target === 'codex') {
-          const url = buildBuiltinDeepLink(target, {
-            cwd: cwd ?? null,
-            prompt: effectiveInstruction,
-          });
-          if (url) window.location.href = url;
-          onNotice?.(
-            pick(
-              `Requested ${label} with prefilled prompt (review before sending).`,
-              `已请求打开 ${label}；预填的指令不会自动发送，确认后再发送。`,
-            ),
-          );
-        } else if (target === 'cursor' || target === 'windsurf') {
-          const copied = await writeBrowserClipboard(effectiveInstruction);
-          const url = buildBuiltinDeepLink(target, { cwd: cwd ?? null });
-          if (url) window.location.href = url;
-          onNotice?.(
-            copied
-              ? pick(
-                  `Opened ${label} and copied handoff prompt to clipboard (Cmd/Ctrl+V to paste).`,
-                  `已打开 ${label}，交接指令已复制到剪贴板，切过去 Cmd/Ctrl+V 即可。`,
-                )
-              : pick(
-                  `Opened ${label}; copy prompt manually if clipboard access was blocked.`,
-                  `已打开 ${label}；浏览器未允许复制，请手动复制提示词。`,
-                ),
-          );
-        } else {
-          const copied = await writeBrowserClipboard(effectiveInstruction);
-          onNotice?.(
-            copied
-              ? pick(
-                  `Copied handoff prompt for ${label} to clipboard.`,
-                  `已将 ${label} 交接指令复制到剪贴板。`,
-                )
-              : pick(
-                  `Clipboard blocked when preparing prompt for ${label}.`,
-                  `浏览器未允许复制 ${label} 指令。`,
-                ),
-          );
+        if (cleanItemId || cleanProjectKey) {
+          // Copy within the synchronous user gesture first so clipboard fallback always works even in Safari/WebKit.
+          const browserCopied = await writeBrowserClipboard(effectiveInstruction);
+          try {
+            const res = await launchDesktopTargetApi(
+              cleanItemId
+                ? {
+                    target,
+                    subject: 'item',
+                    itemId: cleanItemId,
+                    prompt: effectiveInstruction,
+                  }
+                : {
+                    target,
+                    subject: 'project',
+                    projectKey: cleanProjectKey!,
+                    prompt: effectiveInstruction,
+                  },
+            );
+            const serverMsg =
+              (typeof res.message === 'string' && res.message.trim()) ||
+              (typeof res.result?.message === 'string' && res.result.message.trim()) ||
+              '';
+            if (res.launched === false) {
+              const copied =
+                browserCopied ||
+                res.clipboardCopied === true ||
+                res.result?.clipboardCopied === true ||
+                (await writeBrowserClipboard(effectiveInstruction));
+              if (typeof res.deepLink === 'string' && res.deepLink) {
+                window.location.href = res.deepLink;
+              } else if (isBuiltinTarget(target)) {
+                await runBrowserFallback(target, label, copied);
+                return;
+              }
+              onNotice?.(
+                serverMsg ||
+                  (copied
+                    ? pick(
+                        `Copied handoff prompt for ${label} to clipboard.`,
+                        `已将 ${label} 交接指令复制到剪贴板。`,
+                      )
+                    : pick(
+                        `Clipboard blocked when preparing prompt for ${label}.`,
+                        `浏览器未允许复制 ${label} 指令。`,
+                      )),
+              );
+            } else {
+              onNotice?.(
+                serverMsg ||
+                  (browserCopied
+                    ? pick(
+                        `Launched ${label} and copied handoff prompt to clipboard.`,
+                        `已调起 ${label}，交接指令已复制到剪贴板。`,
+                      )
+                    : pick(`Launched ${label}.`, `已调起 ${label}。`)),
+              );
+            }
+          } catch (err) {
+            if (isBuiltinTarget(target)) {
+              await runBrowserFallback(target, label, browserCopied);
+              return;
+            }
+            const errMsg = err instanceof Error ? err.message : String(err);
+            onNotice?.(
+              browserCopied
+                ? pick(
+                    `Could not launch ${label} (${errMsg}); copied handoff prompt to clipboard.`,
+                    `未能直接调起 ${label}（${errMsg}），已将交接指令复制到剪贴板。`,
+                  )
+                : pick(`Failed to launch ${label}: ${errMsg}`, `调起 ${label} 失败：${errMsg}`),
+            );
+          }
+          return;
         }
+
+        await runBrowserFallback(target, label);
       } catch (err) {
         onNotice?.(
           pick(
@@ -130,7 +297,16 @@ export function LaunchButtons({
         setPending(null);
       }
     },
-    [cwd, effectiveInstruction, onNotice, pending, pick],
+    [
+      cleanItemId,
+      cleanProjectKey,
+      effectiveInstruction,
+      labelOf,
+      onNotice,
+      pending,
+      pick,
+      runBrowserFallback,
+    ],
   );
 
   if (!effectiveInstruction || available.length === 0) return null;

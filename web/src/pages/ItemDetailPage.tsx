@@ -8,6 +8,7 @@ import {
   startAgentSessionApi,
   type Item,
   type ItemDetail,
+  type PluginLaunchTargetOption,
 } from '../api';
 import { CopyItemButton } from '../components/CopyItemButton';
 import { DocReaderModal, type DocReaderTarget } from '../components/DocReaderModal';
@@ -33,6 +34,7 @@ export interface ItemDetailPageProps {
   onChanged?: (item: ItemDetail) => void;
   onNotice?: (message: string) => void;
   launchTargets?: LaunchTarget[];
+  pluginLaunchTargets?: PluginLaunchTargetOption[];
 }
 
 export function ItemDetailPage({
@@ -41,6 +43,7 @@ export function ItemDetailPage({
   onChanged,
   onNotice,
   launchTargets = [],
+  pluginLaunchTargets,
 }: ItemDetailPageProps) {
   const { locale, t, pick, resolveText } = useI18n();
   const { navigate, revision } = useSpace();
@@ -219,6 +222,8 @@ export function ItemDetailPage({
           <CopyItemButton itemId={detail.id} onNotice={onNotice} />
           <LaunchButtons
             targets={launchTargets}
+            pluginTargets={pluginLaunchTargets}
+            itemId={detail.id}
             instruction={itemLaunchInstruction(
               {
                 id: detail.id,

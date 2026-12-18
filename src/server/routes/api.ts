@@ -19,11 +19,7 @@ import {
   listActivities,
 } from '../../domain/activity.js';
 import {
-  agentHome,
-  agentTargets,
-  connectAgents,
   SUPPORTED_AGENTS,
-  type SupportedAgent,
 } from '../../domain/agentIntegration.js';
 import {
   aiConfigOf,
@@ -77,10 +73,12 @@ import {
 } from '../../domain/history.js';
 import { nowIso } from '../../domain/ids.js';
 import {
+  agentHomeDir,
   clearManagedAiKey,
   configuredProjectRoots,
   DEFAULT_LAUNCH_TARGETS,
   defaultInstallationConfig,
+  expandTilde,
   initializeInstallation,
   readInstallation,
   resolveServerLocalDeviceId,
@@ -190,11 +188,17 @@ import {
   type ItemKind,
   type ItemRelationKind,
   type ItemStatus,
+  type LaunchTarget,
   type LocaleCode,
 } from '../../domain/types.js';
 import { getWorkbench } from '../../domain/workbench.js';
 import { getItemWorkbenchDetail, getWorkflowSummary } from '../../domain/workflow.js';
 import { idempotentMutation } from '../../domain/worklinks.js';
+import {
+  CONNECTABLE_AGENTS,
+  connectAgentHooks,
+  type ConnectableAgent,
+} from '../../hooks/index.js';
 import { syncProjectDependencies } from '../../indexer/dependencies.js';
 import { fullScan } from '../../indexer/fullScan.js';
 import { findAiPreset } from '../../shared/aiPresets.js';
@@ -206,9 +210,11 @@ import {
   createPluginContext,
   getActivePluginSurface,
   getPrimaryRuntimeQuota,
+  launchWithPlugins,
   listTrackerCommentHistoryViaPlugins,
   scheduleItemTrackerCommentSync,
   syncItemTrackerCommentViaPlugins,
+  type LoadedPluginSummary,
 } from '../wave2Bridge.js';
 import { createAutomationRoutes } from './automation.js';
 import { createInboxRoutes } from './inbox.js';
@@ -398,6 +404,15 @@ function parseIntegerParam(raw: string | undefined, label: string): number {
   return n;
 }
 
+function toPluginSummaryViews(summaries: readonly LoadedPluginSummary[]) {
+  return summaries.map((s) => ({
+    ...s,
+    name: s.displayName,
+    source: 'config' as const,
+    status: s.status === 'loaded' ? ('active' as const) : ('error' as const),
+  }));
+}
+
 export function createApiRoutes(db: Db): Hono {
   const api = new Hono();
 
@@ -439,21 +454,15 @@ export function createApiRoutes(db: Db): Hono {
       source: 'plugin' as const,
     }));
 
-    const formatPluginViews = () =>
-      surface.summaries.map((s) => ({
-        ...s,
-        name: s.displayName,
-        source: 'config' as const,
-        status: s.status === 'loaded' ? ('active' as const) : ('error' as const),
-      }));
+    const configuredPort = install.config?.server.port ?? DEFAULT_PORT;
 
     return c.json({
       brand: 'navmark',
-      defaultPort: DEFAULT_PORT,
+      defaultPort: configuredPort,
       locale,
       local: isOwnMachineRequest(c),
       defaultRuntime,
-      plugins: formatPluginViews(),
+      plugins: toPluginSummaryViews(surface.summaries),
       runtimes: surface.agentRuntimes.map(({ pluginId, adapter }) => ({
         id: adapter.id,
         pluginId,
@@ -494,6 +503,7 @@ export function createApiRoutes(db: Db): Hono {
 
   api.get('/workbench/items/:id', async (c) => {
     const id = decodeURIComponent(c.req.param('id'));
+    const sessionId = c.req.query('sessionId')?.trim() || undefined;
     const ownMachine = isOwnMachineRequest(c);
     const surface = await getActivePluginSurface();
     const rawDetail = getItemDetail(db, id);
@@ -507,10 +517,33 @@ export function createApiRoutes(db: Db): Hono {
         issueTrackers: surface.issueTrackers.map((t) => t.adapter),
         docProviders: surface.docProviders,
         briefExtractor: surface.briefExtractor?.adapter ?? null,
+        projectClassifier: surface.projectClassifier?.adapter ?? null,
+        ...(sessionId ? { sessionId } : {}),
         externalOrigins,
         runtimeQuota,
       }),
     );
+  });
+
+  api.post('/launch', async (c) => {
+    if (!isOwnMachineRequest(c)) return localOnlyError(c);
+    const body = await readJson(c);
+    const target = requiredString(body, 'target').trim() as LaunchTarget;
+    const rawItemId = optionalString(body, 'itemId')?.trim() || undefined;
+    const rawProjectKey = optionalString(body, 'projectKey')?.trim() || undefined;
+    const subject = optionalString(body, 'subject')?.trim();
+    const itemId = subject === 'project' ? undefined : rawItemId;
+    const projectKey = subject === 'item' && rawItemId ? undefined : rawProjectKey;
+    const result = await launchWithPlugins(db, {
+      target,
+      ...(itemId ? { itemId } : {}),
+      ...(projectKey ? { projectKey } : {}),
+    });
+    return c.json({
+      launched: true,
+      ...result,
+      result,
+    });
   });
 
   // ------------------------------------------------------------------ Board Intelligence & Workstreams
@@ -610,7 +643,7 @@ export function createApiRoutes(db: Db): Hono {
     const out = isRemote ? publicSystemStatus(status) : status;
     return c.json({
       ...out,
-      plugins: surface.summaries,
+      plugins: toPluginSummaryViews(surface.summaries),
     });
   };
 
@@ -621,12 +654,7 @@ export function createApiRoutes(db: Db): Hono {
     const force = c.req.query('reload') === '1';
     const surface = await getActivePluginSurface(force);
     return c.json({
-      plugins: surface.summaries.map((s) => ({
-        ...s,
-        name: s.displayName,
-        source: 'config' as const,
-        status: s.status === 'loaded' ? ('active' as const) : ('error' as const),
-      })),
+      plugins: toPluginSummaryViews(surface.summaries),
       runtimes: surface.agentRuntimes.map((r) => ({
         id: r.adapter.id,
         pluginId: r.pluginId,
@@ -837,15 +865,33 @@ export function createApiRoutes(db: Db): Hono {
 
     let plugins: InstallationPluginEntry[] | undefined;
     if (Array.isArray(body.plugins)) {
+      const findExistingOptions = (pkg: string): Record<string, unknown> | undefined => {
+        const expanded = expandTilde(pkg);
+        const matched = base.plugins.find(
+          (p) => p.package === pkg || expandTilde(p.package) === expanded,
+        );
+        return matched?.options;
+      };
       plugins = body.plugins.flatMap((entry) => {
-        if (typeof entry === 'string' && entry.trim()) return [{ package: entry.trim() }];
+        if (typeof entry === 'string' && entry.trim()) {
+          const pkg = entry.trim();
+          const preserved = findExistingOptions(pkg);
+          return [{ package: pkg, ...(preserved ? { options: preserved } : {}) }];
+        }
         if (
           entry &&
           typeof entry === 'object' &&
           typeof (entry as { package?: unknown }).package === 'string'
         ) {
-          const pkg = ((entry as { package: string }).package).trim();
-          return pkg ? [{ package: pkg }] : [];
+          const pkg = (entry as { package: string }).package.trim();
+          if (!pkg) return [];
+          const rawOptions = (entry as { options?: unknown }).options;
+          const hasExplicitOptions =
+            rawOptions !== null && typeof rawOptions === 'object' && !Array.isArray(rawOptions);
+          const options = hasExplicitOptions
+            ? (rawOptions as Record<string, unknown>)
+            : findExistingOptions(pkg);
+          return [{ package: pkg, ...(options ? { options } : {}) }];
         }
         return [];
       });
@@ -872,7 +918,7 @@ export function createApiRoutes(db: Db): Hono {
       config,
       aiKey: inspectAiKeyMetadata(config.ai),
       restartRequired: false,
-      status: { ...updatedStatus, plugins: surface.summaries },
+      status: { ...updatedStatus, plugins: toPluginSummaryViews(surface.summaries) },
     });
   };
 
@@ -913,7 +959,7 @@ export function createApiRoutes(db: Db): Hono {
       scan: report,
       dependencies: deps,
       topics,
-      status: { ...getSystemStatus(db), plugins: surface.summaries },
+      status: { ...getSystemStatus(db), plugins: toPluginSummaryViews(surface.summaries) },
     });
   });
 
@@ -934,7 +980,7 @@ export function createApiRoutes(db: Db): Hono {
     const surface = await getActivePluginSurface();
     return c.json({
       ...toggled,
-      status: { ...getSystemStatus(db), plugins: surface.summaries },
+      status: { ...getSystemStatus(db), plugins: toPluginSummaryViews(surface.summaries) },
     });
   });
 
@@ -1058,29 +1104,40 @@ export function createApiRoutes(db: Db): Hono {
   });
 
   api.post('/agents/install', async (c) => {
-    const configuredAgents = readInstallation().config?.agents;
-    const names = (configuredAgents?.length ? configuredAgents : ['claude-code', 'codex']) as SupportedAgent[];
-    const targets = agentTargets(agentHome(), names);
-    const detected = targets.filter((target) => target.installed);
-    const results = connectAgents(detected.length > 0 ? detected : targets);
+    const body = await readJson(c).catch(() => ({} as Body));
+    const bodyAgents = Array.isArray(body.agents)
+      ? body.agents.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+      : undefined;
+    const configuredAgents = bodyAgents?.length
+      ? bodyAgents
+      : readInstallation().config?.agents;
+    const requestedNames = configuredAgents?.length
+      ? configuredAgents
+      : ['claude-code', 'codex'];
+    const validConnectable = requestedNames.filter((name): name is ConnectableAgent =>
+      (CONNECTABLE_AGENTS as readonly string[]).includes(name),
+    );
+    const targetsToConnect: ConnectableAgent[] =
+      validConnectable.length > 0 ? validConnectable : ['claude-code', 'codex'];
 
-    // Also install native lifecycle hooks + MCP registrations if `src/hooks/index.js` exposes an installer
-    let hooksResult: unknown = null;
-    try {
-      const hooksMod = (await import('../../hooks/index.js')) as Record<string, unknown>;
-      const installFn =
-        hooksMod.installAgentHooks ?? hooksMod.connectAgentHooks ?? hooksMod.installHooks;
-      if (typeof installFn === 'function') {
-        hooksResult = await (installFn as (opts?: unknown) => Promise<unknown> | unknown)({
-          homeDir: agentHome(),
-          agents: names,
-        });
-      }
-    } catch {
-      hooksResult = null;
-    }
+    const hooks = connectAgentHooks({
+      agentHome: agentHomeDir(),
+      targets: targetsToConnect,
+    });
 
-    return c.json({ results, ...(hooksResult ? { hooks: hooksResult } : {}) });
+    const results = hooks.agents.map((entry) => ({
+      name: entry.target,
+      target: entry.target,
+      detected: entry.detected,
+      action: entry.action,
+      agentsAction: entry.action,
+      skillAction: entry.hooksConfigPath ? entry.action : 'mcp-only',
+      current: entry.action === 'configured' || entry.action === 'unchanged',
+      mcpConfigPath: entry.mcpConfigPath,
+      hooksConfigPath: entry.hooksConfigPath,
+    }));
+
+    return c.json({ results, hooks });
   });
 
   // ------------------------------------------------------------------ 3D Solar Universe & Topology
@@ -1718,12 +1775,16 @@ export function createApiRoutes(db: Db): Hono {
     if (!isOwnMachineRequest(c)) return localOnlyError(c);
     const q = (c.req.query('q') ?? '').trim();
     if (!q) throw new ValidationError('History search requires parameter q');
+    const surface = await getActivePluginSurface();
     const res = await searchHistory({
       query: q,
       projectKey: c.req.query('project') || undefined,
       harness: c.req.query('harness') || undefined,
       limit: parseLimit(c.req.query('limit'), 20),
-      options: { mainDb: db },
+      options: {
+        mainDb: db,
+        extraAdapters: surface.historyAdapters.map((h) => h.adapter),
+      },
     });
     return c.json(res);
   });
@@ -1733,13 +1794,17 @@ export function createApiRoutes(db: Db): Hono {
     const harness = decodeURIComponent(c.req.param('harness'));
     const sessionId = decodeURIComponent(c.req.param('id'));
     const tailQuery = c.req.query('tail');
+    const surface = await getActivePluginSurface();
     const res = await readHistory({
       sessionId,
       harness,
       offset: parseLimit(c.req.query('offset'), 0),
       limit: parseLimit(c.req.query('limit'), 40),
       tail: tailQuery === '1' || tailQuery === 'true',
-      options: { mainDb: db },
+      options: {
+        mainDb: db,
+        extraAdapters: surface.historyAdapters.map((h) => h.adapter),
+      },
     });
     return c.json(res);
   });
@@ -1750,12 +1815,16 @@ export function createApiRoutes(db: Db): Hono {
     if (!['wip', 'how', 'fix', 'blame'].includes(rawMode)) {
       throw new ValidationError('mode must be wip, how, fix, or blame');
     }
+    const surface = await getActivePluginSurface();
     const res = await historyInsight({
       mode: rawMode as HistoryInsightMode,
       query: c.req.query('q') || null,
       projectKey: c.req.query('project') || null,
       limit: parseLimit(c.req.query('limit'), 15),
-      options: { mainDb: db },
+      options: {
+        mainDb: db,
+        extraAdapters: surface.historyAdapters.map((h) => h.adapter),
+      },
     });
     return c.json(res);
   });
@@ -1763,9 +1832,13 @@ export function createApiRoutes(db: Db): Hono {
   api.post('/history/refresh', async (c) => {
     if (!isOwnMachineRequest(c)) return localOnlyError(c);
     const body = await readJson(c).catch(() => ({} as Body));
+    const surface = await getActivePluginSurface();
     const res = await refreshHistory({
       fastOnly: body.fastOnly === true,
-      options: { mainDb: db },
+      options: {
+        mainDb: db,
+        extraAdapters: surface.historyAdapters.map((h) => h.adapter),
+      },
     });
     return c.json(res);
   });

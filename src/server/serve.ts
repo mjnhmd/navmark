@@ -18,6 +18,7 @@ import { serve as nodeServe } from '@hono/node-server';
 import type { Db } from '../db/index.js';
 import { registerGlobalAiTelemetrySink } from '../domain/aiProvider.js';
 import {
+  compactNoisyAutomationLogs,
   createDatabaseTelemetrySink,
   recoverStaleAutomationRuns,
   seedInitialTuningNotes,
@@ -150,6 +151,7 @@ export function serve(db: Db, opts: ServeOptions = {}): ServedServer {
 
   try {
     recoverStaleAutomationRuns(db);
+    compactNoisyAutomationLogs(db);
     seedInitialTuningNotes(db);
     registerGlobalAiTelemetrySink(createDatabaseTelemetrySink(db));
     server.once('close', () => registerGlobalAiTelemetrySink(null));

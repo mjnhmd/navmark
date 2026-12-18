@@ -10,6 +10,7 @@ import {
   updateProjectTrustedCommandsApi,
   type ItemStatus,
   type KnowledgeSourceSummary,
+  type PluginLaunchTargetOption,
   type ProjectDetailResponse,
   type TopicView,
 } from '../api';
@@ -38,6 +39,7 @@ export interface ProjectPageProps {
   onNavigate: (to: string) => void;
   onNotice?: (message: string) => void;
   launchTargets?: LaunchTarget[];
+  pluginLaunchTargets?: PluginLaunchTargetOption[];
 }
 
 function pickKeyProjectDocs(docs: KnowledgeSourceSummary[]): KnowledgeSourceSummary[] {
@@ -69,6 +71,7 @@ export function ProjectPage({
   onNavigate,
   onNotice,
   launchTargets = [],
+  pluginLaunchTargets,
 }: ProjectPageProps) {
   const { locale, t, pick } = useI18n();
   const { data, revision } = useSpace();
@@ -329,6 +332,8 @@ export function ProjectPage({
             <ProjectRepoLink repoUrl={project.repoUrl} />
             <LaunchButtons
               targets={launchTargets}
+              pluginTargets={pluginLaunchTargets}
+              projectKey={projectKey}
               instruction={projectLaunchInstruction(
                 {
                   projectKey,

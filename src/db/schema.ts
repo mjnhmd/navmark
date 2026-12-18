@@ -932,7 +932,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_ai_usage_log_dedup_key
 CREATE TABLE IF NOT EXISTS tuning_note (
   id                     INTEGER PRIMARY KEY,
   slug                   TEXT UNIQUE,
-  category               TEXT NOT NULL CHECK (category IN ('decision_blocker','workbench_issue','improvement','release_rule','worktree_policy')),
+  category               TEXT NOT NULL CHECK (category IN ('decision_blocker','workbench_issue','improvement','release_rule','worktree_policy','triage_rule','lifecycle_rule','project_mapping','noise_filter','prompt_hint')),
   module                 TEXT NOT NULL,
   priority               TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('high','normal','low')),
   title                  TEXT NOT NULL,

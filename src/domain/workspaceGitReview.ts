@@ -16,9 +16,10 @@ import { existsSync, rmSync, unlinkSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 
 import type { Db } from '../db/index.js';
+import type { PluginSecurityPolicy } from '../shared/pluginSdk.js';
 import { recordImplicitNegativeSample } from './correctionLoop.js';
 import { scanWorkspaceCredentialTripwire } from './credentialTripwire.js';
-import { NotFoundError, ValidationError } from './errors.js';
+import { AppError, NotFoundError, ValidationError } from './errors.js';
 import { nowIso } from './ids.js';
 import { redactText } from './projectKey.js';
 import { diffWorkspaceRunmark, parseStoredRunmark } from './workspaceRunmark.js';
@@ -61,8 +62,11 @@ function loadSession(db: Db, sessionId: string): SessionRow {
 export interface CleanWorkspaceDiffResult {
   sessionId: string;
   effectiveDir: string;
+  branch: string | null;
   isManagedWorktree: boolean;
   commitShas: string[];
+  committedFiles: string[];
+  sessionDirtyFiles: string[];
   changedFiles: string[];
   preDirtyProtectedFiles: string[];
   diffText: string;
@@ -71,7 +75,13 @@ export interface CleanWorkspaceDiffResult {
   tripwireFindings: Array<{ file: string; kind: string; detail: string }>;
 }
 
-export function getCleanWorkspaceDiff(db: Db, sessionId: string): CleanWorkspaceDiffResult {
+export type CleanWorkspaceDiff = CleanWorkspaceDiffResult;
+
+export function getCleanWorkspaceDiff(
+  db: Db,
+  sessionId: string,
+  options: { securityPolicy?: PluginSecurityPolicy } = {},
+): CleanWorkspaceDiffResult {
   const session = loadSession(db, sessionId);
   const effectiveDir = resolve(session.worktree_path ?? session.cwd);
   if (!existsSync(effectiveDir)) {
@@ -119,13 +129,18 @@ export function getCleanWorkspaceDiff(db: Db, sessionId: string): CleanWorkspace
 
   const redacted = redactText(rawDiff);
   const maxChars = 180_000;
-  const tripwire = scanWorkspaceCredentialTripwire(effectiveDir, diffInfo.allChangedFiles);
+  const tripwire = scanWorkspaceCredentialTripwire(effectiveDir, diffInfo.allChangedFiles, {
+    securityPolicy: options.securityPolicy,
+  });
 
   return {
     sessionId: session.session_id,
     effectiveDir,
+    branch: diffInfo.postRunmark.branch,
     isManagedWorktree,
     commitShas: diffInfo.commitShas,
+    committedFiles: diffInfo.committedFiles,
+    sessionDirtyFiles: diffInfo.sessionDirtyFiles,
     changedFiles: diffInfo.allChangedFiles,
     preDirtyProtectedFiles: Object.keys(preRunmark?.dirtyFileHashes ?? {}),
     diffText: redacted.slice(0, maxChars),
@@ -138,12 +153,19 @@ export function getCleanWorkspaceDiff(db: Db, sessionId: string): CleanWorkspace
 export function commitCleanSessionChanges(
   db: Db,
   sessionId: string,
-  input: { message: string },
-): { commitSha: string; filesCommitted: string[] } {
+  input: { message: string; securityPolicy?: PluginSecurityPolicy },
+): {
+  commitSha: string;
+  branch: string | null;
+  filesCommitted: string[];
+  committedFiles: string[];
+} {
   const message = input.message.trim();
   if (!message) throw new ValidationError('Commit message cannot be empty');
 
-  const review = getCleanWorkspaceDiff(db, sessionId);
+  const review = getCleanWorkspaceDiff(db, sessionId, {
+    securityPolicy: input.securityPolicy,
+  });
   if (!review.tripwireClean) {
     throw new ValidationError(
       `Credential tripwire blocked commit: ${review.tripwireFindings.map((f) => f.detail).join('; ')}`,
@@ -168,9 +190,14 @@ export function commitCleanSessionChanges(
     throw new ValidationError(`git commit failed: ${redactText(commitRes.stderr)}`);
   }
   const headRes = execGit(review.effectiveDir, ['rev-parse', 'HEAD']);
+  db.prepare(
+    'UPDATE agent_session SET archive_blocked = 0, updated_at = ? WHERE session_id = ?',
+  ).run(nowIso(), sessionId);
   return {
     commitSha: headRes.stdout.trim(),
+    branch: diffInfo.postRunmark.branch,
     filesCommitted: safeFiles,
+    committedFiles: safeFiles,
   };
 }
 
@@ -180,8 +207,10 @@ export interface SessionRevertResult {
   sessionId: string;
   mode: SessionRevertMode;
   restoredFiles: string[];
+  rolledBackFiles: string[];
   revertedCommits: string[];
   protectedPreDirtyFiles: string[];
+  negativeSampleId: number | null;
 }
 
 export function revertSessionChanges(
@@ -234,22 +263,8 @@ export function revertSessionChanges(
     }
     const diffInfo = diffWorkspaceRunmark(effectiveDir, preRunmark);
 
-    if (diffInfo.commitShas.length > 0 && diffInfo.sessionDirtyFiles.length === 0) {
-      mode = 'committed_revert';
-      // Revert commits in reverse chronological order without `--hard` reset
-      for (const sha of [...diffInfo.commitShas].reverse()) {
-        const rev = execGit(effectiveDir, ['revert', '--no-edit', sha]);
-        if (!rev.ok) {
-          execGit(effectiveDir, ['revert', '--abort']);
-          throw new ValidationError(
-            `git revert conflict on ${sha.slice(0, 8)}; aborted safely without touching working tree`,
-          );
-        }
-        revertedCommits.push(sha);
-      }
-      restoredFiles.push(...diffInfo.committedFiles);
-    } else {
-      mode = 'dirty_worktree_restore';
+    // 1. Clean uncommitted session-owned dirty & untracked files first (protecting preDirtySet)
+    if (diffInfo.sessionDirtyFiles.length > 0) {
       const untrackedSet = new Set(diffInfo.untrackedSessionFiles);
       const trackedToRestore = diffInfo.sessionDirtyFiles.filter(
         (f) => !preDirtySet.has(f) && !untrackedSet.has(f),
@@ -264,7 +279,8 @@ export function revertSessionChanges(
           ...trackedToRestore,
         ]);
         if (!checkoutRes.ok) {
-          throw new ValidationError(
+          throw new AppError(
+            'rollback_conflict',
             `Failed to restore tracked files: ${redactText(checkoutRes.stderr)}`,
           );
         }
@@ -279,13 +295,60 @@ export function revertSessionChanges(
         }
       }
     }
+
+    // Check for unsafe HEAD divergence (HEAD moved to a non-descendant ref)
+    if (
+      preRunmark?.headSha &&
+      diffInfo.postRunmark.headSha &&
+      preRunmark.headSha !== diffInfo.postRunmark.headSha &&
+      diffInfo.commitShas.length === 0
+    ) {
+      const anc = execGit(effectiveDir, [
+        'merge-base',
+        '--is-ancestor',
+        preRunmark.headSha,
+        diffInfo.postRunmark.headSha,
+      ]);
+      if (!anc.ok) {
+        throw new AppError(
+          'rollback_conflict',
+          `Workspace HEAD (${diffInfo.postRunmark.headSha.slice(0, 8)}) diverged from session baseline (${preRunmark.headSha.slice(0, 8)}); manual git inspection required.`,
+        );
+      }
+    }
+
+    // 2. Revert any session commits in reverse chronological order without `--hard` reset
+    if (diffInfo.commitShas.length > 0) {
+      mode = 'committed_revert';
+      for (const sha of [...diffInfo.commitShas].reverse()) {
+        const rev = execGit(effectiveDir, ['revert', '--no-edit', sha]);
+        if (!rev.ok) {
+          execGit(effectiveDir, ['revert', '--abort']);
+          throw new AppError(
+            'rollback_conflict',
+            `git revert conflict on ${sha.slice(0, 8)}; aborted safely without touching working tree`,
+          );
+        }
+        revertedCommits.push(sha);
+      }
+      for (const cf of diffInfo.committedFiles) {
+        if (!restoredFiles.includes(cf)) {
+          restoredFiles.push(cf);
+        }
+      }
+    } else {
+      mode = 'dirty_worktree_restore';
+    }
   }
 
   db.prepare(
     `UPDATE session_harvest SET human_outcome = 'rolled_back', updated_at = ? WHERE session_id = ?`,
   ).run(now, sessionId);
+  db.prepare(
+    'UPDATE agent_session SET archive_blocked = 0, updated_at = ? WHERE session_id = ?',
+  ).run(now, sessionId);
 
-  recordImplicitNegativeSample(db, {
+  const negSample = recordImplicitNegativeSample(db, {
     module: 'agent_execution',
     projectKey: session.project_key,
     sourceKind: 'session_rollback',
@@ -302,7 +365,9 @@ export function revertSessionChanges(
     sessionId,
     mode,
     restoredFiles,
+    rolledBackFiles: restoredFiles,
     revertedCommits,
     protectedPreDirtyFiles: [...preDirtySet],
+    negativeSampleId: negSample?.id ?? null,
   };
 }

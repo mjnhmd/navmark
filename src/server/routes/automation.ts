@@ -8,19 +8,19 @@ import {
   getAutomationOverview,
   getDailyAgentTokenLimit,
   getDailyTokenLimit,
+  isValidTuningPriority,
   listAutomationRuns,
   listAutomationSteps,
   listTuningNotes,
+  normalizeTuningPriority,
   setDailyAgentTokenLimit,
   setDailyTokenLimit,
   TUNING_CATEGORIES,
-  TUNING_PRIORITIES,
   TUNING_STATUSES,
   undoAutomationStep,
   updateTuningNote,
   type AutomationStepStageFilter,
   type TuningCategory,
-  type TuningPriority,
   type TuningStatus,
 } from '../../domain/automationAudit.js';
 import {
@@ -69,7 +69,12 @@ export function createAutomationRoutes(db: Db): Hono {
   const api = new Hono();
 
   api.get('/automation/overview', (c) => {
-    const overview = getAutomationOverview(db);
+    const rawDays = c.req.query('days');
+    const parsedDays = rawDays !== undefined && rawDays !== '' ? Number(rawDays) : 1;
+    const days = Number.isFinite(parsedDays)
+      ? Math.min(Math.max(Math.floor(parsedDays), 1), 90)
+      : 1;
+    const overview = getAutomationOverview(db, { days });
     const dualTokens = computeDualTokenSummary(db);
     return c.json({
       ...overview,
@@ -90,21 +95,25 @@ export function createAutomationRoutes(db: Db): Hono {
   });
 
   api.get('/automation/steps', (c) => {
-    const module = c.req.query('module') || undefined;
+    const rawModule = c.req.query('module')?.trim() || undefined;
+    const module = rawModule && rawModule !== 'all' ? rawModule : undefined;
     const rawStage = c.req.query('stage') || 'all';
     const stage: AutomationStepStageFilter =
       rawStage === 'all' || (AUTOMATION_STEP_STAGES as readonly string[]).includes(rawStage)
         ? (rawStage as AutomationStepStageFilter)
         : 'all';
-    const runId = c.req.query('runId') || undefined;
+    const runId = c.req.query('runId')?.trim() || undefined;
+    const q = c.req.query('q')?.trim() || undefined;
     const days = c.req.query('days') ? Number(c.req.query('days')) : undefined;
     const limit = Math.min(Math.max(Number(c.req.query('limit') ?? 80) || 80, 1), 500);
-    const undoableOnly = c.req.query('undoableOnly') === '1';
+    const undoableOnly =
+      c.req.query('undoableOnly') === '1' || rawStage === 'actionable';
 
     let steps = listAutomationSteps(db, {
       ...(module ? { module } : {}),
       stage,
       ...(runId ? { runId } : {}),
+      ...(q ? { q } : {}),
       ...(days && Number.isFinite(days) && days > 0 ? { days } : {}),
       limit: undoableOnly ? 250 : limit,
     });
@@ -156,9 +165,21 @@ export function createAutomationRoutes(db: Db): Hono {
       rawStatus === 'all' || (TUNING_STATUSES as readonly string[]).includes(rawStatus)
         ? (rawStatus as TuningStatus | 'all')
         : 'all';
+    const rawCategory = c.req.query('category')?.trim() || 'all';
+    const category: TuningCategory | 'all' =
+      rawCategory === 'all' || (TUNING_CATEGORIES as readonly string[]).includes(rawCategory)
+        ? (rawCategory as TuningCategory | 'all')
+        : 'all';
+    const rawModule = c.req.query('module')?.trim() || undefined;
+    const module = rawModule && rawModule !== 'all' ? rawModule : undefined;
     const limit = Math.min(Math.max(Number(c.req.query('limit') ?? 60) || 60, 1), 200);
     return c.json({
-      notes: listTuningNotes(db, { status, limit }),
+      notes: listTuningNotes(db, {
+        status,
+        ...(category !== 'all' ? { category } : {}),
+        ...(module ? { module } : {}),
+        limit,
+      }),
     });
   });
 
@@ -169,11 +190,15 @@ export function createAutomationRoutes(db: Db): Hono {
     if (!(TUNING_CATEGORIES as readonly string[]).includes(category)) {
       throw new ValidationError(`category must be one of: ${TUNING_CATEGORIES.join(', ')}`);
     }
-    const priority =
-      typeof body.priority === 'string' &&
-      (TUNING_PRIORITIES as readonly string[]).includes(body.priority)
-        ? (body.priority as TuningPriority)
-        : 'normal';
+    if (
+      body.priority !== undefined &&
+      (typeof body.priority !== 'string' || !isValidTuningPriority(body.priority))
+    ) {
+      throw new ValidationError('priority must be one of: low, normal, medium, high, critical');
+    }
+    const priority = normalizeTuningPriority(
+      typeof body.priority === 'string' ? body.priority : undefined,
+    );
     const title = typeof body.title === 'string' ? body.title.trim() : '';
     const question = typeof body.question === 'string' ? body.question.trim() : '';
     if (!title || !question) {
@@ -204,8 +229,11 @@ export function createAutomationRoutes(db: Db): Hono {
     }
     const body = await readBody(c);
     const answer = typeof body.answer === 'string' ? body.answer : '';
+    const targetStatus =
+      body.status === 'applied' || body.status === 'answered' ? body.status : undefined;
     const note = answerTuningNote(db, id, answer, {
       ...(typeof body.injectToAi === 'boolean' ? { injectToAi: body.injectToAi } : {}),
+      ...(targetStatus ? { status: targetStatus } : {}),
     });
     return c.json({ note });
   });

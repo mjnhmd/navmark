@@ -6,7 +6,13 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { openDb, type Db } from '../../src/db/index.js';
-import { writeInstallation } from '../../src/domain/installation.js';
+import { recordAutomationStep } from '../../src/domain/automationAudit.js';
+import {
+  getInboxEvent,
+  ingestInboxBatch,
+  triagePendingInboxEvents,
+} from '../../src/domain/inbox.js';
+import { readInstallation, writeInstallation } from '../../src/domain/installation.js';
 import { createItem } from '../../src/domain/items.js';
 import { addProjectByRemote } from '../../src/domain/projects.js';
 import { DEFAULT_PORT } from '../../src/domain/types.js';
@@ -397,5 +403,579 @@ describe('src/server HTTP API, plugin boundary fault-isolation & SPA serving', (
     expect(
       probeJson.candidates.some((c) => c.kind === 'test' && c.executable === 'npm'),
     ).toBe(true);
+  });
+
+  it('triages inbox events with channel reply context, closed-issue fast path, auto-dispatch, and 0-token poll cache', async () => {
+    const repoDir = join(navHome, 'checkout-repo');
+    mkdirSync(repoDir, { recursive: true });
+    const project = addProjectByRemote(db!, 'https://github.com/acme/checkout-repo.git');
+    const nowIso = new Date().toISOString();
+    db!
+      .prepare(
+        `INSERT INTO checkout (project_id, path, kind, default_branch, state, created_at, updated_at)
+         VALUES (?, ?, 'clone', 'main', 'ok', ?, ?)`,
+      )
+      .run(project.id, repoDir, nowIso, nowIso);
+
+    const baseTs = 1_797_500_000_000;
+    ingestInboxBatch(db!, 'chat-im', {
+      events: [
+        {
+          externalEventId: 'ev-answered',
+          channelId: 'chan-1',
+          channelType: 'group_chat',
+          channelName: 'eng-room',
+          sender: 'alice',
+          title: 'Can we change the app logo in today build?',
+          kind: 'question',
+          firstTsMs: baseTs,
+          lastTsMs: baseTs,
+          inputFingerprint: 'fp-answered',
+        },
+        {
+          externalEventId: 'ev-meeting',
+          channelId: 'chan-2',
+          channelType: 'group_chat',
+          channelName: 'planning',
+          sender: 'bob',
+          title: 'Is 4pm ok in room B5M5?',
+          kind: 'progress',
+          firstTsMs: baseTs + 1000,
+          lastTsMs: baseTs + 1000,
+          inputFingerprint: 'fp-meeting',
+        },
+        {
+          externalEventId: 'ev-closed-ticket',
+          channelId: 'chan-3',
+          channelType: 'group_chat',
+          channelName: 'triage',
+          sender: 'carol',
+          title: 'Please check ACME-100',
+          kind: 'bug',
+          trackerKey: 'ACME-100',
+          firstTsMs: baseTs + 2000,
+          lastTsMs: baseTs + 2000,
+          inputFingerprint: 'fp-closed',
+        },
+        {
+          externalEventId: 'ev-open-bug',
+          channelId: 'chan-4',
+          channelType: 'group_chat',
+          channelName: 'triage',
+          sender: 'dave',
+          title: 'NullPointerException on login submit (ACME-200)',
+          kind: 'bug',
+          trackerKey: 'ACME-200',
+          firstTsMs: baseTs + 5000,
+          lastTsMs: baseTs + 5000,
+          inputFingerprint: 'fp-bug',
+        },
+        {
+          externalEventId: 'ev-ambiguous',
+          channelId: 'chan-5',
+          channelType: 'direct_chat',
+          channelName: 'eve',
+          sender: 'eve',
+          title: 'Something felt odd earlier',
+          kind: 'question',
+          firstTsMs: baseTs + 6000,
+          lastTsMs: baseTs + 6000,
+          inputFingerprint: 'fp-ambig',
+        },
+      ],
+      signals: [
+        {
+          signalId: 'sig-1',
+          channelId: 'chan-1',
+          channelType: 'group_chat',
+          channelName: 'eng-room',
+          sender: 'alice',
+          isSelf: false,
+          tsMs: baseTs,
+          contentText: 'Can we change the app logo in today build?',
+        },
+        {
+          signalId: 'sig-2',
+          channelId: 'chan-1',
+          channelType: 'group_chat',
+          channelName: 'eng-room',
+          sender: 'self',
+          isSelf: true,
+          tsMs: baseTs + 60_000,
+          contentText: 'Yes, safe to replace.',
+        },
+      ],
+    });
+
+    const promptsSeen: string[] = [];
+    const autoDispatched: string[] = [];
+
+    const firstPoll = await triagePendingInboxEvents(db!, {
+      triggerSource: 'poll',
+      autoDispatch: true,
+      autoDispatchCutoverMs: baseTs,
+      issueLookup: async (key) => {
+        if (key === 'ACME-100') {
+          return {
+            trackerId: 'acme',
+            key: 'ACME-100',
+            url: null,
+            title: 'Old fixed issue',
+            status: 'Closed',
+            isClosed: true,
+            assignedToSelf: true,
+          };
+        }
+        if (key === 'ACME-200') {
+          return {
+            trackerId: 'acme',
+            key: 'ACME-200',
+            url: null,
+            title: 'Login NPE',
+            status: 'Open',
+            isClosed: false,
+            assignedToSelf: true,
+          };
+        }
+        return null;
+      },
+      dispatchEvent: async ({ item, projectKey }) => {
+        autoDispatched.push(`${item.id}:${projectKey}`);
+        return { sessionId: 'ext-sess-200' };
+      },
+      transport: async (req) => {
+        const userMsg = req.messages.find((m) => m.role === 'user')?.content ?? '';
+        promptsSeen.push(userMsg);
+        const idOf = (titleSub: string) => {
+          const block = userMsg
+            .split('#### Event ')
+            .slice(1)
+            .find((b) => b.includes(titleSub));
+          return block?.split('\n')[0]?.trim() ?? '';
+        };
+        return {
+          text: JSON.stringify({
+            decisions: [
+              {
+                eventId: idOf('Can we change the app logo'),
+                action: 'resolve',
+                confidence: 'high',
+                reason: 'Answered in channel by [SELF]: Yes, safe to replace.',
+              },
+              {
+                eventId: idOf('Is 4pm ok'),
+                action: 'ignore',
+                confidence: 'high',
+                reason: 'Meeting schedule coordination',
+              },
+              {
+                eventId: idOf('NullPointerException on login'),
+                action: 'promote_bug',
+                confidence: 'high',
+                projectKey: project.projectKey,
+                shouldAutoDispatch: true,
+                reason: 'Open bug ACME-200 assigned to user',
+              },
+              {
+                eventId: idOf('Something felt odd'),
+                action: 'keep_pending',
+                confidence: 'low',
+                reason: 'Needs concrete reproduction details',
+              },
+            ],
+          }),
+          model: 'test-brain',
+        };
+      },
+    });
+
+    expect(promptsSeen).toHaveLength(1);
+    expect(promptsSeen[0]).toContain('[AFTER] [SELF]: Yes, safe to replace.');
+    expect(promptsSeen[0]).not.toContain('ACME-100'); // closed issue resolved deterministically before LLM
+    expect(firstPoll.resolved).toBe(2); // ACME-100 deterministic + ev-answered AI resolve
+    expect(firstPoll.ignored).toBe(1);
+    expect(firstPoll.promoted).toHaveLength(1);
+    expect(firstPoll.dispatched).toBe(1);
+    expect(autoDispatched).toEqual([`${firstPoll.promoted[0]!.id}:${project.projectKey}`]);
+
+    // Second poll with unchanged context skips cached low-confidence pending event with 0 LLM calls & 0 runs
+    const secondPoll = await triagePendingInboxEvents(db!, {
+      triggerSource: 'poll',
+      transport: async () => {
+        promptsSeen.push('unexpected');
+        return { text: '{"decisions":[]}', model: 'test-brain' };
+      },
+    });
+    expect(secondPoll.runId).toBe('');
+    expect(secondPoll.scanned).toBe(0);
+    expect(promptsSeen).toHaveLength(1);
+
+    // HTTP POST /api/inbox/triage spreads top-level InboxTriageBatchResult fields for Web UI
+    const app = createApp(db!);
+    const httpRes = await app.request('http://127.0.0.1:4790/api/inbox/triage', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        host: '127.0.0.1:4790',
+        origin: 'http://127.0.0.1:4790',
+      },
+      body: JSON.stringify({ poll: false }),
+    });
+    expect(httpRes.status).toBe(200);
+    const httpJson = (await httpRes.json()) as {
+      scanned: number;
+      promoted: unknown[];
+      counts: { pending: number };
+    };
+    expect(typeof httpJson.scanned).toBe('number');
+    expect(Array.isArray(httpJson.promoted)).toBe(true);
+    expect(httpJson.counts.pending).toBe(1); // only ev-ambiguous remains pending
+
+    const ambigRow = db!
+      .prepare<{ id: string }>("SELECT id FROM inbox_event WHERE external_event_id = 'ev-ambiguous'")
+      .get();
+    expect(getInboxEvent(db!, ambigRow!.id)?.handlingStatus).toBe('pending');
+  });
+
+  it('preserves plugin options on setup, scopes external sessions to projectRoots, stops live runtime sessions, catches 2h status rollbacks, and launches plugin targets', async () => {
+    const workRoot = join(navHome, 'work-projects');
+    const repoDir = join(workRoot, 'core-app');
+    const scratchDir = join(navHome, 'personal-scratch-novel');
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(scratchDir, { recursive: true });
+
+    writeInstallation({
+      locale: 'zh-CN',
+      projectRoots: [workRoot],
+      agents: [],
+      plugins: [
+        {
+          package: '/opt/acme-plugin',
+          options: { shadowMode: false, customKey: 'keep-me' },
+        },
+      ],
+    });
+
+    const project = addProjectByRemote(db!, 'https://github.com/acme/core-app.git');
+    const nowIso = new Date().toISOString();
+    db!
+      .prepare(
+        `INSERT INTO checkout (project_id, path, kind, default_branch, state, created_at, updated_at)
+         VALUES (?, ?, 'clone', 'main', 'ok', ?, ?)`,
+      )
+      .run(project.id, repoDir, nowIso, nowIso);
+
+    const stoppedIds: string[] = [];
+    const launchedTargets: string[] = [];
+
+    const seamPlugin: NavMarkPlugin = {
+      id: 'seam-pack',
+      version: '0.1.0',
+      displayName: 'Seam Pack',
+      agentRuntimes: [
+        {
+          id: 'seam-rt',
+          displayName: 'Seam Runtime',
+          capabilities: {
+            structuredOutput: 'history_schema_validated',
+            supportsResume: true,
+            enforcesReadOnlySandbox: false,
+            openDesktopApp: false,
+            archiveQuotaRelease: true,
+            subSessionRoles: true,
+            externalSessionSync: true,
+          },
+          async probeStatus() {
+            return { installed: true, reachable: true };
+          },
+          async executeStage() {
+            throw new Error('not called in sync test');
+          },
+          async stopSession(sessionId) {
+            stoppedIds.push(sessionId);
+          },
+          async syncExternalSessions(ctx) {
+            // 1) In-scope work session with missing projectKey -> should map to project.projectKey
+            ctx.upsertExternalSession({
+              sessionId: 'ext-work-1',
+              origin: 'external',
+              projectKey: null,
+              cwd: repoDir,
+              title: 'Fix core-app login',
+              status: 'running',
+              settled: false,
+            });
+            // 2) Out-of-scope personal scratch chat -> MUST be filtered out!
+            ctx.upsertExternalSession({
+              sessionId: 'ext-novel-scratch-1',
+              origin: 'external',
+              projectKey: null,
+              cwd: scratchDir,
+              title: 'Novel chapter draft',
+              status: 'idle',
+              settled: true,
+            });
+            return { seen: 2, updated: 2, warnings: [] };
+          },
+        },
+      ],
+      launchTargets: [
+        {
+          id: 'seam-desktop',
+          label: { en: 'Seam Desktop', 'zh-CN': 'Seam 桌面端' },
+          hint: { en: 'Open in Seam Desktop', 'zh-CN': '在 Seam 桌面端打开' },
+          async launch(params) {
+            launchedTargets.push(`${params.subject}:${params.projectKey}:${params.cwd}`);
+            return {
+              target: 'seam-desktop',
+              subject: params.subject,
+              projectKey: params.projectKey,
+              cwd: params.cwd,
+              branch: params.branch,
+              prompt: params.prompt,
+              command: null,
+              opened: 'seam-desktop://open',
+              clipboardCopied: false,
+              message: 'Opened Seam Desktop',
+            };
+          },
+        },
+      ],
+    };
+
+    registerInMemoryPlugins([seamPlugin]);
+    const app = createApp(db!);
+    const localHeaders = {
+      'content-type': 'application/json',
+      host: '127.0.0.1:4790',
+      origin: 'http://127.0.0.1:4790',
+    };
+
+    // 1. PUT /api/system/setup without `options` MUST preserve existing plugin options (`shadowMode: false`)
+    const setupRes = await app.request('http://127.0.0.1:4790/api/system/setup', {
+      method: 'PUT',
+      headers: localHeaders,
+      body: JSON.stringify({
+        plugins: [{ package: '/opt/acme-plugin' }],
+      }),
+    });
+    expect(setupRes.status).toBe(200);
+    const savedCfg = readInstallation().config!;
+    expect(savedCfg.plugins[0]?.options).toEqual({ shadowMode: false, customKey: 'keep-me' });
+
+    // 2. POST /api/sessions/sync maps work session projectKey, skips out-of-scope scratch chat, returns syncedCount
+    const syncRes = await app.request('http://127.0.0.1:4790/api/sessions/sync', {
+      method: 'POST',
+      headers: localHeaders,
+      body: '{}',
+    });
+    expect(syncRes.status).toBe(200);
+    const syncJson = (await syncRes.json()) as { syncedCount: number; drainedHooks: number };
+    expect(typeof syncJson.syncedCount).toBe('number');
+
+    const workSess = db!
+      .prepare<{ project_key: string | null }>(
+        "SELECT project_key FROM agent_session WHERE session_id = 'ext-work-1'",
+      )
+      .get();
+    expect(workSess?.project_key).toBe(project.projectKey);
+    const scratchSess = db!
+      .prepare<{ session_id: string }>(
+        "SELECT session_id FROM agent_session WHERE session_id = 'ext-novel-scratch-1'",
+      )
+      .get();
+    expect(scratchSess).toBeUndefined();
+
+    // 3. POST /api/sessions/:id/stop invokes runtime.stopSession; /app/open returns runtimeId even when opened=false
+    const stopRes = await app.request('http://127.0.0.1:4790/api/sessions/ext-work-1/stop', {
+      method: 'POST',
+      headers: localHeaders,
+      body: '{}',
+    });
+    expect(stopRes.status).toBe(200);
+    expect(stoppedIds).toEqual(['ext-work-1']);
+
+    const openAppRes = await app.request('http://127.0.0.1:4790/api/sessions/app/open', {
+      method: 'POST',
+      headers: localHeaders,
+      body: JSON.stringify({ runtimeId: 'seam-rt' }),
+    });
+    expect(openAppRes.status).toBe(200);
+    const openAppJson = (await openAppRes.json()) as { opened: boolean; runtimeId: string };
+    expect(openAppJson.opened).toBe(false);
+    expect(openAppJson.runtimeId).toBe('seam-rt');
+
+    // 4. Manual inbox ignore returns negativeSampleId > 0 for QuickTagBar
+    ingestInboxBatch(db!, 'chat-im', {
+      events: [
+        {
+          externalEventId: 'ev-manual-ign',
+          title: 'Noisy manual ignore test',
+          kind: 'question',
+          firstTsMs: Date.now(),
+          lastTsMs: Date.now(),
+          inputFingerprint: 'fp-man-ign',
+        },
+      ],
+    });
+    const ignRow = db!
+      .prepare<{ id: string }>("SELECT id FROM inbox_event WHERE external_event_id = 'ev-manual-ign'")
+      .get()!;
+    const ignRes = await app.request(
+      `http://127.0.0.1:4790/api/inbox/events/${encodeURIComponent(ignRow.id)}/status`,
+      {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({ handlingStatus: 'ignored' }),
+      },
+    );
+    expect(ignRes.status).toBe(200);
+    const ignJson = (await ignRes.json()) as { negativeSampleId: number | null; suggestedQuickTags: unknown[] };
+    expect(typeof ignJson.negativeSampleId).toBe('number');
+    expect(ignJson.negativeSampleId!).toBeGreaterThan(0);
+
+    // 5. 2-hour human status rollback catches `auto_advance_status` & records `manual_status_rollback`
+    const item = createItem(db!, {
+      kind: 'requirement',
+      title: 'Test rollback detection',
+      status: 'released',
+      projects: [project.projectKey],
+    }).item;
+    recordAutomationStep(db!, {
+      stage: 'decide',
+      module: 'board_lifecycle',
+      action: 'auto_advance_status',
+      targetKind: 'item',
+      targetId: item.id,
+      title: `Auto-advanced ${item.id} to released`,
+      status: 'ok',
+    });
+    const patchRes = await app.request(
+      `http://127.0.0.1:4790/api/items/${encodeURIComponent(item.id)}`,
+      {
+        method: 'PATCH',
+        headers: localHeaders,
+        body: JSON.stringify({ status: 'pending_test', version: item.version }),
+      },
+    );
+    expect(patchRes.status).toBe(200);
+    const negRow = db!
+      .prepare<{ source_kind: string }>(
+        "SELECT source_kind FROM negative_sample WHERE target_id = ? AND source_kind = 'manual_status_rollback'",
+      )
+      .get(item.id);
+    expect(negRow?.source_kind).toBe('manual_status_rollback');
+
+    // 6. Query filters (`steps?q=`) & UI TuningCategory + POST /api/launch
+    const stepsRes = await app.request(
+      `http://127.0.0.1:4790/api/automation/steps?q=${encodeURIComponent(item.id)}`,
+    );
+    expect(stepsRes.status).toBe(200);
+    const stepsJson = (await stepsRes.json()) as { steps: Array<{ targetId: string }> };
+    expect(stepsJson.steps.some((s) => s.targetId === item.id)).toBe(true);
+
+    const tuningCreate = await app.request('http://127.0.0.1:4790/api/automation/tuning', {
+      method: 'POST',
+      headers: localHeaders,
+      body: JSON.stringify({
+        category: 'triage_rule',
+        priority: 'medium',
+        module: 'inbox',
+        title: 'Ignore B5M5 room booking chatter',
+        question: 'Should room bookings be auto-ignored?',
+      }),
+    });
+    expect(tuningCreate.status).toBe(201);
+    const createdNote = ((await tuningCreate.json()) as { note: { id: number } }).note;
+    const tuningAns = await app.request(
+      `http://127.0.0.1:4790/api/automation/tuning/${createdNote.id}/answer`,
+      {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({ answer: 'Yes, ignore meeting room coordination', status: 'applied', injectToAi: true }),
+      },
+    );
+    expect(tuningAns.status).toBe(200);
+    expect(((await tuningAns.json()) as { note: { status: string } }).note.status).toBe('applied');
+
+    const launchRes = await app.request('http://127.0.0.1:4790/api/launch', {
+      method: 'POST',
+      headers: localHeaders,
+      body: JSON.stringify({
+        target: 'seam-desktop',
+        subject: 'project',
+        projectKey: project.projectKey,
+      }),
+    });
+    expect(launchRes.status).toBe(200);
+    expect(launchedTargets).toEqual([`project:${project.projectKey}:${repoDir}`]);
+
+    // 7. PATCH /api/automation/budget accepts 2_000_000_000 (2B) and records warning step on dispatch failure
+    const budgetRes = await app.request('http://127.0.0.1:4790/api/automation/budget', {
+      method: 'PATCH',
+      headers: localHeaders,
+      body: JSON.stringify({ dailyTokenLimit: 2_000_000_000 }),
+    });
+    expect(budgetRes.status).toBe(200);
+    expect(((await budgetRes.json()) as { dailyTokenLimit: number }).dailyTokenLimit).toBe(2_000_000_000);
+
+    const failTs = Date.now();
+    ingestInboxBatch(db!, 'chat-im', {
+      events: [
+        {
+          externalEventId: 'ev-dispatch-fail',
+          title: 'Desktop crash on preview close',
+          kind: 'bug',
+          firstTsMs: failTs,
+          lastTsMs: failTs,
+          inputFingerprint: 'fp-disp-fail',
+        },
+      ],
+    });
+    const suffixPrompt: string[] = [];
+    const failTriage = await triagePendingInboxEvents(db!, {
+      triggerSource: 'poll',
+      autoDispatch: true,
+      autoDispatchCutoverMs: failTs - 1_000,
+      formatProjectLabel: () => 'Core Desktop App',
+      dispatchEvent: async () => {
+        throw new Error('Runtime bridge unavailable');
+      },
+      transport: async (req) => {
+        const userMsg = req.messages.find((m) => m.role === 'user')?.content ?? '';
+        suffixPrompt.push(userMsg);
+        const evId = userMsg
+          .split('#### Event ')
+          .slice(1)
+          .find((b) => b.includes('Desktop crash on preview close'))
+          ?.split('\n')[0]
+          ?.trim();
+        return {
+          text: JSON.stringify({
+            decisions: [
+              {
+                eventId: evId,
+                action: 'promote_bug',
+                confidence: 'high',
+                projectKey: 'acme/core-app', // suffix-only key should resolve to github.com/acme/core-app
+                shouldAutoDispatch: true,
+                reason: 'Concrete desktop crash',
+              },
+            ],
+          }),
+          model: 'test-brain',
+        };
+      },
+    });
+    expect(suffixPrompt[0]).toContain('(Core Desktop App) [local-checkout]');
+    expect(failTriage.promoted).toHaveLength(1);
+    expect(failTriage.dispatched).toBe(0);
+    const failStep = db!
+      .prepare<{ action: string; status: string; reason: string }>(
+        "SELECT action, status, reason FROM automation_step WHERE action = 'auto_dispatch_failed' ORDER BY id DESC LIMIT 1",
+      )
+      .get();
+    expect(failStep?.status).toBe('warning');
+    expect(failStep?.reason).toContain('Runtime bridge unavailable');
   });
 });

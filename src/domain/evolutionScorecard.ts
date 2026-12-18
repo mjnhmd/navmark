@@ -9,6 +9,7 @@ import { readMeta, type Db } from '../db/index.js';
 import {
   DAILY_AGENT_TOKEN_LIMIT_META_KEY,
   DEFAULT_DAILY_AGENT_TOKEN_LIMIT,
+  getDailyAgentTokenLimit,
   getDailyTokenLimit,
   listAutomationSteps,
   todayBrainTokensUsed,
@@ -31,11 +32,7 @@ function startOfLocalDayIso(now = new Date()): string {
 }
 
 export function getAgentRuntimeDailyAutoLimit(db: Db): number {
-  const raw = readMeta(db, AGENT_RUNTIME_BUDGET_META_KEY);
-  if (raw === null) return DEFAULT_AGENT_RUNTIME_DAILY_AUTO_LIMIT;
-  const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed < 0) return DEFAULT_AGENT_RUNTIME_DAILY_AUTO_LIMIT;
-  return parsed;
+  return getDailyAgentTokenLimit(db);
 }
 
 export function computeDualTokenSummary(

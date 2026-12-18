@@ -112,11 +112,11 @@ interface LaunchContext {
   slugSource: string;
 }
 
-export function launch(
+export async function launch(
   db: Db,
   input: LaunchInput,
   effects: LaunchEffects = defaultLaunchEffects(),
-): LaunchResult {
+): Promise<LaunchResult> {
   const itemId = input.itemId?.trim() ?? '';
   const projectKey = input.projectKey?.trim() ?? '';
   if (itemId && projectKey) {
@@ -134,9 +134,6 @@ export function launch(
     throw new ValidationError(
       `Unsupported launch target "${input.target}"; expected one of ${BUILTIN_LAUNCH_TARGETS.join(', ')}`,
     );
-  }
-  if (effects.platform !== 'darwin') {
-    throw new ValidationError('Desktop app launch currently supports macOS (darwin)');
   }
 
   const context: LaunchContext = itemId
@@ -166,6 +163,23 @@ export function launch(
           slugSource: project.projectKey,
         };
       })();
+
+  if (pluginTarget?.launch && input.pluginContext) {
+    return await pluginTarget.launch(
+      {
+        subject: context.subject,
+        projectKey: context.projectKey,
+        cwd: context.cwd,
+        branch: context.branch,
+        prompt: context.prompt,
+      },
+      input.pluginContext,
+    );
+  }
+
+  if (effects.platform !== 'darwin') {
+    throw new ValidationError('Desktop app launch currently supports macOS (darwin)');
+  }
 
   if (input.target === 'codex') return launchCliInTerminal(context, effects, 'codex');
   if (input.target === 'claude') return launchClaude(context, effects);

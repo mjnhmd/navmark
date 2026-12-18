@@ -122,12 +122,23 @@ interface LegacyConfigFile {
 const CORE_SCHEMA_META_KEYS = new Set<string>([
   'last_index_at',
   'last_refs_observed_at',
+  'daily_token_limit',
   'automation_daily_token_limit',
+  'daily_agent_token_limit',
+  'agent_runtime_daily_token_limit',
+  'worktree_policy_json',
+  'managed_worktree_policy_json',
   'last_lifecycle_eval_digest',
   'last_workstream_eval_digest',
   'self_heal_escalation_history_json',
   'self_heal_last_report_json',
 ]);
+
+const LEGACY_SCHEMA_META_KEY_MAP: Record<string, string> = {
+  automation_daily_token_limit: 'daily_token_limit',
+  agent_runtime_daily_token_limit: 'daily_agent_token_limit',
+  managed_worktree_policy_json: 'worktree_policy_json',
+};
 
 const SKIP_SCHEMA_META_KEYS = new Set<string>(['schema_version', 'schema_updated_at']);
 
@@ -1084,7 +1095,8 @@ export function migrateFromPpm(options: MigrateFromPpmOptions = {}): MigrateFrom
         for (const row of metaRows) {
           if (SKIP_SCHEMA_META_KEYS.has(row.key)) continue;
           if (CORE_SCHEMA_META_KEYS.has(row.key)) {
-            insMeta?.run(row.key, row.value);
+            const targetKey = LEGACY_SCHEMA_META_KEY_MAP[row.key] ?? row.key;
+            insMeta?.run(targetKey, row.value);
           } else {
             let valueToStore: unknown = row.value;
             if (row.key.endsWith('_json')) {

@@ -5,6 +5,8 @@
  */
 
 import type { Db } from '../db/index.js';
+import { distillExperienceBatch } from '../domain/experienceDistill.js';
+import { ensureInboxAutoDispatchCutoverMs } from '../domain/inbox.js';
 import { readInstallation } from '../domain/installation.js';
 import {
   claimScheduledRun,
@@ -12,15 +14,68 @@ import {
   executeMaintenanceRun,
   type MaintenanceRunner,
 } from '../domain/maintenance.js';
+import { pruneExpiredRunContexts } from '../domain/runContext.js';
+import { runSelfHealPatrol } from '../domain/selfHeal.js';
 import {
   drainHookSpoolSafe,
+  evolveBoardWithPlugins,
   pollPluginInboxSources,
   syncExternalRuntimeSessions,
+  syncTrackerCommentsBatchViaPlugins,
+  triageInboxWithPlugins,
 } from './wave2Bridge.js';
 
 export interface MaintenanceScheduler {
   stop(): void;
   tick(): Promise<void>;
+}
+
+const DEFAULT_TRACKER_COMMENT_INTERVAL_MS = 5 * 60 * 1000;
+const DEFAULT_BOARD_EVOLVE_INTERVAL_MS = 30 * 60 * 1000;
+const DEFAULT_HOURLY_PATROL_INTERVAL_MS = 60 * 60 * 1000;
+const DEFAULT_EXPERIENCE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+function readLastAutomationRunMs(
+  db: Db,
+  modules: readonly string[],
+  fallbackMs: number,
+  stepActionLike?: string,
+): number {
+  let latestMs: number | null = null;
+  try {
+    if (modules.length > 0) {
+      const placeholders = modules.map(() => '?').join(', ');
+      const row = db
+        .prepare<{ ts: string | null }>(
+          `SELECT MAX(COALESCE(finished_at, started_at)) AS ts
+             FROM automation_run
+            WHERE module IN (${placeholders})`,
+        )
+        .get(...modules);
+      if (row?.ts) {
+        const parsed = Date.parse(row.ts);
+        if (Number.isFinite(parsed) && parsed > 0) latestMs = parsed;
+      }
+    }
+    if (stepActionLike) {
+      const stepRow = db
+        .prepare<{ ts: string | null }>(
+          `SELECT MAX(created_at) AS ts
+             FROM automation_step
+            WHERE action LIKE ?`,
+        )
+        .get(stepActionLike);
+      if (stepRow?.ts) {
+        const parsed = Date.parse(stepRow.ts);
+        if (Number.isFinite(parsed) && parsed > 0 && (latestMs === null || parsed > latestMs)) {
+          latestMs = parsed;
+        }
+      }
+    }
+  } catch {
+    // ignore minimal DB test fixtures without automation_run / automation_step
+  }
+  return latestMs ?? fallbackMs;
 }
 
 export function startMaintenanceScheduler(
@@ -30,13 +85,53 @@ export function startMaintenanceScheduler(
     intervalMs?: number;
     hookDrainIntervalMs?: number;
     inboxPollIntervalMs?: number;
+    boardEvolveIntervalMs?: number;
+    trackerCommentIntervalMs?: number;
+    hourlyPatrolIntervalMs?: number;
+    experienceIntervalMs?: number;
   } = {},
 ): MaintenanceScheduler {
   const runner = options.runner ?? defaultMaintenanceRunner;
+  const boardEvolveIntervalMs = options.boardEvolveIntervalMs ?? DEFAULT_BOARD_EVOLVE_INTERVAL_MS;
+  const trackerCommentIntervalMs =
+    options.trackerCommentIntervalMs ?? DEFAULT_TRACKER_COMMENT_INTERVAL_MS;
+  const hourlyPatrolIntervalMs =
+    options.hourlyPatrolIntervalMs ?? DEFAULT_HOURLY_PATROL_INTERVAL_MS;
+  const experienceIntervalMs = options.experienceIntervalMs ?? DEFAULT_EXPERIENCE_INTERVAL_MS;
+
   let stopped = false;
   let active = false;
   let draining = false;
   let polling = false;
+
+  const bootMs = Date.now();
+  let lastBoardEvolveMs = readLastAutomationRunMs(
+    db,
+    ['board_lifecycle', 'board_intelligence'],
+    bootMs - Math.max(0, boardEvolveIntervalMs - 2 * 60 * 1000),
+  );
+  let lastTrackerCommentMs = readLastAutomationRunMs(
+    db,
+    ['tracker_comment', 'issue_tracker'],
+    bootMs - Math.max(0, trackerCommentIntervalMs - 2 * 60 * 1000),
+    '%comment%',
+  );
+  let lastHourlyPatrolMs = readLastAutomationRunMs(
+    db,
+    ['self_heal'],
+    bootMs - Math.max(0, hourlyPatrolIntervalMs - 2 * 60 * 1000),
+  );
+  let lastExperienceMs = readLastAutomationRunMs(
+    db,
+    ['experience'],
+    bootMs - Math.max(0, experienceIntervalMs - 2 * 60 * 1000),
+  );
+
+  try {
+    ensureInboxAutoDispatchCutoverMs(db);
+  } catch {
+    // ignore minimal DB test fixtures without schema_meta
+  }
 
   const tick = async (): Promise<void> => {
     if (stopped || active) return;
@@ -67,7 +162,51 @@ export function startMaintenanceScheduler(
     polling = true;
     try {
       await pollPluginInboxSources(db);
-      await syncExternalRuntimeSessions(db);
+      if (!stopped) {
+        await triageInboxWithPlugins(db, {
+          triggerSource: 'poll',
+          limit: 25,
+        });
+      }
+      if (!stopped) {
+        await syncExternalRuntimeSessions(db);
+      }
+
+      const aiEnabled = readInstallation().config?.ai.mode === 'openai-compatible';
+
+      if (!stopped && Date.now() - lastBoardEvolveMs >= boardEvolveIntervalMs) {
+        lastBoardEvolveMs = Date.now();
+        await evolveBoardWithPlugins(db, { triggerSource: 'poll' });
+      }
+
+      if (!stopped && aiEnabled && Date.now() - lastTrackerCommentMs >= trackerCommentIntervalMs) {
+        lastTrackerCommentMs = Date.now();
+        await syncTrackerCommentsBatchViaPlugins(db, {
+          trigger: 'poll',
+          limit: 15,
+        });
+      }
+
+      if (!stopped && Date.now() - lastHourlyPatrolMs >= hourlyPatrolIntervalMs) {
+        lastHourlyPatrolMs = Date.now();
+        try {
+          pruneExpiredRunContexts(db);
+        } catch {
+          // ignore filesystem cleanup failure
+        }
+        await runSelfHealPatrol(db, {
+          trigger: 'schedule',
+          allowEscalate: true,
+        });
+      }
+
+      if (!stopped && aiEnabled && Date.now() - lastExperienceMs >= experienceIntervalMs) {
+        lastExperienceMs = Date.now();
+        await distillExperienceBatch(db, {
+          triggerSource: 'poll',
+          limit: 15,
+        });
+      }
     } catch {
       // plugin boundary isolates individual adapter errors
     } finally {
@@ -78,6 +217,7 @@ export function startMaintenanceScheduler(
   const initial = setTimeout(() => {
     void drainHooks();
     void tick();
+    void pollPlugins();
   }, 1_500);
   initial.unref();
 
