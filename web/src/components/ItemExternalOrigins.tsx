@@ -10,6 +10,14 @@ import type { ExternalOriginMessage, ExternalOriginThread } from '../api';
 import { copyText } from '../clipboard';
 import { useI18n } from '../i18n';
 import { DetailText } from './DetailText';
+import {
+  normalizeOriginImages,
+  OriginImageGallery,
+  OriginImageLightbox,
+  stripInlineImageTags,
+  type LightboxImageItem,
+  type OriginLightboxState,
+} from './OriginMedia';
 
 interface Props {
   threads?: ExternalOriginThread[];
@@ -60,17 +68,18 @@ function buildCopyPayload(thread: ExternalOriginThread, resolveText: (val: Exter
 
 function OriginMessageRow({
   msg,
-  onPreviewImage,
+  onPreviewImages,
   locale,
 }: {
   msg: ExternalOriginMessage;
-  onPreviewImage: (url: string, label: string) => void;
+  onPreviewImages: (items: LightboxImageItem[], startIndex: number) => void;
   locale: string;
 }) {
   const { pick } = useI18n();
   const timeText = formatTsMs(msg.tsMs, locale);
-  const hasText = Boolean(msg.markdownText && msg.markdownText.trim().length > 0);
-  const images = msg.images ?? [];
+  const images = normalizeOriginImages(msg.images);
+  const displayText = stripInlineImageTags(msg.markdownText, images.length > 0);
+  const hasText = displayText.length > 0;
 
   return (
     <li className={`origin-msg${msg.recalled ? ' origin-msg-recalled' : ''}`}>
@@ -83,33 +92,15 @@ function OriginMessageRow({
       </div>
       {hasText ? (
         <div className="origin-msg-body">
-          <DetailText text={msg.markdownText} />
+          <DetailText text={displayText} />
         </div>
       ) : null}
       {images.length > 0 ? (
-        <div className="origin-msg-images">
-          {images.map((img) => {
-            const label =
-              img.alt ||
-              `${msg.sender || pick('Signal', '信号')} ${timeText} #${img.index + 1}`.trim();
-            return (
-              <button
-                key={`${img.index}-${img.url}`}
-                type="button"
-                className="origin-thumb-btn"
-                onClick={() => onPreviewImage(img.url, label)}
-                title={pick('Click to enlarge attachment', '点击放大查看原始附件')}
-              >
-                <img
-                  src={img.url}
-                  alt={label}
-                  loading="lazy"
-                  className="origin-thumb-img"
-                />
-              </button>
-            );
-          })}
-        </div>
+        <OriginImageGallery
+          images={images}
+          labelPrefix={`${msg.sender || pick('Signal', '信号')} ${timeText}`.trim()}
+          onPreview={onPreviewImages}
+        />
       ) : null}
     </li>
   );
@@ -124,7 +115,7 @@ export function ItemExternalOrigins({
   const { locale, t, pick, resolveText } = useI18n();
   const [expandedThreads, setExpandedThreads] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [lightbox, setLightbox] = useState<{ url: string; label: string } | null>(null);
+  const [lightbox, setLightbox] = useState<OriginLightboxState | null>(null);
 
   if (!threads || threads.length === 0) return null;
 
@@ -211,7 +202,9 @@ export function ItemExternalOrigins({
                   key={`${key}-m-${mIdx}`}
                   msg={msg}
                   locale={locale}
-                  onPreviewImage={(url, label) => setLightbox({ url, label })}
+                  onPreviewImages={(items, startIndex) =>
+                    setLightbox({ images: items, current: startIndex })
+                  }
                 />
               ))}
             </ol>
@@ -235,39 +228,7 @@ export function ItemExternalOrigins({
         );
       })}
 
-      {lightbox ? (
-        <div
-          className="origin-lightbox"
-          role="dialog"
-          aria-modal="true"
-          aria-label={lightbox.label}
-          onClick={() => setLightbox(null)}
-        >
-          <div className="origin-lightbox-inner" onClick={(e) => e.stopPropagation()}>
-            <div className="origin-lightbox-bar">
-              <span className="mono">{lightbox.label}</span>
-              <div className="origin-lightbox-actions">
-                <a
-                  href={lightbox.url}
-                  target="_blank"
-                  rel="noreferrer noopener"
-                  className="btn-ghost btn-compact"
-                >
-                  {pick('Open full image ↗', '新标签页打开原图 ↗')}
-                </a>
-                <button
-                  type="button"
-                  className="btn-ghost btn-compact"
-                  onClick={() => setLightbox(null)}
-                >
-                  {t('common.close')}
-                </button>
-              </div>
-            </div>
-            <img src={lightbox.url} alt={lightbox.label} className="origin-lightbox-img" />
-          </div>
-        </div>
-      ) : null}
+      <OriginImageLightbox lightbox={lightbox} onChange={setLightbox} />
     </section>
   );
 }

@@ -1570,7 +1570,18 @@ export async function triagePendingInboxEvents(
                 }
               }
             } else {
-              // keep_pending or low-confidence or autoPromote=false: cache fingerprint to prevent 60s poll loops
+              // keep_pending or low-confidence or autoPromote=false: persist AI triage note without overriding human reopen state, and cache fingerprint to prevent 60s poll loops
+              const explicitReason =
+                typeof rec.reason === 'string' && rec.reason.trim().length > 0
+                  ? redactText(rec.reason.trim()).slice(0, 220)
+                  : '';
+              if (explicitReason && ev.handlingSource !== 'human') {
+                db.prepare(
+                  `UPDATE inbox_event
+                      SET handling_reason = ?
+                    WHERE id = ? AND handling_status = 'pending'`,
+                ).run(explicitReason, ev.id);
+              }
               pollCache[ev.id] = { fp: evalFp, atMs: nowMs };
               pollCacheDirty = true;
             }

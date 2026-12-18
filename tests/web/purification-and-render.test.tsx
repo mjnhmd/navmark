@@ -7,6 +7,12 @@ import { describe, expect, it } from 'vitest';
 
 import { ItemExternalOrigins } from '../../web/src/components/ItemExternalOrigins.js';
 import { ItemPlainOverview } from '../../web/src/components/ItemPlainOverview.js';
+import {
+  normalizeOriginImages,
+  safeOriginImageUrl,
+  stripInlineImageTags,
+} from '../../web/src/components/OriginMedia.js';
+import { extractPayloadMessages } from '../../web/src/pages/InboxPage.js';
 import { applyLocaleToDocument, I18nProvider, useI18n } from '../../web/src/i18n.js';
 import {
   buildTrackerTicketUrl,
@@ -95,6 +101,99 @@ describe('web/ Workbench 2.0 purification, schema-driven components & bilingual 
 
     // Reset global locale back to default en
     applyLocaleToDocument('en');
+  });
+
+  it('extracts proxy images for inbox messages, strips inline [img] tags when thumbnails render, and rejects unsafe image URLs', () => {
+    expect(safeOriginImageUrl('/api/plugins/chat/assets/url/https%3A%2F%2Fcdn.example.org%2Fa.png')).toBe(
+      '/api/plugins/chat/assets/url/https%3A%2F%2Fcdn.example.org%2Fa.png',
+    );
+    expect(safeOriginImageUrl('https://evil.example.org/tracker.png')).toBeNull();
+    expect(safeOriginImageUrl('/api/plugins/chat/assets/../../etc/passwd')).toBeNull();
+    expect(normalizeOriginImages([{ index: 0, url: 'javascript:alert(1)' }])).toEqual([]);
+
+    const legacyEvent = {
+      id: 'evt_img_1',
+      sourcePlugin: 'chat',
+      externalEventId: 'ext-1',
+      channelId: 'ch-1',
+      channelType: 'group_chat' as const,
+      channelName: 'Engineering',
+      sender: 'alice',
+      title: 'Screenshot attached',
+      kind: 'bug' as const,
+      handlingStatus: 'pending' as const,
+      handlingSource: null,
+      handlingReason: null,
+      trackerKey: null,
+      trackerUrl: null,
+      firstTsMs: 1_743_500_000_000,
+      lastTsMs: 1_743_500_000_000,
+      messageCount: 1,
+      inputFingerprint: 'fp-1',
+      linkedItemId: null,
+      duplicateItemId: null,
+      dispatchedSessionId: null,
+      payload: {
+        images: [
+          {
+            index: 0,
+            url: '/api/plugins/chat/assets/url/https%3A%2F%2Fcdn.example.org%2Fshot1.jpg',
+          },
+        ],
+        messages: [
+          {
+            sender: 'alice',
+            ts_ms: 1_743_500_000_000,
+            content: '[img]https://cdn.example.org/shot1.jpg[/img]\nCrash on cold start',
+          },
+        ],
+      },
+      createdAt: '2026-04-01T10:00:00.000Z',
+      updatedAt: '2026-04-01T10:00:00.000Z',
+    };
+
+    const extracted = extractPayloadMessages(legacyEvent);
+    expect(extracted).toHaveLength(1);
+    expect(extracted[0]?.images).toEqual([
+      {
+        index: 0,
+        url: '/api/plugins/chat/assets/url/https%3A%2F%2Fcdn.example.org%2Fshot1.jpg',
+      },
+    ]);
+    expect(stripInlineImageTags(extracted[0]!.text, true)).toBe('Crash on cold start');
+
+    const htmlWithImgs = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(ItemExternalOrigins, {
+          threads: [
+            {
+              providerId: 'chat',
+              badgeLabel: { en: 'Chat', 'zh-CN': '消息' },
+              title: 'Engineering',
+              sourceKind: 'live',
+              messages: [
+                {
+                  sender: 'alice',
+                  tsMs: 1_743_500_000_000,
+                  markdownText: '[img]https://cdn.example.org/shot1.jpg[/img]\nCrash on cold start',
+                  images: [
+                    {
+                      index: 0,
+                      url: '/api/plugins/chat/assets/url/https%3A%2F%2Fcdn.example.org%2Fshot1.jpg',
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+    expect(htmlWithImgs).toContain('Crash on cold start');
+    expect(htmlWithImgs).not.toContain('[img]');
+    expect(htmlWithImgs).toContain('/api/plugins/chat/assets/url/https%3A%2F%2Fcdn.example.org%2Fshot1.jpg');
   });
 
   it('resolves vendor-neutral GitHub and generic issue tracker links without hardcoded corporate domains', () => {

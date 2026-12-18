@@ -29,9 +29,18 @@ import {
 import { DetailText } from '../components/DetailText';
 import { EmptyState } from '../components/EmptyState';
 import { LaunchButtons } from '../components/LaunchButtons';
+import {
+  distributePayloadImages,
+  normalizeOriginImages,
+  OriginImageGallery,
+  OriginImageLightbox,
+  stripInlineImageTags,
+  type OriginLightboxState,
+} from '../components/OriginMedia';
 import { QuickTagBar, type QuickTagFeedback } from '../components/QuickTagBar';
 import { formatRelativeTime, formatTime } from '../format';
 import { useI18n } from '../i18n';
+import type { ExternalOriginImage } from '../api';
 
 interface Props {
   id: string | null;
@@ -42,14 +51,18 @@ interface Props {
   pluginLaunchTargets?: PluginLaunchTargetOption[];
 }
 
-function extractPayloadMessages(event: InboxEventRecord): Array<{
+export interface ExtractedInboxMessage {
   sender: string;
   tsMs: number | null;
   text: string;
-}> {
+  images: ExternalOriginImage[];
+}
+
+export function extractPayloadMessages(event: InboxEventRecord): ExtractedInboxMessage[] {
   const raw = event.payload;
+  const payloadImages = normalizeOriginImages(raw?.images);
   if (raw && Array.isArray(raw.messages)) {
-    const out: Array<{ sender: string; tsMs: number | null; text: string }> = [];
+    const out: ExtractedInboxMessage[] = [];
     for (const entry of raw.messages) {
       if (!entry || typeof entry !== 'object') continue;
       const rec = entry as Record<string, unknown>;
@@ -63,14 +76,16 @@ function extractPayloadMessages(event: InboxEventRecord): Array<{
               : typeof rec.body === 'string'
                 ? rec.body
                 : '';
-      if (!text.trim()) continue;
+      const images = normalizeOriginImages(rec.images);
+      if (!text.trim() && images.length === 0) continue;
       out.push({
         sender: typeof rec.sender === 'string' ? rec.sender : event.sender,
         tsMs: typeof rec.tsMs === 'number' ? rec.tsMs : typeof rec.ts_ms === 'number' ? rec.ts_ms : null,
         text,
+        images,
       });
     }
-    if (out.length > 0) return out;
+    if (out.length > 0) return distributePayloadImages(out, payloadImages);
   }
   const summary =
     typeof raw?.body === 'string'
@@ -87,6 +102,7 @@ function extractPayloadMessages(event: InboxEventRecord): Array<{
       sender: event.sender,
       tsMs: event.lastTsMs || event.firstTsMs || null,
       text: summary || event.title,
+      images: payloadImages,
     },
   ];
 }
@@ -123,6 +139,7 @@ export function InboxPage({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [triaging, setTriaging] = useState(false);
   const [quickTagState, setQuickTagState] = useState<QuickTagFeedback | null>(null);
+  const [lightbox, setLightbox] = useState<OriginLightboxState | null>(null);
 
   const loadInbox = useCallback(async (opts?: { silent?: boolean }) => {
     if (!opts?.silent) setLoading(true);
@@ -182,6 +199,10 @@ export function InboxPage({
     }
     return events[0] ?? null;
   }, [events, id]);
+
+  useEffect(() => {
+    setLightbox(null);
+  }, [selectedEvent?.id]);
 
   const handleSelectEvent = (ev: InboxEventRecord) => {
     onNavigate(`/inbox/${encodeURIComponent(ev.id)}`);
@@ -666,30 +687,42 @@ export function InboxPage({
               </header>
 
               <div style={{ marginTop: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                {extractPayloadMessages(selectedEvent).map((msg, idx) => (
-                  <div
-                    key={idx}
-                    className="origin-msg"
-                    style={{
-                      padding: '10px 12px',
-                      borderRadius: 8,
-                      background: 'var(--surface-soft, rgba(148,163,184,0.08))',
-                    }}
-                  >
-                    <div className="origin-msg-meta">
-                      <strong className="origin-msg-sender">{msg.sender}</strong>
-                      {msg.tsMs ? (
-                        <time className="origin-msg-time mono">
-                          {formatTime(new Date(msg.tsMs).toISOString())}
-                        </time>
+                {extractPayloadMessages(selectedEvent).map((msg, idx) => {
+                  const displayText = stripInlineImageTags(msg.text, msg.images.length > 0);
+                  const timeText = msg.tsMs ? formatTime(new Date(msg.tsMs).toISOString()) : '';
+                  return (
+                    <div
+                      key={idx}
+                      className="origin-msg"
+                      style={{
+                        padding: '10px 12px',
+                        borderRadius: 8,
+                        background: 'var(--surface-soft, rgba(148,163,184,0.08))',
+                      }}
+                    >
+                      <div className="origin-msg-meta">
+                        <strong className="origin-msg-sender">{msg.sender}</strong>
+                        {timeText ? <time className="origin-msg-time mono">{timeText}</time> : null}
+                      </div>
+                      {displayText ? (
+                        <div className="origin-msg-body" style={{ marginTop: 6 }}>
+                          <DetailText text={displayText} />
+                        </div>
+                      ) : null}
+                      {msg.images.length > 0 ? (
+                        <OriginImageGallery
+                          images={msg.images}
+                          labelPrefix={`${msg.sender || selectedEvent.sender} ${timeText}`.trim()}
+                          onPreview={(items, startIndex) =>
+                            setLightbox({ images: items, current: startIndex })
+                          }
+                        />
                       ) : null}
                     </div>
-                    <div className="origin-msg-body" style={{ marginTop: 6 }}>
-                      <DetailText text={msg.text} />
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
+              <OriginImageLightbox lightbox={lightbox} onChange={setLightbox} />
             </section>
           ) : null}
         </div>

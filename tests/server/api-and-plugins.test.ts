@@ -599,6 +599,16 @@ describe('src/server HTTP API, plugin boundary fault-isolation & SPA serving', (
     expect(firstPoll.dispatched).toBe(1);
     expect(autoDispatched).toEqual([`${firstPoll.promoted[0]!.id}:${project.projectKey}`]);
 
+    // keep_pending event persists AI triage note without leaving pending state
+    const keptPending = db!
+      .prepare<{ handling_status: string; handling_source: string | null; handling_reason: string | null }>(
+        "SELECT handling_status, handling_source, handling_reason FROM inbox_event WHERE title LIKE '%Something felt odd%'",
+      )
+      .get();
+    expect(keptPending?.handling_status).toBe('pending');
+    expect(keptPending?.handling_source).toBeNull();
+    expect(keptPending?.handling_reason).toBe('Needs concrete reproduction details');
+
     // Second poll with unchanged context skips cached low-confidence pending event with 0 LLM calls & 0 runs
     const secondPoll = await triagePendingInboxEvents(db!, {
       triggerSource: 'poll',
