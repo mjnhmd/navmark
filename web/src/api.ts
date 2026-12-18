@@ -23,6 +23,16 @@ import type {
   CommitRecord,
   DeliveryEntry,
   DualTokenSummary,
+  EvalCandidateSnapshot,
+  EvalDifficultyTier,
+  EvalDimensionEntry,
+  EvalDimensionKey,
+  EvalJudgeConfig,
+  EvalLeaderboardSummary,
+  EvalMemoryAssetKind,
+  EvalMemoryVerdict,
+  EvalReviewFindingItem,
+  EvalSnapshotMode,
   EvidenceRef,
   EvolutionPulse24h,
   EvolutionPulseStepSummary,
@@ -41,6 +51,7 @@ import type {
   InboxEventRecord,
   InboxHandlingStatus,
   InboxSignalRecord,
+  InstallationEvalConfig,
   Item,
   ItemBranchLink,
   ItemCopyResult,
@@ -86,7 +97,11 @@ import type {
   RuntimeQuotaSummary,
   SchemaKeyFact,
   SearchHit,
+  SessionEvalDetail,
+  SessionEvalRecord,
+  SessionEvalReviewRecord,
   SessionHarvest,
+  SessionMemoryEvalRecord,
   TrustedCommandKind,
   TrustedCommandSpec,
   UniverseAttribution,
@@ -922,6 +937,16 @@ export type {
   CommitRecord,
   DeliveryEntry,
   DualTokenSummary,
+  EvalCandidateSnapshot,
+  EvalDifficultyTier,
+  EvalDimensionEntry,
+  EvalDimensionKey,
+  EvalJudgeConfig,
+  EvalLeaderboardSummary,
+  EvalMemoryAssetKind,
+  EvalMemoryVerdict,
+  EvalReviewFindingItem,
+  EvalSnapshotMode,
   EvidenceRef,
   EvolutionPulse24h,
   EvolutionPulseStepSummary,
@@ -940,6 +965,7 @@ export type {
   InboxEventRecord,
   InboxHandlingStatus,
   InboxSignalRecord,
+  InstallationEvalConfig,
   Item,
   ItemBranchLink,
   ItemCopyResult,
@@ -985,7 +1011,11 @@ export type {
   RuntimeQuotaSummary,
   SchemaKeyFact,
   SearchHit,
+  SessionEvalDetail,
+  SessionEvalRecord,
+  SessionEvalReviewRecord,
   SessionHarvest,
+  SessionMemoryEvalRecord,
   TrackerCommentHistoryEntry,
   TrackerCommentSyncResult,
   TrustedCommandKind,
@@ -2714,6 +2744,87 @@ export function confirmRootCauseApi(id: number): Promise<{ rootCause: RootCause 
 
 export function deleteDraftRootCauseApi(id: number): Promise<{ id: number; bugItemId: string }> {
   return request(`/api/root-causes/${id}`, { method: 'DELETE' });
+}
+
+export interface SystemEvalResponse {
+  eval: InstallationEvalConfig;
+  tokenBudget: NonNullable<DualTokenSummary['sessionEval']> | null;
+  cliAvailability: {
+    claudeCli: { available: boolean; details: string };
+    codexCli: { available: boolean; details: string };
+  } | null;
+}
+
+export function getSystemEvalApi(probe = true): Promise<SystemEvalResponse> {
+  return request(`/api/system/eval${query({ probe: probe ? 1 : 0 })}`, { timeoutMs: 12_000 });
+}
+
+export function saveSystemEvalApi(
+  patch: Partial<InstallationEvalConfig>,
+): Promise<{
+  eval: InstallationEvalConfig;
+  tokenBudget: NonNullable<DualTokenSummary['sessionEval']> | null;
+}> {
+  return request('/api/system/eval', { method: 'PUT', body: patch });
+}
+
+export interface SessionEvalResponse {
+  status: 'evaluated' | 'staged' | 'none';
+  evalDetail: SessionEvalDetail | null;
+  stagedCandidate: EvalCandidateSnapshot | null;
+}
+
+export function getSessionEvalApi(sessionId: string): Promise<SessionEvalResponse> {
+  return request(`/api/sessions/${encodeURIComponent(sessionId)}/eval`);
+}
+
+export function runSessionEvalApi(
+  sessionId: string,
+  opts: { runJudges?: boolean; forceJudges?: boolean } = {},
+): Promise<{ evalDetail: SessionEvalDetail }> {
+  return request(`/api/sessions/${encodeURIComponent(sessionId)}/eval`, {
+    method: 'POST',
+    body: opts,
+    timeoutMs: 180_000,
+  });
+}
+
+export function submitEvalFindingVerdictApi(
+  sessionId: string,
+  reviewId: number,
+  findingId: string,
+  verdict: 'confirmed' | 'false_positive',
+): Promise<{ evalDetail: SessionEvalDetail }> {
+  return request(
+    `/api/sessions/${encodeURIComponent(sessionId)}/eval/findings/${reviewId}/${encodeURIComponent(findingId)}/verdict`,
+    { method: 'POST', body: { verdict } },
+  );
+}
+
+export function updateSessionHumanOutcomeApi(
+  sessionId: string,
+  outcome: HumanOutcome,
+  reason?: string,
+): Promise<{ harvest: SessionHarvest }> {
+  return request(`/api/sessions/${encodeURIComponent(sessionId)}/outcome`, {
+    method: 'POST',
+    body: { outcome, ...(reason ? { reason } : {}) },
+  });
+}
+
+export function listEvalSessionsApi(opts: {
+  projectKey?: string;
+  modelId?: string;
+  limit?: number;
+} = {}): Promise<{ evals: SessionEvalRecord[] }> {
+  return request(`/api/eval/sessions${query(opts)}`);
+}
+
+export function getEvalLeaderboardApi(opts: {
+  windowDays?: number;
+  projectKey?: string;
+} = {}): Promise<EvalLeaderboardSummary> {
+  return request(`/api/eval/leaderboard${query(opts)}`);
 }
 
 export function clearDraftRootCausesApi(projectKey?: string): Promise<{ deletedCount: number }> {

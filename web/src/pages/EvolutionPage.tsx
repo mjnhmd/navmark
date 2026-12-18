@@ -10,6 +10,7 @@ import {
   describeError,
   distillExperienceApi,
   getAutomationOverview,
+  getEvalLeaderboardApi,
   getEvolutionScorecardApi,
   getExperience,
   getKnowledgeMetrics,
@@ -35,6 +36,7 @@ import {
   type AutomationStep,
   type AutomationStepStage,
   type AutomationStepStageFilter,
+  type EvalLeaderboardSummary,
   type EvolutionScorecard,
   type ExperienceResponse,
   type KnowledgeMetrics,
@@ -106,6 +108,7 @@ export function EvolutionPage({
   const [agentSessions, setAgentSessions] = useState<AgentSessionRecord[]>([]);
   const [worktrees, setWorktrees] = useState<ManagedWorktreeRecord[]>([]);
   const [wtPolicy, setWtPolicy] = useState<WorktreePolicy | null>(null);
+  const [leaderboard, setLeaderboard] = useState<EvalLeaderboardSummary | null>(null);
 
   const [loading, setLoading] = useState(
     !initialScorecard && !initialExperience && initialSteps.length === 0,
@@ -147,7 +150,7 @@ export function EvolutionPage({
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [sc, exp, ov, st, ns, tn, km, sh, ss, sess, wts] = await Promise.all([
+      const [sc, exp, ov, st, ns, tn, km, sh, ss, sess, wts, lb] = await Promise.all([
         getEvolutionScorecardApi(days).catch(() => null),
         getExperience('all').catch(() => null),
         getAutomationOverview(days === 30 ? 30 : 7).catch(() => null),
@@ -164,6 +167,7 @@ export function EvolutionPage({
         getSessionStatusApi().catch(() => null),
         listAgentSessionsApi({ limit: 60 }).catch(() => ({ sessions: [] })),
         listWorktreesApi(false).catch(() => null),
+        getEvalLeaderboardApi({ windowDays: days }).catch(() => null),
       ]);
       if (sc) setScorecard(sc);
       if (exp) setExperience(exp);
@@ -175,6 +179,7 @@ export function EvolutionPage({
       if (sh) setSelfHeal(sh.lastReport);
       if (ss) setSessionStatus(ss);
       setAgentSessions(sess.sessions);
+      if (lb) setLeaderboard(lb);
       if (wts) {
         setWorktrees(wts.worktrees);
         setWtPolicy(wts.policy);
@@ -537,8 +542,16 @@ export function EvolutionPage({
             <strong className="mono">{fmtPct(scorecard.execution.firstPassRate)}</strong>
             <span className="muted mono">
               {pick(
-                `Harvested ${scorecard.execution.harvestedSessions} · 1st-pass ${scorecard.execution.firstPassReviewCount} · Reworked ${scorecard.execution.reworkedCount}`,
-                `回收 ${scorecard.execution.harvestedSessions} · 一次过 ${scorecard.execution.firstPassReviewCount} · 返工 ${scorecard.execution.reworkedCount}`,
+                `Confirmed ${scorecard.execution.confirmedSessions ?? scorecard.execution.harvestedSessions} · 1st-pass ${scorecard.execution.firstPassReviewCount} · Reworked ${scorecard.execution.reworkedCount}${
+                  (scorecard.execution.pendingSessions ?? 0) > 0
+                    ? ` · Pending ${scorecard.execution.pendingSessions}`
+                    : ''
+                }`,
+                `已确认 ${scorecard.execution.confirmedSessions ?? scorecard.execution.harvestedSessions} · 一次过 ${scorecard.execution.firstPassReviewCount} · 返工 ${scorecard.execution.reworkedCount}${
+                  (scorecard.execution.pendingSessions ?? 0) > 0
+                    ? ` · 待确认 ${scorecard.execution.pendingSessions}`
+                    : ''
+                }`,
               )}
             </span>
           </article>
@@ -603,6 +616,16 @@ export function EvolutionPage({
         >
           {pick('Health & Token Ledgers', '健康与双轨账本')}{' '}
           <span className="mono">({agentSessions.length})</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'eval'}
+          className={`evo-tab${tab === 'eval' ? ' is-active' : ''}`}
+          onClick={() => switchTab('eval')}
+        >
+          {t('eval.leaderboard.title')}{' '}
+          <span className="mono">({leaderboard?.totalEvaluatedSessions ?? 0})</span>
         </button>
       </nav>
 
@@ -1143,6 +1166,32 @@ export function EvolutionPage({
                 <span className="muted">{pick('tokens today', 'tokens 今日')}</span>
               </div>
             </section>
+
+            {overview?.dualTokens.sessionEval ? (
+              <section className="evo-card">
+                <div className="evo-card-head">
+                  <div>
+                    <h2>
+                      {pick(
+                        'Session Eval Ledger (session_eval)',
+                        '盲审评测独立账本（session_eval）',
+                      )}
+                    </h2>
+                    <p className="muted">{t('eval.budgetIsolated')}</p>
+                  </div>
+                  <span className="badge mono">
+                    {fmtNum(overview.dualTokens.sessionEval.dailyLimit)}/d
+                  </span>
+                </div>
+                <div className="evo-meter-numbers mono">
+                  <strong>{fmtNum(overview.dualTokens.sessionEval.todayUsed)}</strong>
+                  <span className="muted">
+                    / {fmtNum(overview.dualTokens.sessionEval.dailyLimit)}{' '}
+                    {pick('tokens today', 'tokens 今日')}
+                  </span>
+                </div>
+              </section>
+            ) : null}
           </div>
 
           <section className="evo-card" aria-label={t('evolution.selfHeal')}>
@@ -1406,6 +1455,262 @@ export function EvolutionPage({
               </div>
             </section>
           ) : null}
+        </div>
+      ) : null}
+
+      {/* ==================== TAB 4: Model 3D Leaderboards & Memory Contrast ==================== */}
+      {tab === 'eval' ? (
+        <div className="evo-panel-stack">
+          <div className="eval-board-grid">
+            {/* Routine Efficiency Board (L1~L2) */}
+            <section className="evo-card" aria-label={t('eval.leaderboard.routine')}>
+              <div className="evo-card-head">
+                <div>
+                  <h2>{t('eval.leaderboard.routine')}</h2>
+                  <p className="muted">
+                    {pick(
+                      'Denominator strictly excludes pending outcomes; shows pending counts separately.',
+                      '分母严格排除 pending 待确认场次，单独透明展示待确认数。',
+                    )}
+                  </p>
+                </div>
+              </div>
+              {!leaderboard || leaderboard.routineBoard.length === 0 ? (
+                <p className="muted">{pick('No L1~L2 evaluated sessions in window.', '窗口内暂无 L1~L2 评测场次。')}</p>
+              ) : (
+                <table className="eval-table">
+                  <thead>
+                    <tr>
+                      <th>{pick('Model', '模型')}</th>
+                      <th>{pick('1st Pass', '一次通过')}</th>
+                      <th>{pick('Pending', '待确认')}</th>
+                      <th>{pick('7d Surv', '7天存活')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {leaderboard.routineBoard.map((row) => (
+                      <tr key={row.modelId}>
+                        <td className="mono">{row.modelId}</td>
+                        <td className="mono">
+                          {row.confirmedCount > 0
+                            ? `${row.firstPassCount}/${row.confirmedCount} (${fmtPct(row.firstPassRate)})`
+                            : '—'}
+                        </td>
+                        <td className="mono">{row.pendingCount}</td>
+                        <td className="mono">
+                          {row.survivalRate7d !== null ? fmtPct(row.survivalRate7d) : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </section>
+
+            {/* Hard Tackling & Rescue Board (L3~L4) */}
+            <section className="evo-card" aria-label={t('eval.leaderboard.hard')}>
+              <div className="evo-card-head">
+                <div>
+                  <h2>{t('eval.leaderboard.hard')}</h2>
+                  <p className="muted">
+                    {pick(
+                      'Tracks complex L3~L4 resolution, 7d survival, and Rescue Wins after prior session failures.',
+                      '统计高难 L3~L4 攻坚达标率、7 天存活及前序失败后的接盘救火胜场。',
+                    )}
+                  </p>
+                </div>
+              </div>
+              {!leaderboard || leaderboard.hardBoard.length === 0 ? (
+                <p className="muted">{pick('No L3~L4 evaluated sessions in window.', '窗口内暂无 L3~L4 评测场次。')}</p>
+              ) : (
+                <table className="eval-table">
+                  <thead>
+                    <tr>
+                      <th>{pick('Model', '模型')}</th>
+                      <th>{pick('Passed', '攻坚达标')}</th>
+                      <th>{pick('Rescue', '救火胜场')}</th>
+                      <th>{pick('7d Surv', '7天存活')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {leaderboard.hardBoard.map((row) => (
+                      <tr key={row.modelId}>
+                        <td className="mono">{row.modelId}</td>
+                        <td className="mono">
+                          {row.passedCount}/{row.totalCount} ({fmtPct(row.passRate)})
+                        </td>
+                        <td className="mono">{row.rescueWins}</td>
+                        <td className="mono">
+                          {row.survivalRate7d !== null ? fmtPct(row.survivalRate7d) : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </section>
+
+            {/* Judge Accuracy Board */}
+            <section className="evo-card" aria-label={t('eval.leaderboard.judge')}>
+              <div className="evo-card-head">
+                <div>
+                  <h2>{t('eval.leaderboard.judge')}</h2>
+                  <p className="muted">
+                    {pick(
+                      'Aggregated dynamically from cross-family findings_json (confirmed vs nitpick vs missed bugs).',
+                      '由异构裁判 findings_json 动态聚合（真命中 / 瞎挑刺 / 静态拦截 / 放水漏报）。',
+                    )}
+                  </p>
+                </div>
+              </div>
+              {!leaderboard || leaderboard.judgeBoard.length === 0 ? (
+                <p className="muted">{pick('No cross-family blind reviews yet.', '暂无跨阵营盲审记录。')}</p>
+              ) : (
+                <table className="eval-table">
+                  <thead>
+                    <tr>
+                      <th>{pick('Judge', '裁判模型')}</th>
+                      <th>{pick('Valid / OK / FP', '有效/准/瞎')}</th>
+                      <th>{pick('Filtered', '静滤')}</th>
+                      <th>{pick('FN', '漏报')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {leaderboard.judgeBoard.map((row) => (
+                      <tr key={`${row.judgeModel}:${row.judgeFamily}`}>
+                        <td className="mono">{row.judgeModel}</td>
+                        <td className="mono">
+                          {row.validFindingsCount} / {row.confirmedCount} / {row.falsePositiveCount}
+                        </td>
+                        <td className="mono">{row.filteredNoTripleCount}</td>
+                        <td className="mono">{row.fnPenalizedCount}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </section>
+          </div>
+
+          {/* Pre-Hoc Same-Difficulty Memory Contrast */}
+          <section className="evo-card" aria-label={t('eval.leaderboard.memoryContrast')}>
+            <div className="evo-card-head">
+              <div>
+                <h2>{t('eval.leaderboard.memoryContrast')}</h2>
+                <p className="muted">
+                  {pick(
+                    'Grouped strictly by pre-outcome memory touch (regardless of pass/fail) within identical project × difficulty buckets. Buckets with N < 5 show raw distributions only.',
+                    '严格按结果产生前的客观记忆触达分组（无论最终成败），同项目同难度对照；任一组样本 N < 5 仅展示分布不宣称显著结论。',
+                  )}
+                </p>
+              </div>
+            </div>
+            {!leaderboard || leaderboard.memoryContrast.length === 0 ? (
+              <p className="muted">{pick('No project × difficulty buckets yet.', '暂无同难度对照样本。')}</p>
+            ) : (
+              <table className="eval-table">
+                <thead>
+                  <tr>
+                    <th>{pick('Bucket', '项目 × 难度')}</th>
+                    <th>{pick('Sample N (T / U)', '样本量（触达/无）')}</th>
+                    <th>{pick('Median Pre-Edit Reads', '落刀前探查中位数')}</th>
+                    <th>{pick('Rework Rate', '确认返工率')}</th>
+                    <th>{pick('7d Survival', '7天存活')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {leaderboard.memoryContrast.map((b) => (
+                    <tr key={`${b.projectKey}:${b.difficultyTier}`}>
+                      <td className="mono">
+                        {repoShortName(b.projectKey)} · {b.difficultyTier}
+                        {!b.significant ? (
+                          <span className="badge" style={{ marginLeft: 6 }}>
+                            {pick('N<5 sample only', '样本不足 N<5')}
+                          </span>
+                        ) : null}
+                      </td>
+                      <td className="mono">
+                        {b.touchedCount} / {b.untouchedCount}
+                      </td>
+                      <td className="mono">
+                        {b.medianReadsBeforeEditTouched ?? '—'} vs{' '}
+                        {b.medianReadsBeforeEditUntouched ?? '—'}
+                      </td>
+                      <td className="mono">
+                        {fmtPct(b.reworkRateTouched)} vs {fmtPct(b.reworkRateUntouched)}
+                      </td>
+                      <td className="mono">
+                        {fmtPct(b.survival7dTouched)} vs {fmtPct(b.survival7dUntouched)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </section>
+
+          {/* Memory Governance 3 Boards */}
+          <section className="evo-card" aria-label={t('eval.leaderboard.memoryGovernance')}>
+            <div className="evo-card-head">
+              <div>
+                <h2>{t('eval.leaderboard.memoryGovernance')}</h2>
+              </div>
+            </div>
+            <div className="eval-board-grid">
+              <div>
+                <h3>{pick('Top Helpful Memories', '镇仓神级经验榜')}</h3>
+                {!leaderboard || leaderboard.memoryGovernance.topHelpful.length === 0 ? (
+                  <p className="muted">—</p>
+                ) : (
+                  <ul className="evo-compact-list">
+                    {leaderboard.memoryGovernance.topHelpful.map((m) => (
+                      <li key={`${m.assetKind}:${m.assetId}`} className="evo-compact-row">
+                        <span className="eval-verdict-tag is-helped">+{m.helpedCount}</span>
+                        <code className="mono">{m.assetKind}#{m.assetId}</code>
+                        <span>{m.title}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              <div>
+                <h3>{pick('Stale / Misleading Memories', '过期误导待修榜')}</h3>
+                {!leaderboard || leaderboard.memoryGovernance.staleMisleading.length === 0 ? (
+                  <p className="muted">—</p>
+                ) : (
+                  <ul className="evo-compact-list">
+                    {leaderboard.memoryGovernance.staleMisleading.map((m) => (
+                      <li key={`${m.assetKind}:${m.assetId}`} className="evo-compact-row">
+                        <span className="eval-verdict-tag is-misleading_stale">
+                          {m.misleadingStaleCount > 0 ? `×${m.misleadingStaleCount}` : 'stale'}
+                        </span>
+                        <code className="mono">{m.assetKind}#{m.assetId}</code>
+                        <span>{m.title}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              <div>
+                <h3>{pick('Noisy False-Trigger Memories', '白占篇幅噪音榜')}</h3>
+                {!leaderboard || leaderboard.memoryGovernance.noisyFalseTrigger.length === 0 ? (
+                  <p className="muted">—</p>
+                ) : (
+                  <ul className="evo-compact-list">
+                    {leaderboard.memoryGovernance.noisyFalseTrigger.map((m) => (
+                      <li key={`${m.assetKind}:${m.assetId}`} className="evo-compact-row">
+                        <span className="eval-verdict-tag is-false_trigger">
+                          {m.falseTriggerCount}
+                        </span>
+                        <code className="mono">{m.assetKind}#{m.assetId}</code>
+                        <span>{m.title}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          </section>
         </div>
       ) : null}
     </div>

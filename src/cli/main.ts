@@ -13,6 +13,7 @@ import { hasFlag, parseArgs } from './args.js';
 import { runAiCommand } from './commands/ai.js';
 import { runConnectCommand } from './commands/connect.js';
 import { runContextCommand, runResumeCommand } from './commands/context.js';
+import { runEvalCommand } from './commands/eval.js';
 import { runHistoryCommand } from './commands/history.js';
 import { runInitCommand } from './commands/init.js';
 import {
@@ -64,6 +65,7 @@ Repositories, Knowledge & Session History:
   history <subcommand>    Search & inspect local Claude/Codex transcripts (search, read, wip, how, fix, blame)
   rule <subcommand>       Manage narrow-cue guardrail rules (list, create, confirm, retire, distill)
   exp [--q <query>]       Query active guardrail rules and verified bug root causes
+  eval <subcommand>       Inspect/run session evaluations, cross-model blind review & outcomes
 
 Plugins, Migration & Maintenance:
   plugins <subcommand>    Inspect, scaffold, or validate plugins (list, init <dir>, check [dir])
@@ -151,6 +153,8 @@ export async function runCli(
         return await runRuleCommand(subParsed, io);
       case 'exp':
         return await runExpCommand(subParsed, io);
+      case 'eval':
+        return await runEvalCommand(subParsed, io);
       case 'plugins':
         return await runPluginsCommand(subParsed, io);
       case 'tracker':

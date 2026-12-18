@@ -3,7 +3,7 @@ import { getCurrentLocale, pickText, tGlobal } from './i18n';
 
 export type WorkbenchView = 'focus' | 'board';
 export type AtlasSubview = 'map' | 'architecture' | 'directory';
-export type EvolutionTab = 'rules' | 'audit' | 'metrics';
+export type EvolutionTab = 'rules' | 'audit' | 'metrics' | 'eval';
 
 export type Route =
   | { name: 'pipeline' }
@@ -37,6 +37,7 @@ function readItemParam(params: URLSearchParams): string | null {
 function parseEvolutionTab(raw: string | null): EvolutionTab {
   if (raw === 'audit' || raw === 'logs') return 'audit';
   if (raw === 'metrics' || raw === 'health' || raw === 'knowledge') return 'metrics';
+  if (raw === 'eval' || raw === 'leaderboard' || raw === 'models') return 'eval';
   return 'rules';
 }
 

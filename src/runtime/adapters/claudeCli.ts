@@ -41,6 +41,7 @@ export interface ClaudeCliAdapterOptions {
 }
 
 const READONLY_DISALLOWED_TOOLS = 'Edit,Write,MultiEdit,Bash';
+const ALL_DISABLED_TOOLS = 'Read,Grep,Glob,LS,Edit,Write,MultiEdit,Bash';
 const EDIT_ALLOWED_TOOLS = 'Read,Grep,Glob,Edit,Write,MultiEdit,Bash';
 const EDIT_DISALLOWED_TOOLS =
   'Bash(git push*),Bash(git remote*),Bash(git reset*),Bash(git checkout*),Bash(git commit*)';
@@ -55,11 +56,22 @@ export function buildClaudeCliArgs(req: StageExecutionRequest): string[] {
     JSON.stringify(req.outputSchema),
     '--permission-prompts',
     'none',
-    '--add-dir',
-    req.runContextDir,
   ];
 
-  if (req.readOnly) {
+  if (!req.disableTools) {
+    args.push('--add-dir', req.runContextDir);
+  }
+
+  if (req.disableTools) {
+    args.push(
+      '--permission-mode',
+      'plan',
+      '--tools',
+      '',
+      '--disallowedTools',
+      ALL_DISABLED_TOOLS,
+    );
+  } else if (req.readOnly) {
     args.push(
       '--permission-mode',
       'plan',

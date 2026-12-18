@@ -10,6 +10,13 @@ import type {
   AgentSessionOrigin,
   AgentSessionRole,
   AutomationEvidence,
+  EvalDifficultyTier,
+  EvalDimensionEntry,
+  EvalMemoryAssetKind,
+  EvalMemoryMountMode,
+  EvalMemoryVerdict,
+  EvalReviewFindingItem,
+  EvalSnapshotMode,
   ExternalOriginThread,
   ExternalTrackerLink,
   ForensicBriefPayload,
@@ -28,7 +35,17 @@ import type {
   ReviewVerdict,
   RuntimeQuotaSummary,
   SchemaKeyFact,
+  SessionEvalSignalCounters,
+  SignalCoverageState,
   TrajectoryDetour,
+  WorkspaceRunmark,
+} from './types.js';
+
+export type {
+  EvalReviewFindingItem,
+  EvalSnapshotMode,
+  SessionEvalSignalCounters,
+  SignalCoverageState,
 } from './types.js';
 
 // ============================================================================
@@ -330,6 +347,8 @@ export interface StageExecutionRequest {
   gitHooksDir: string;
   missionPrompt: string;
   readOnly: boolean;
+  /** Physically disable all file/shell tools (e.g. drifted blind evaluation). */
+  disableTools?: boolean;
   outputSchema: Record<string, unknown>;
   resumeExternalSessionId?: string;
   model?: string;
@@ -380,9 +399,12 @@ export interface ExternalHarvestSubmission {
   commandsRan?: HarvestedCommandRun[];
   detours?: TrajectoryDetour[];
   onDemandReadRuleIds?: number[];
+  injectedTopicIds?: number[];
   turnUsages?: ExternalSessionTurnUsage[];
   harvestSource?: 'structured_schema' | 'mcp_callback' | 'hook_events' | 'fenced_legacy' | 'deterministic';
   externalUpdatedAt?: string | null;
+  signals?: SessionEvalSignalCounters;
+  signalCoverage?: Partial<Record<keyof SessionEvalSignalCounters, SignalCoverageState>>;
 }
 
 export interface ExternalSessionUpsertInput {
@@ -406,6 +428,7 @@ export interface ExternalSessionUpsertInput {
   pendingRequestCount?: number;
   lastUserMessage?: string | null;
   lastAssistantMessage?: string | null;
+  preRunmark?: WorkspaceRunmark | null;
   externalCreatedAt?: string | null;
   externalUpdatedAt?: string | null;
   metadata?: Record<string, unknown>;
@@ -596,6 +619,53 @@ export interface LaunchTargetDescriptor {
   ): Promise<LaunchResult>;
 }
 
+export interface BlindEvalPacket {
+  packetDigest: string;
+  taskKind: 'coding' | 'investigation';
+  snapshotMode: EvalSnapshotMode;
+  postHeadSha: string | null;
+  taskSpecMarkdown: string;
+  frozenDiffText: string;
+  changedFiles: string[];
+  deterministicSignals: Record<string, number | string | boolean | null>;
+  signalCoverage: Record<string, SignalCoverageState>;
+  verificationSummary: string;
+  anonymizedTimeline: Array<{ turn: number; role: 'user' | 'assistant' | 'tool'; summary: string }>;
+  touchedMemories?: Array<{
+    assetKind: EvalMemoryAssetKind;
+    assetId: string;
+    mountMode: EvalMemoryMountMode;
+    codeRefFresh: boolean | null;
+    summary: string;
+  }>;
+}
+
+export interface EvalJudgementSubmission {
+  judgeModel: string;
+  judgeFamily?: string;
+  proposedDifficulty: EvalDifficultyTier;
+  dimensions: Array<Omit<EvalDimensionEntry, 'effectiveScore'>>;
+  findings: Array<Omit<EvalReviewFindingItem, 'userVerdict'>>;
+  memoryVerdicts?: Array<{
+    assetKind: EvalMemoryAssetKind;
+    assetId: string;
+    verdict: Exclude<EvalMemoryVerdict, 'pending'>;
+    modelComplied: boolean | null;
+    evidence: string;
+  }>;
+}
+
+export interface SessionEvaluatorAdapter {
+  readonly id: string;
+  readonly label: LocalizedText;
+  readonly judgeFamily: 'anthropic' | 'openai' | 'google' | 'deepseek' | 'qwen' | 'meta' | 'other';
+  isAvailable(ctx: PluginContext): Promise<boolean> | boolean;
+  evaluateSession(
+    ctx: PluginContext,
+    params: { cwd: string; packet: BlindEvalPacket },
+  ): Promise<EvalJudgementSubmission>;
+}
+
 // ============================================================================
 // 7. Top-Level NavMarkPlugin Manifest & Factory Helper
 // ============================================================================
@@ -609,6 +679,7 @@ export interface NavMarkPlugin {
   issueTrackers?: IssueTrackerAdapter[];
   agentRuntimes?: AgentRuntimePlugin[];
   historyAdapters?: HistoryAdapter[];
+  sessionEvaluators?: SessionEvaluatorAdapter[];
   reranker?: RerankerAdapter;
   briefExtractor?: BriefExtractorAdapter;
   lifecyclePolicy?: LifecyclePolicyAdapter;

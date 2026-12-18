@@ -38,8 +38,10 @@ import type {
   RuntimeContext,
   RuntimeSyncContext,
 } from '../shared/pluginSdk.js';
-import { upsertAgentSession } from '../domain/agentSessions.js';
-import { ingestSettledSessionTree } from '../domain/sessionHarvest.js';
+import {
+  createUnifiedExternalSessionSync,
+  createWorkspaceScopeResolver,
+} from '../domain/externalSessionSync.js';
 
 export interface CreatePluginContextOptions {
   navmarkHome?: string;
@@ -192,31 +194,18 @@ export function createRuntimeSyncContext(
     runtimeId?: string;
     runId?: string | null;
     triggerEvolution?: boolean;
+    enforceWorkspaceScope?: boolean;
   } = {},
 ): RuntimeSyncContext {
   const base = createPluginContext(db, runtimePluginId, options);
   const effectiveRuntimeId = options.runtimeId?.trim() || runtimePluginId;
-  return {
-    ...base,
-    upsertExternalSession(input) {
-      upsertAgentSession(db, {
-        ...input,
-        runtimePlugin: effectiveRuntimeId,
-        origin: input.origin ?? 'external',
-      });
-    },
-    async ingestSettledSessionTree(submission) {
-      await ingestSettledSessionTree(
-        db,
-        {
-          ...submission,
-          runtimePlugin: submission.runtimePlugin || effectiveRuntimeId,
-        },
-        {
-          triggerEvolution: options.triggerEvolution ?? true,
-          runId: options.runId ?? null,
-        },
-      );
-    },
-  };
+  const scopeResolver = createWorkspaceScopeResolver(db, { userHome: options.userHome });
+  return createUnifiedExternalSessionSync(db, base, {
+    runtimeId: effectiveRuntimeId,
+    enforceWorkspaceScope: options.enforceWorkspaceScope ?? false,
+    scopeResolver,
+    runId: options.runId ?? null,
+    triggerEvolution: options.triggerEvolution ?? true,
+    userHome: options.userHome,
+  });
 }

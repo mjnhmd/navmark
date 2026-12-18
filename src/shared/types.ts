@@ -1047,6 +1047,12 @@ export interface DualTokenSummary {
     estimated: boolean;
     autoCircuitBroken: boolean;
   };
+  sessionEval?: {
+    todayUsed: number;
+    dailyLimit: number;
+    pct: number | null;
+    circuitBroken: boolean;
+  };
 }
 
 export interface EvolutionPulseStepSummary {
@@ -1100,6 +1106,8 @@ export interface EvolutionScorecard {
   };
   execution: {
     harvestedSessions: number;
+    confirmedSessions: number;
+    pendingSessions: number;
     firstPassReviewCount: number;
     reworkedCount: number;
     rolledBackCount: number;
@@ -1215,4 +1223,394 @@ export interface HistoryRefreshResult {
   sessionsIndexed: number;
   completedAt: string;
   warnings: string[];
+}
+
+// ============================================================================
+// Session Deep Capability Evaluation, Multi-Model Blind Review & Memory Attribution
+// ============================================================================
+
+export const EVAL_MODEL_FAMILIES = [
+  'anthropic',
+  'openai',
+  'google',
+  'deepseek',
+  'qwen',
+  'meta',
+  'other',
+  'unknown',
+] as const;
+export type EvalModelFamily = (typeof EVAL_MODEL_FAMILIES)[number];
+
+export const REASONING_VISIBILITIES = [
+  'plaintext',
+  'summary',
+  'encrypted',
+  'absent',
+  'unknown',
+] as const;
+export type ReasoningVisibility = (typeof REASONING_VISIBILITIES)[number];
+
+export const EVAL_TASK_KINDS = ['coding', 'investigation'] as const;
+export type EvalTaskKind = (typeof EVAL_TASK_KINDS)[number];
+
+export const EVAL_END_REASONS = [
+  'idle_lease',
+  'committed_quiet',
+  'item_advanced',
+  'archived',
+  'window_cutover',
+  'manual',
+] as const;
+export type EvalEndReason = (typeof EVAL_END_REASONS)[number];
+
+export const EVAL_DIFFICULTY_TIERS = ['L1', 'L2', 'L3', 'L4'] as const;
+export type EvalDifficultyTier = (typeof EVAL_DIFFICULTY_TIERS)[number];
+
+export const EVAL_VERIFICATION_TIERS = [
+  'host_attested',
+  'hook_attested',
+  'human',
+  'unattested',
+  'stale',
+  'none',
+] as const;
+export type EvalVerificationTier = (typeof EVAL_VERIFICATION_TIERS)[number];
+
+export const EVAL_SNAPSHOT_MODES = [
+  'live_workspace',
+  'git_commit_snapshot',
+  'diff_only_snapshot',
+] as const;
+export type EvalSnapshotMode = (typeof EVAL_SNAPSHOT_MODES)[number];
+
+export const EVAL_SURVIVAL_METHODS = [
+  'commit_ancestry',
+  'patch_or_line_match',
+  'unmerged_pending',
+] as const;
+export type EvalSurvivalMethod = (typeof EVAL_SURVIVAL_METHODS)[number];
+
+export const EVAL_MEMORY_ASSET_KINDS = [
+  'rule',
+  'topic',
+  'doc_digest',
+  'root_cause',
+  'handoff',
+] as const;
+export type EvalMemoryAssetKind = (typeof EVAL_MEMORY_ASSET_KINDS)[number];
+
+export const EVAL_MEMORY_MOUNT_MODES = [
+  'inline',
+  'context_bundle',
+  'on_demand',
+  'handoff_resume',
+] as const;
+export type EvalMemoryMountMode = (typeof EVAL_MEMORY_MOUNT_MODES)[number];
+
+export const EVAL_MEMORY_VERDICTS = [
+  'pending',
+  'helped',
+  'ignored_valid',
+  'misleading_stale',
+  'false_trigger',
+  'no_effect',
+  'confounded',
+] as const;
+export type EvalMemoryVerdict = (typeof EVAL_MEMORY_VERDICTS)[number];
+
+export const EVAL_MEMORY_SOURCES = [
+  'deterministic',
+  'blind_judge',
+  'survival_backfill',
+  'user_feedback',
+] as const;
+export type EvalMemorySource = (typeof EVAL_MEMORY_SOURCES)[number];
+
+export type SignalCoverageState = 'measured' | 'unavailable';
+
+export interface SessionEvalSignalCounters {
+  modelId?: string | null;
+  effort?: string | null;
+  reasoningVisibility?: ReasoningVisibility;
+  humanTurns?: number | null;
+  humanInterrupts?: number | null;
+  correctionTurns?: number | null;
+  readCalls?: number | null;
+  searchCalls?: number | null;
+  editCalls?: number | null;
+  editFailures?: number | null;
+  cmdCalls?: number | null;
+  cmdFailures?: number | null;
+  retryLoops?: number | null;
+  readsBeforeFirstEdit?: number | null;
+  f2pObserved?: boolean | null;
+}
+
+export interface Context3ShingleEntry {
+  hash: string;
+  addedCount: number;
+  baselineCount: number;
+}
+
+export interface EvalReviewFindingItem {
+  findingId: string;
+  severity: 'must_fix' | 'should_fix' | 'nit';
+  filePath: string;
+  lineStart: number;
+  lineEnd?: number;
+  trigger: string;
+  consequence: string;
+  userVerdict?: 'confirmed' | 'false_positive' | null;
+}
+
+export type EvalDimensionKey = 'understanding' | 'tool_use' | 'reasoning' | 'problem_solving';
+
+export interface EvalDimensionEntry {
+  dimension: EvalDimensionKey;
+  baseAnchorScore: 1 | 3 | 5 | null;
+  penalizedByFindingIds: string[];
+  effectiveScore?: 1 | 3 | 5 | null;
+  confidence: 'high' | 'medium' | 'low';
+  evidenceRefs: Array<{ kind: 'turn' | 'tool' | 'file'; ref: string; line?: number }>;
+  rationale: string;
+}
+
+export interface SessionEvalRecord {
+  id: number;
+  sessionId: string;
+  evalEpoch: string;
+  itemId: string | null;
+  projectKey: string | null;
+  harness: string;
+  modelId: string | null;
+  modelFamily: EvalModelFamily;
+  effort: string | null;
+  reasoningVisibility: ReasoningVisibility;
+  taskKind: EvalTaskKind;
+  endReason: EvalEndReason;
+  difficultyTier: EvalDifficultyTier | null;
+  difficultyBasis: Record<string, unknown>;
+  humanTurns: number | null;
+  humanInterrupts: number | null;
+  correctionTurns: number | null;
+  readCalls: number | null;
+  searchCalls: number | null;
+  editCalls: number | null;
+  editFailures: number | null;
+  cmdCalls: number | null;
+  cmdFailures: number | null;
+  retryLoops: number | null;
+  readsBeforeFirstEdit: number | null;
+  verificationTier: EvalVerificationTier;
+  f2pObserved: boolean | null;
+  staleAfterPass: boolean;
+  diffFilesCount: number;
+  linesAdded: number;
+  linesRemoved: number;
+  preDirtyViolations: number;
+  unattributableFiles: number;
+  rewardHackFlags: string[];
+  rescuePrevSessionId: string | null;
+  signalCoverage: Record<string, SignalCoverageState>;
+  postHeadSha: string | null;
+  postCodeFingerprint: string | null;
+  commitCount: number;
+  uncommittedDirtyCount: number;
+  frozenDiffText: string;
+  snapshotMode: EvalSnapshotMode;
+  patchIds: string[];
+  lineFingerprints: Record<string, Context3ShingleEntry[]>;
+  linesAttributed: number;
+  survivalRate7d: number | null;
+  survivalRate14d: number | null;
+  survivalMethod: EvalSurvivalMethod | null;
+  reverted: boolean;
+  followupFixCommits: number;
+  survivalCheckedAt: string | null;
+  evaluatedAt: string;
+  humanOutcome?: HumanOutcome;
+}
+
+export interface SessionEvalReviewRecord {
+  id: number;
+  evalId: number;
+  sessionId: string;
+  judgeId: string;
+  judgeRuntime: string;
+  judgeModel: string;
+  judgeFamily: string;
+  sameFamily: boolean;
+  panelSize: number;
+  snapshotMode: EvalSnapshotMode;
+  blindPacketDigest: string;
+  proposedDifficulty: EvalDifficultyTier | null;
+  dimensions: EvalDimensionEntry[];
+  findings: EvalReviewFindingItem[];
+  filteredNoTripleCount: number;
+  fnPenalized: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SessionMemoryEvalRecord {
+  id: number;
+  evalId: number;
+  sessionId: string;
+  projectKey: string | null;
+  assetKind: EvalMemoryAssetKind;
+  assetId: string;
+  mountMode: EvalMemoryMountMode;
+  codeRefFresh: boolean | null;
+  scopeOverlapped: boolean;
+  modelComplied: boolean | null;
+  verdict: EvalMemoryVerdict;
+  evalSource: EvalMemorySource;
+  evidence: string | null;
+  evaluatedAt: string;
+}
+
+export interface SessionEvalDetail {
+  eval: SessionEvalRecord;
+  humanOutcome: HumanOutcome;
+  reviews: SessionEvalReviewRecord[];
+  memories: SessionMemoryEvalRecord[];
+  aggregatedDimensions: Record<
+    EvalDimensionKey,
+    {
+      score: 1 | 3 | 5 | null;
+      status: 'scored' | 'na' | 'no_judge';
+      panelSize: number;
+      sameFamilyOnly: boolean;
+      notes: string[];
+    }
+  >;
+}
+
+export interface EvalCandidateSnapshot {
+  evalEpoch: string;
+  lastEventWatermark: string;
+  taskKind: EvalTaskKind;
+  capturedAt: string;
+  postHeadSha: string | null;
+  postCodeFingerprint: string | null;
+  commitCount: number;
+  uncommittedDirtyCount: number;
+  frozenDiffText: string;
+  diffFilesCount: number;
+  linesAdded: number;
+  linesRemoved: number;
+  preDirtyViolations: number;
+  unattributableFiles: number;
+  rewardHackFlags: string[];
+  patchIds: string[];
+  lineFingerprints: Record<string, Context3ShingleEntry[]>;
+  linesAttributed: number;
+  verificationTier: EvalVerificationTier;
+  staleAfterPass: boolean;
+  signals: SessionEvalSignalCounters;
+  signalCoverage: Record<string, SignalCoverageState>;
+  deliveredTopicIds?: number[];
+  deliveredSourceIds?: number[];
+  branch?: string | null;
+}
+
+export interface EvalJudgeConfig {
+  id: string;
+  kind: 'openai-compatible' | 'claude-cli' | 'codex-cli';
+  preset?: string;
+  baseUrl?: string;
+  model: string;
+  envVar?: string;
+  tokenFile?: string;
+  family?: EvalModelFamily;
+}
+
+export interface InstallationEvalConfig {
+  enabled: boolean;
+  idleMinutes: number;
+  minDifficultyForJudges: EvalDifficultyTier;
+  dailyTokenLimit: number;
+  cliCrossJudge: boolean;
+  judges: EvalJudgeConfig[];
+}
+
+export interface EvalLeaderboardRoutineRow {
+  modelId: string;
+  modelFamily: EvalModelFamily;
+  confirmedCount: number;
+  firstPassCount: number;
+  firstPassRate: number | null;
+  pendingCount: number;
+  survivalRate7d: number | null;
+  survivalSamples: number;
+  avgScoreDelta: number | null;
+}
+
+export interface EvalLeaderboardHardRow {
+  modelId: string;
+  modelFamily: EvalModelFamily;
+  totalCount: number;
+  passedCount: number;
+  passRate: number | null;
+  survivalRate7d: number | null;
+  survivalSamples: number;
+  rescueWins: number;
+  avgScoreDelta: number | null;
+}
+
+export interface EvalLeaderboardJudgeRow {
+  judgeModel: string;
+  judgeFamily: string;
+  reviewsCount: number;
+  validFindingsCount: number;
+  confirmedCount: number;
+  falsePositiveCount: number;
+  filteredNoTripleCount: number;
+  fnPenalizedCount: number;
+}
+
+export interface EvalMemoryContrastBucket {
+  projectKey: string;
+  difficultyTier: EvalDifficultyTier;
+  touchedCount: number;
+  untouchedCount: number;
+  significant: boolean;
+  medianReadsBeforeEditTouched: number | null;
+  medianReadsBeforeEditUntouched: number | null;
+  readsBeforeEditDelta: number | null;
+  avgCorrectionTurnsTouched: number | null;
+  avgCorrectionTurnsUntouched: number | null;
+  reworkRateTouched: number | null;
+  reworkRateUntouched: number | null;
+  reworkRateDelta: number | null;
+  survival7dTouched: number | null;
+  survival7dUntouched: number | null;
+  survival7dDelta: number | null;
+}
+
+export interface EvalMemoryGovernanceItem {
+  assetKind: EvalMemoryAssetKind;
+  assetId: string;
+  projectKey: string | null;
+  title: string;
+  helpedCount: number;
+  ignoredValidCount: number;
+  misleadingStaleCount: number;
+  falseTriggerCount: number;
+  avgSurvival7d: number | null;
+  codeRefFresh: boolean | null;
+}
+
+export interface EvalLeaderboardSummary {
+  windowDays: number;
+  totalEvaluatedSessions: number;
+  routineBoard: EvalLeaderboardRoutineRow[];
+  hardBoard: EvalLeaderboardHardRow[];
+  judgeBoard: EvalLeaderboardJudgeRow[];
+  memoryContrast: EvalMemoryContrastBucket[];
+  memoryGovernance: {
+    topHelpful: EvalMemoryGovernanceItem[];
+    staleMisleading: EvalMemoryGovernanceItem[];
+    noisyFalseTrigger: EvalMemoryGovernanceItem[];
+  };
 }

@@ -335,13 +335,43 @@ export function invalidateStaleVerificationsOnEdit(
     itemId?: string;
     workspaceDir: string;
     currentCodeFingerprint?: string;
+    forceInvalidate?: boolean;
   },
 ): number {
+  const now = nowIso();
+
+  if (params.forceInvalidate) {
+    if (params.itemId) {
+      const res = db
+        .prepare(
+          `UPDATE item_verification
+              SET result = 'stale',
+                  invalidated_reason = 'superseded_by_edit',
+                  updated_at = ?
+            WHERE item_id = ?
+              AND result = 'passed'
+              AND attestation_tier IN ('hook_attested', 'host_attested')`,
+        )
+        .run(now, params.itemId);
+      return res.changes;
+    }
+    const res = db
+      .prepare(
+        `UPDATE item_verification
+            SET result = 'stale',
+                invalidated_reason = 'superseded_by_edit',
+                updated_at = ?
+          WHERE result = 'passed'
+            AND attestation_tier IN ('hook_attested', 'host_attested')`,
+      )
+      .run(now);
+    return res.changes;
+  }
+
   const currentFp =
     params.currentCodeFingerprint ??
     captureWorkspaceRunmark(params.workspaceDir).codeFingerprint ??
     '';
-  const now = nowIso();
 
   if (params.itemId) {
     const res = db

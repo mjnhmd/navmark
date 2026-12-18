@@ -10,6 +10,7 @@ export type RerankState = 'off' | 'used' | 'failed' | 'unavailable';
 export interface QueryLogInput {
   query: string;
   projectKey?: string | null;
+  sessionId?: string | null;
   hitCount: number;
   topSourceId?: number | null;
   topTopicId?: number | null;
@@ -35,11 +36,12 @@ export function recordKnowledgeQuery(db: Db, input: QueryLogInput): void {
   const topTopic = input.topTopicId ?? topicOfSource(db, input.topSourceId);
   db.prepare(
     `INSERT INTO knowledge_query (
-       query, project_key, hit_count, empty, top_source_id, top_topic_id, rerank, actor, duration_ms, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       query, project_key, session_id, hit_count, empty, top_source_id, top_topic_id, rerank, actor, duration_ms, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     query,
     input.projectKey ?? null,
+    input.sessionId ?? null,
     Math.max(0, Math.trunc(input.hitCount)),
     input.hitCount === 0 ? 1 : 0,
     input.topSourceId ?? null,
@@ -100,12 +102,12 @@ export function recordTopicFeedback(
 
 export function recordKnowledgeRead(
   db: Db,
-  input: { kind: 'source' | 'topic'; subjectId: number; actor: string },
+  input: { kind: 'source' | 'topic'; subjectId: number; actor: string; sessionId?: string | null },
 ): boolean {
   try {
     db.prepare(
-      'INSERT INTO knowledge_read (kind, subject_id, actor, created_at) VALUES (?, ?, ?, ?)',
-    ).run(input.kind, input.subjectId, input.actor.slice(0, 80), nowIso());
+      'INSERT INTO knowledge_read (kind, subject_id, session_id, actor, created_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(input.kind, input.subjectId, input.sessionId ?? null, input.actor.slice(0, 80), nowIso());
     return true;
   } catch {
     return false;

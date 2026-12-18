@@ -88,6 +88,7 @@ export interface NavMarkPlugin {
   issueTrackers?: IssueTrackerAdapter[];
   agentRuntimes?: AgentRuntimePlugin[];
   historyAdapters?: HistoryAdapter[];
+  sessionEvaluators?: SessionEvaluatorAdapter[];
   reranker?: RerankerAdapter;
   briefExtractor?: BriefExtractorAdapter;
   lifecyclePolicy?: LifecyclePolicyAdapter;
@@ -132,7 +133,7 @@ When `package` points to a local directory, NavMark resolves the ESM entrypoint 
 
 ### Multi-Plugin Precedence Rules
 
-- **Collection slots** (`inboxSources`, `issueTrackers`, `agentRuntimes`, `historyAdapters`, `docProviders`, `launchTargets`, `quickTags`): concatenated across all loaded plugins in registration order.
+- **Collection slots** (`inboxSources`, `issueTrackers`, `agentRuntimes`, `historyAdapters`, `sessionEvaluators`, `docProviders`, `launchTargets`, `quickTags`): concatenated across all loaded plugins in registration order.
 - **Singleton slots** (`reranker`, `briefExtractor`, `lifecyclePolicy`, `projectClassifier`): the last registered external plugin wins over earlier defaults.
 - **Security policy** (`securityPolicy`): merged across all registered plugins (`extraLeakPathGlobs` deduplicated, `preserveSignedMediaHost` logical-OR, `collectLiveSecrets` unioned and cached in memory for `60s`).
 
@@ -557,7 +558,17 @@ export interface StageExecutionResult<TOutput = unknown> {
 export interface RuntimeContext extends PluginContext {}
 
 export interface RuntimeSyncContext extends RuntimeContext {
+  /**
+   * Upsert external runtime session metadata.
+   * When `preRunmark` is omitted, NavMark auto-captures `WorkspaceRunmark` ONLY on first
+   * observation of an actively running session (historical archived/settled sessions are marked
+   * `snapshotAvailability = 'unavailable'` and never fabricate fake diffs).
+   */
   upsertExternalSession(input: ExternalSessionUpsertInput): void;
+  /**
+   * Submit settled session harvest including optional `injectedTopicIds`, `signals`, and
+   * `signalCoverage` telemetry counters.
+   */
   ingestSettledSessionTree(submission: ExternalHarvestSubmission): Promise<void>;
 }
 
@@ -655,6 +666,97 @@ export interface HistoryAdapter {
   shouldSkipRawLine(headAscii: string, byteLength: number): boolean;
   parseLine(record: Record<string, unknown>, meta: SessionMetaAccumulator): NormalizedHistoryEntry[];
   sessionIdFromPath?(filePath: string): string | null;
+}
+```
+
+---
+
+### 4.4b `sessionEvaluators` (`SessionEvaluatorAdapter[]`)
+
+Optional custom blind-judge adapters (e.g. an internal LLM gateway) plugged into NavMark's built-in session evaluation engine. All returned findings remain subject to NavMark's 0-token deterministic static-triple validator (`filePath + line + trigger + consequence`).
+
+```ts
+export type SignalCoverageState = 'measured' | 'unavailable';
+export type EvalSnapshotMode = 'live_workspace' | 'git_commit_snapshot' | 'diff_only_snapshot';
+
+export interface SessionEvalSignalCounters {
+  modelId?: string | null;
+  effort?: string | null;
+  reasoningVisibility?: 'plaintext' | 'summary' | 'encrypted' | 'absent' | 'unknown';
+  humanTurns?: number | null;
+  humanInterrupts?: number | null;
+  correctionTurns?: number | null;
+  readCalls?: number | null;
+  searchCalls?: number | null;
+  editCalls?: number | null;
+  editFailures?: number | null;
+  cmdCalls?: number | null;
+  cmdFailures?: number | null;
+  retryLoops?: number | null;
+  readsBeforeFirstEdit?: number | null;
+  f2pObserved?: boolean | null;
+}
+
+export interface BlindEvalPacket {
+  packetDigest: string;
+  taskKind: 'coding' | 'investigation';
+  snapshotMode: EvalSnapshotMode;
+  postHeadSha: string | null;
+  taskSpecMarkdown: string;
+  frozenDiffText: string;
+  changedFiles: string[];
+  deterministicSignals: Record<string, number | string | boolean | null>;
+  signalCoverage: Record<string, SignalCoverageState>;
+  verificationSummary: string;
+  anonymizedTimeline: Array<{ turn: number; role: 'user' | 'assistant' | 'tool'; summary: string }>;
+  touchedMemories?: Array<{
+    assetKind: 'rule' | 'topic' | 'doc_digest' | 'root_cause' | 'handoff';
+    assetId: string;
+    mountMode: 'inline' | 'context_bundle' | 'on_demand' | 'handoff_resume';
+    codeRefFresh: boolean | null;
+    summary: string;
+  }>;
+}
+
+export interface EvalJudgementSubmission {
+  judgeModel: string;
+  judgeFamily?: string;
+  proposedDifficulty: 'L1' | 'L2' | 'L3' | 'L4';
+  dimensions: Array<{
+    dimension: 'understanding' | 'tool_use' | 'reasoning' | 'problem_solving';
+    baseAnchorScore: 1 | 3 | 5 | null;
+    penalizedByFindingIds: string[];
+    confidence: 'high' | 'medium' | 'low';
+    evidenceRefs: Array<{ kind: 'turn' | 'tool' | 'file'; ref: string; line?: number }>;
+    rationale: string;
+  }>;
+  findings: Array<{
+    findingId: string;
+    severity: 'must_fix' | 'should_fix' | 'nit';
+    filePath: string;
+    lineStart: number;
+    lineEnd?: number;
+    trigger: string;
+    consequence: string;
+  }>;
+  memoryVerdicts?: Array<{
+    assetKind: 'rule' | 'topic' | 'doc_digest' | 'root_cause' | 'handoff';
+    assetId: string;
+    verdict: 'helped' | 'ignored_valid' | 'misleading_stale' | 'false_trigger' | 'no_effect' | 'confounded';
+    modelComplied: boolean | null;
+    evidence: string;
+  }>;
+}
+
+export interface SessionEvaluatorAdapter {
+  readonly id: string;
+  readonly label: LocalizedText;
+  readonly judgeFamily: 'anthropic' | 'openai' | 'google' | 'deepseek' | 'qwen' | 'meta' | 'other';
+  isAvailable(ctx: PluginContext): Promise<boolean> | boolean;
+  evaluateSession(
+    ctx: PluginContext,
+    params: { cwd: string; packet: BlindEvalPacket },
+  ): Promise<EvalJudgementSubmission>;
 }
 ```
 

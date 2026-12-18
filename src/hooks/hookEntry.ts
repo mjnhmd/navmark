@@ -34,7 +34,9 @@ import { resolveGitWorkspaceFast, type FastGitWorkspaceInfo } from './gitFast.js
 export type SpooledHookEventKind =
   | 'session_start'
   | 'prompt_submit'
+  | 'tool_probe'
   | 'file_edit'
+  | 'edit_failure'
   | 'command_exec'
   | 'session_stop'
   | 'git_commit';
@@ -43,17 +45,21 @@ export interface SpooledHookEvent {
   version: 1;
   kind: SpooledHookEventKind;
   harness: 'claude-code' | 'codex' | 'git' | 'generic';
-  hookEventName: string;
+  hookEventName?: string;
   sessionId: string;
-  cwd: string;
+  cwd?: string;
   checkoutRoot: string;
-  mainRepoRoot: string;
-  branch: string | null;
-  headSha: string | null;
-  projectKey: string | null;
+  mainRepoRoot?: string;
+  branch?: string | null;
+  headSha?: string | null;
+  projectKey?: string | null;
   timestamp: string;
+  transcriptPath?: string | null;
   promptExcerpt?: string;
   mentionedItemId?: string | null;
+  toolName?: string;
+  toolCategory?: 'read' | 'search';
+  pathHashes?: string[];
   filePaths?: string[];
   command?: string;
   exitCode?: number | null;
@@ -95,17 +101,51 @@ const FAIL_ASSERTION_RE =
   /(?:\b[1-9]\d*\s+failed\b|Test Files\s+[1-9]\d*\s+failed|BUILD FAILED|ERR!|error TS\d+|AssertionError|\bFAIL\b\s+\S+|panicked at)/i;
 const ITEM_MENTION_RE = /\b((?:BUG|REQ)-\d{3,6})\b/i;
 
-const IGNORED_READONLY_TOOLS = new Set([
-  'Read',
-  'Grep',
-  'Glob',
-  'LS',
+const IGNORED_NOISE_TOOLS = new Set([
   'WebSearch',
   'WebFetch',
   'TodoWrite',
 ]);
+const READ_PROBE_TOOLS = new Set(['Read']);
+const SEARCH_PROBE_TOOLS = new Set(['Grep', 'Glob', 'LS']);
 const FILE_EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'apply_patch']);
 const COMMAND_EXEC_TOOLS = new Set(['Bash', 'exec_command', 'shell']);
+
+let inProcessSpoolSeq = 0;
+
+export function normalizeRepoRelPathHash(rawPath: string, checkoutRoot: string): string {
+  const normRoot = checkoutRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+  let norm = rawPath.replace(/\\/g, '/').trim();
+  if (normRoot && norm.startsWith(`${normRoot}/`)) {
+    norm = norm.slice(normRoot.length + 1);
+  }
+  norm = norm.replace(/^\.\//, '').replace(/\/+/g, '/');
+  return createHash('sha256').update(norm.toLowerCase()).digest('hex').slice(0, 12);
+}
+
+function extractProbePathHashes(
+  toolInput: Record<string, unknown>,
+  checkoutRoot: string,
+): string[] {
+  const hashes = new Set<string>();
+  for (const key of ['file_path', 'path', 'target_file', 'notebook_path', 'pattern', 'glob']) {
+    const val = toolInput[key];
+    if (typeof val === 'string' && val.trim()) {
+      hashes.add(normalizeRepoRelPathHash(val.trim(), checkoutRoot));
+    }
+  }
+  return [...hashes].slice(0, 12);
+}
+
+function extractTranscriptPath(payload: Record<string, unknown>): string | null {
+  const raw =
+    typeof payload.transcript_path === 'string'
+      ? payload.transcript_path.trim()
+      : typeof payload.transcriptPath === 'string'
+        ? payload.transcriptPath.trim()
+        : '';
+  return raw ? raw.slice(0, 400) : null;
+}
 
 function resolveNavmarkHome(override?: string): string {
   const raw = override?.trim() || process.env.NAVMARK_HOME?.trim();
@@ -208,7 +248,8 @@ function writeSpoolEventAtomic(navHome: string, event: SpooledHookEvent, nowMs: 
   mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
 
   const rand = randomBytes(4).toString('hex');
-  const fileName = `${nowMs}-${process.pid}-${rand}.json`;
+  const seq = String(inProcessSpoolSeq++ % 10_000).padStart(4, '0');
+  const fileName = `${String(nowMs).padStart(13, '0')}-${seq}-${process.pid}-${rand}.json`;
   const tmpPath = join(tmpDir, fileName);
   const finalPath = join(eventsDir, fileName);
 
@@ -411,6 +452,8 @@ export function processHookEvent(
     (typeof payload.thread_id === 'string' && payload.thread_id.trim()) ||
     `passive-${harness}-${createHash('sha256').update(`${ws.checkoutRoot}:${ws.branch ?? 'HEAD'}`).digest('hex').slice(0, 12)}`;
 
+  const transcriptPath = extractTranscriptPath(payload);
+
   if (hookEventName === 'SessionStart') {
     const branchMention = ITEM_MENTION_RE.exec(ws.branch ?? '')?.[1]?.toUpperCase() ?? null;
     const ruleLines = cache?.inlineRules
@@ -446,6 +489,7 @@ export function processHookEvent(
       headSha: ws.headSha,
       projectKey: cache?.projectKey ?? null,
       timestamp,
+      ...(transcriptPath ? { transcriptPath } : {}),
       mentionedItemId: branchMention,
     };
     const spoolFile = cache ? writeSpoolEventAtomic(navHome, spooled, nowMs) : null;
@@ -484,6 +528,7 @@ export function processHookEvent(
       headSha: ws.headSha,
       projectKey: cache?.projectKey ?? null,
       timestamp,
+      ...(transcriptPath ? { transcriptPath } : {}),
       promptExcerpt: stripPromptControlChars(redactCredentials(rawPrompt.trim())).slice(0, 240),
       mentionedItemId,
     };
@@ -501,7 +546,7 @@ export function processHookEvent(
 
   if (hookEventName === 'PostToolUse' || hookEventName === 'PostToolUseFailure') {
     const toolName = typeof payload.tool_name === 'string' ? payload.tool_name.trim() : '';
-    if (!toolName || IGNORED_READONLY_TOOLS.has(toolName)) {
+    if (!toolName || IGNORED_NOISE_TOOLS.has(toolName)) {
       return { stdoutJson: null, spoolFile: null, event: null };
     }
     const toolInput =
@@ -509,11 +554,54 @@ export function processHookEvent(
         ? (payload.tool_input as Record<string, unknown>)
         : {};
 
+    if (READ_PROBE_TOOLS.has(toolName) || SEARCH_PROBE_TOOLS.has(toolName)) {
+      const toolCategory: 'read' | 'search' = READ_PROBE_TOOLS.has(toolName) ? 'read' : 'search';
+      const pathHashes = extractProbePathHashes(toolInput, ws.checkoutRoot);
+      const spooled: SpooledHookEvent = {
+        version: 1,
+        kind: 'tool_probe',
+        harness,
+        sessionId: rawSessionId,
+        checkoutRoot: ws.checkoutRoot,
+        ...(ws.mainRepoRoot !== ws.checkoutRoot ? { mainRepoRoot: ws.mainRepoRoot } : {}),
+        ...(ws.branch ? { branch: ws.branch } : {}),
+        ...(cache?.projectKey ? { projectKey: cache.projectKey } : {}),
+        timestamp,
+        ...(transcriptPath ? { transcriptPath } : {}),
+        toolName,
+        toolCategory,
+        ...(pathHashes.length > 0 ? { pathHashes } : {}),
+        ...(hookEventName === 'PostToolUseFailure' ? { isFailureEvent: true } : {}),
+      };
+      const spoolFile = writeSpoolEventAtomic(navHome, spooled, nowMs);
+      return { stdoutJson: null, spoolFile, event: spooled };
+    }
+
     if (FILE_EDIT_TOOLS.has(toolName)) {
-      if (hookEventName === 'PostToolUseFailure') {
-        return { stdoutJson: null, spoolFile: null, event: null };
-      }
       const filePaths = extractEditedPaths(toolName, toolInput);
+      const pathHashes = filePaths.map((fp) => normalizeRepoRelPathHash(fp, ws.checkoutRoot));
+      if (hookEventName === 'PostToolUseFailure') {
+        const spooled: SpooledHookEvent = {
+          version: 1,
+          kind: 'edit_failure',
+          harness,
+          hookEventName,
+          sessionId: rawSessionId,
+          cwd: rawCwd,
+          checkoutRoot: ws.checkoutRoot,
+          mainRepoRoot: ws.mainRepoRoot,
+          branch: ws.branch,
+          headSha: ws.headSha,
+          projectKey: cache?.projectKey ?? null,
+          timestamp,
+          ...(transcriptPath ? { transcriptPath } : {}),
+          toolName,
+          ...(pathHashes.length > 0 ? { pathHashes } : {}),
+          isFailureEvent: true,
+        };
+        const spoolFile = writeSpoolEventAtomic(navHome, spooled, nowMs);
+        return { stdoutJson: null, spoolFile, event: spooled };
+      }
       const spooled: SpooledHookEvent = {
         version: 1,
         kind: 'file_edit',
@@ -527,6 +615,9 @@ export function processHookEvent(
         headSha: ws.headSha,
         projectKey: cache?.projectKey ?? null,
         timestamp,
+        ...(transcriptPath ? { transcriptPath } : {}),
+        toolName,
+        ...(pathHashes.length > 0 ? { pathHashes } : {}),
         filePaths,
       };
       const spoolFile = writeSpoolEventAtomic(navHome, spooled, nowMs);
@@ -562,6 +653,7 @@ export function processHookEvent(
         headSha: ws.headSha,
         projectKey: cache?.projectKey ?? null,
         timestamp,
+        ...(transcriptPath ? { transcriptPath } : {}),
         command: cmdSummary.command,
         exitCode: cmdSummary.exitCode,
         isFailureEvent: cmdSummary.isFailureEvent,
@@ -592,6 +684,7 @@ export function processHookEvent(
       headSha: ws.headSha,
       projectKey: cache?.projectKey ?? null,
       timestamp,
+      ...(transcriptPath ? { transcriptPath } : {}),
       lastAssistantExcerpt: rawLastMsg
         ? stripPromptControlChars(redactCredentials(rawLastMsg.trim())).slice(0, 360)
         : null,

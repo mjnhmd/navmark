@@ -4,6 +4,7 @@ export {
   REVIEW_REPLAY_MARKERS,
 } from './adapters/claudeCode.js';
 export { codexHistoryAdapter } from './adapters/codex.js';
+export { geminiAntigravityHistoryAdapter } from './adapters/geminiAntigravity.js';
 export {
   HistoryProjectResolver,
   type ResolvedHistoryProject,

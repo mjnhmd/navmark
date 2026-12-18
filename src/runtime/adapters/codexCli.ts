@@ -60,13 +60,14 @@ export function buildCodexCliArgs(
     return args;
   }
 
-  const sandboxMode = req.readOnly ? 'read-only' : 'workspace-write';
+  const sandboxMode = req.readOnly || req.disableTools ? 'read-only' : 'workspace-write';
   const args: string[] = [
     'exec',
     '--cd',
     req.cwd,
     '--sandbox',
     sandboxMode,
+    ...(req.disableTools ? ['--skip-git-repo-check', '--ephemeral'] : []),
     '--output-schema',
     paths.schemaFile,
     '--json',

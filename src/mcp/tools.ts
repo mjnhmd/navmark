@@ -32,6 +32,7 @@ import {
   updateItem,
 } from '../domain/items.js';
 import { readKnowledgeSource, searchKnowledge } from '../domain/knowledge.js';
+import { recordKnowledgeQuery, recordKnowledgeRead } from '../domain/knowledgeMetrics.js';
 import {
   formatTrustedCommandLine,
   getProjectTrustedCommands,
@@ -435,15 +436,17 @@ export async function executeMcpTool(
   const argCwd = typeof rawArgs.cwd === 'string' && rawArgs.cwd.trim() ? resolve(rawArgs.cwd.trim()) : env.defaultCwd;
   const itemHint = typeof rawArgs.itemId === 'string' && rawArgs.itemId.trim() ? rawArgs.itemId.trim() : null;
 
-  if (toolName !== 'navmark_item_claim') {
-    await env.windowManager.touchToolActivity({
-      toolName,
-      cwd: argCwd,
-      itemIdHint: itemHint,
-    });
-  }
+  const activeWin =
+    toolName !== 'navmark_item_claim'
+      ? await env.windowManager.touchToolActivity({
+          toolName,
+          cwd: argCwd,
+          itemIdHint: itemHint,
+        })
+      : env.windowManager.getActiveWindow();
 
   if (toolName === 'navmark_context') {
+    const contextStartedAt = Date.now();
     const query = typeof rawArgs.query === 'string' ? rawArgs.query.trim() : '';
     if (!query || query.length > 2000) {
       throw new ValidationError('query must be a non-empty string up to 2000 characters');
@@ -490,8 +493,14 @@ export async function executeMcpTool(
       workspaceCwd: inferred?.checkoutRoot ?? argCwd,
     };
 
+    let deliveredHandoffSessionId: string | null = null;
     if (detail) {
       const latestHarvest = getLatestItemHarvest(env.db, detail.id);
+      const hasSubstantiveHarvestHandoff = Boolean(
+        latestHarvest &&
+          (latestHarvest.finalChangedFiles.length > 0 || latestHarvest.forensicBrief !== null),
+      );
+      deliveredHandoffSessionId = hasSubstantiveHarvestHandoff ? latestHarvest!.sessionId : null;
       const trusted = projectKey ? getProjectTrustedCommands(env.db, projectKey) : [];
       const currentInputsFp = computeInputsFingerprint({
         title: detail.title,
@@ -534,6 +543,18 @@ export async function executeMcpTool(
           invalidatedReason: v.invalidatedReason ?? null,
           evidence: v.evidence ? redactText(v.evidence) : null,
         })),
+        ...(hasSubstantiveHarvestHandoff && latestHarvest
+          ? {
+              latestSessionHandoff: {
+                sessionId: latestHarvest.sessionId,
+                humanOutcome: latestHarvest.humanOutcome,
+                changedFiles: latestHarvest.finalChangedFiles.slice(0, 10),
+                ...(latestHarvest.forensicBrief?.hypothesis
+                  ? { hypothesis: redactText(latestHarvest.forensicBrief.hypothesis).slice(0, 300) }
+                  : {}),
+              },
+            }
+          : {}),
         runmarkFreshness: staleness,
       };
     }
@@ -584,21 +605,14 @@ export async function executeMcpTool(
       };
     }
 
+    let selectedRuleCueScores: Record<number, number> = {};
     if (sources.has('rules') && projectKey) {
       const selected = selectRulesForRunContext(env.db, {
         projectKey,
         itemId: detail?.id ?? null,
         queryText: query,
       });
-      const activeWin = env.windowManager.getActiveWindow();
-      if (activeWin && selected.inlineRules.length > 0) {
-        recordRuleInjections(env.db, {
-          sessionId: activeWin.sessionId,
-          itemId: detail?.id ?? activeWin.itemId,
-          inlineRules: selected.inlineRules,
-          cueScores: selected.cueScores,
-        });
-      }
+      selectedRuleCueScores = selected.cueScores;
       out.rules = {
         inlineHighMatch: selected.inlineRules.map((r) => ({
           ruleId: r.id,
@@ -637,7 +651,79 @@ export async function executeMcpTool(
       }));
     }
 
-    return truncatePayloadToBudget(out, maxChars).payload;
+    const { payload } = truncatePayloadToBudget(out, maxChars);
+
+    // Post-budget-truncation delivery accounting: record ONLY assets actually delivered to the model
+    const winForLog = activeWin ?? env.windowManager.getActiveWindow();
+    const deliveredHandoffObj =
+      payload.handoff && typeof payload.handoff === 'object' && !Array.isArray(payload.handoff)
+        ? (payload.handoff as { latestSessionHandoff?: { sessionId?: unknown } })
+        : null;
+    if (
+      deliveredHandoffObj?.latestSessionHandoff?.sessionId === deliveredHandoffSessionId &&
+      deliveredHandoffSessionId &&
+      deliveredHandoffSessionId !== winForLog?.sessionId
+    ) {
+      env.windowManager.recordKnowledgeDelivered({
+        handoffSessionIds: [deliveredHandoffSessionId],
+      });
+    }
+    const deliveredKnowledge =
+      payload.knowledge && typeof payload.knowledge === 'object' && !Array.isArray(payload.knowledge)
+        ? (payload.knowledge as {
+            topics?: Array<{ topicId?: unknown }>;
+            chunks?: Array<{ sourceId?: unknown }>;
+          })
+        : null;
+    if (sources.has('knowledge')) {
+      const deliveredTopicIds = (deliveredKnowledge?.topics ?? [])
+        .map((t) => Number(t?.topicId))
+        .filter((id) => Number.isInteger(id) && id > 0);
+      const deliveredSourceIds = (deliveredKnowledge?.chunks ?? [])
+        .map((c) => Number(c?.sourceId))
+        .filter((id) => Number.isInteger(id) && id > 0);
+      try {
+        recordKnowledgeQuery(env.db, {
+          query,
+          projectKey,
+          sessionId: winForLog?.sessionId ?? null,
+          hitCount: deliveredTopicIds.length + deliveredSourceIds.length,
+          topTopicId: deliveredTopicIds[0] ?? null,
+          topSourceId: deliveredSourceIds[0] ?? null,
+          rerank: 'off',
+          actor: 'mcp',
+          durationMs: Date.now() - contextStartedAt,
+        });
+      } catch {
+        // non-fatal metrics failure
+      }
+      if (deliveredTopicIds.length > 0 || deliveredSourceIds.length > 0) {
+        env.windowManager.recordKnowledgeDelivered({
+          topicIds: deliveredTopicIds,
+          sourceIds: deliveredSourceIds,
+        });
+      }
+    }
+
+    const deliveredRules =
+      payload.rules && typeof payload.rules === 'object' && !Array.isArray(payload.rules)
+        ? (payload.rules as { inlineHighMatch?: Array<{ ruleId?: unknown }> })
+        : null;
+    if (winForLog && deliveredRules?.inlineHighMatch?.length) {
+      const deliveredRuleIds = deliveredRules.inlineHighMatch
+        .map((r) => Number(r?.ruleId))
+        .filter((id) => Number.isInteger(id) && id > 0);
+      if (deliveredRuleIds.length > 0) {
+        recordRuleInjections(env.db, {
+          sessionId: winForLog.sessionId,
+          itemId: detail?.id ?? winForLog.itemId,
+          inlineRules: deliveredRuleIds,
+          cueScores: selectedRuleCueScores,
+        });
+      }
+    }
+
+    return payload;
   }
 
   if (toolName === 'navmark_drilldown') {
@@ -686,6 +772,14 @@ export async function executeMcpTool(
       const body = redactText(full.summary ?? '');
       const offset = (page - 1) * maxChars;
       const slice = body.slice(offset, offset + maxChars);
+      const winForTopic = activeWin ?? env.windowManager.getActiveWindow();
+      recordKnowledgeRead(env.db, {
+        kind: 'topic',
+        subjectId: full.id,
+        actor: 'mcp',
+        sessionId: winForTopic?.sessionId ?? null,
+      });
+      env.windowManager.recordKnowledgeDelivered({ topicIds: [full.id] });
       return {
         ref,
         topicId: full.id,
@@ -705,6 +799,14 @@ export async function executeMcpTool(
       }
       const offset = (page - 1) * maxChars;
       const doc = readKnowledgeSource(env.db, sourceId, { offset, maxChars });
+      const winForDoc = activeWin ?? env.windowManager.getActiveWindow();
+      recordKnowledgeRead(env.db, {
+        kind: 'source',
+        subjectId: sourceId,
+        actor: 'mcp',
+        sessionId: winForDoc?.sessionId ?? null,
+      });
+      env.windowManager.recordKnowledgeDelivered({ sourceIds: [sourceId] });
       return {
         ref,
         sourceId,
@@ -719,6 +821,12 @@ export async function executeMcpTool(
     if (ref.startsWith('item:')) {
       const itemId = ref.slice('item:'.length).trim();
       const detail = graphItemDetail(env.db, itemId);
+      const rcIds = detail.rootCauses
+        .map((rc) => rc.id)
+        .filter((id) => Number.isInteger(id) && id > 0);
+      if (rcIds.length > 0) {
+        env.windowManager.recordKnowledgeDelivered({ rootCauseIds: rcIds });
+      }
       return {
         ref: `item:${detail.id}`,
         item: {
@@ -760,6 +868,14 @@ export async function executeMcpTool(
       });
       if (!histRead) {
         throw new NotFoundError(`History session not found: ${harness}:${sessionId}`);
+      }
+      const hasHarvestForSession = Boolean(
+        env.db
+          .prepare('SELECT 1 FROM session_harvest WHERE session_id = ? LIMIT 1')
+          .get(sessionId),
+      );
+      if (hasHarvestForSession) {
+        env.windowManager.recordKnowledgeDelivered({ handoffSessionIds: [sessionId] });
       }
       return {
         ref,

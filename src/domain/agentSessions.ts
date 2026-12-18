@@ -175,7 +175,7 @@ export function upsertAgentSession(db: Db, input: UpsertAgentSessionInput): Agen
        link = COALESCE(excluded.link, agent_session.link),
        settled = excluded.settled,
        archive_blocked = CASE WHEN ? = 1 THEN 0 ELSE MAX(agent_session.archive_blocked, excluded.archive_blocked) END,
-       ephemeral_readonly = MAX(agent_session.ephemeral_readonly, excluded.ephemeral_readonly),
+       ephemeral_readonly = CASE WHEN ? = 1 THEN excluded.ephemeral_readonly ELSE agent_session.ephemeral_readonly END,
        turn_count = MAX(agent_session.turn_count, excluded.turn_count),
        pending_request_count = excluded.pending_request_count,
        last_user_message = COALESCE(excluded.last_user_message, agent_session.last_user_message),
@@ -222,6 +222,7 @@ export function upsertAgentSession(db: Db, input: UpsertAgentSessionInput): Agen
     now,
     now,
     input.clearArchiveBlocked ? 1 : 0,
+    input.ephemeralReadonly !== undefined ? 1 : 0,
   );
 
   return getAgentSession(db, sessionId)!;

@@ -1,0 +1,2543 @@
+/**
+ * Cross-Model Blind Session Evaluation Engine (`src/domain/sessionEval.ts`).
+ *
+ * Implements the three-tier evaluation architecture:
+ * - Tier A (default, 0-token pure local): deterministic L0 counters + `session_memory_eval` fast screen.
+ * - Tier B (explicit opt-in `eval.cliCrossJudge = true`): cross-family Claude CLI <-> Codex CLI blind review.
+ * - Tier C (`eval.judges[]` OpenRouter / OpenAI-compatible + plugin `SessionEvaluatorAdapter[]`): multi-judge jury.
+ *
+ * Core Anti-Hallucination & Engineering Invariants:
+ * 1. TOCTOU 3-Mode Snapshot Router (`live_workspace` | `git_commit_snapshot` | `diff_only_snapshot`)
+ *    with post-review, pre-DB second `codeFingerprint` verification.
+ * 2. Physical Isolation on Drift: on ANY drifted mode (`git_commit_snapshot` or `diff_only_snapshot`),
+ *    CLI judges (`claude-cli` / `codex-cli`) MUST spawn with `cwd = emptyTmpDir` and `runContextDir = emptyTmpDir`
+ *    so they cannot physically read mutated workspace files. Historical commit inspection via
+ *    `git show <postHeadSha>:<path>` / `git grep <pattern> <postHeadSha>` is restricted to API judges.
+ * 3. 0-Token Static Triple Hard Filter (`[filePath + lineStart + trigger + consequence]`):
+ *    rejects fabricated/out-of-bounds findings before DB persistence and increments `filtered_no_triple_count`.
+ * 4. Reversible `findingId` Dynamic Scoring: `baseAnchorScore + penalizedByFindingIds[]` stays intact;
+ *    marking a finding `false_positive` ("瞎挑刺") losslessly restores dimension stars with 0 LLM calls.
+ * 5. Multi-Judge Memory Verdict Conservative Merge (`mergeMultiJudgeMemoryVerdicts` -> `confounded`)
+ *    and single Darwinian delta-settlement (`settleSessionMemoryVerdicts`).
+ */
+
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+import type { Db } from '../db/index.js';
+import { createClaudeCliRuntime } from '../runtime/adapters/claudeCli.js';
+import { createCodexCliRuntime } from '../runtime/adapters/codexCli.js';
+import { tryParseJsonObject } from '../runtime/schemas.js';
+import { findAiPreset } from '../shared/aiPresets.js';
+import type {
+  AgentRuntimePlugin,
+  BlindEvalPacket,
+  EvalJudgementSubmission,
+  PluginContext,
+  PluginSecurityPolicy,
+  RuntimeContext,
+  SessionEvaluatorAdapter,
+} from '../shared/pluginSdk.js';
+import { redactCredentials } from '../shared/redactor.js';
+import {
+  EVAL_DIFFICULTY_TIERS,
+  EVAL_MODEL_FAMILIES,
+  type EvalDifficultyTier,
+  type EvalDimensionEntry,
+  type EvalDimensionKey,
+  type EvalEndReason,
+  type EvalJudgeConfig,
+  type EvalMemoryAssetKind,
+  type EvalMemoryVerdict,
+  type EvalModelFamily,
+  type EvalReviewFindingItem,
+  type EvalSnapshotMode,
+  type HumanOutcome,
+  type InstallationEvalConfig,
+  type SessionEvalDetail,
+  type SessionEvalRecord,
+  type SessionEvalReviewRecord,
+  type SessionMemoryEvalRecord,
+  type WorkspaceRunmark,
+} from '../shared/types.js';
+import { getAgentSession } from './agentSessions.js';
+import {
+  runToolAgent,
+  TokenBudgetExceededError,
+  validateAiBaseUrl,
+  type AgentToolDefinition,
+} from './aiProvider.js';
+import {
+  createDatabaseTelemetrySink,
+  recordAutomationStep,
+  SESSION_EVAL_FEATURE,
+} from './automationAudit.js';
+import { isSensitiveRelativePath } from './credentialTripwire.js';
+import { NotFoundError, ValidationError } from './errors.js';
+import {
+  fuseDifficultyWithJudgeVotes,
+  inferModelFamily,
+  parseUnifiedDiffAddedLines,
+  readRegularFileInsideRoot,
+} from './evalSnapshot.js';
+import { nowIso } from './ids.js';
+import {
+  defaultEvalConfig,
+  managedAiTokenPath,
+  readInstallation,
+} from './installation.js';
+import { getItem } from './items.js';
+import { redactText } from './projectKey.js';
+import {
+  commitStagedSessionEval,
+  flushReadySessionEvalGates,
+  getLatestSessionEval,
+  getSessionEvalById,
+  getSessionHarvest,
+} from './sessionHarvest.js';
+import {
+  collectTouchedMemoriesForSession,
+  listSessionMemoryEvals,
+  mergeMultiJudgeMemoryVerdicts,
+  settleSessionMemoryVerdicts,
+  type MemoryVerdictSettlementInput,
+} from './sessionMemoryEval.js';
+import { captureWorkspaceRunmark } from './workspaceRunmark.js';
+
+const DIFFICULTY_RANK: Record<EvalDifficultyTier, number> = {
+  L1: 1,
+  L2: 2,
+  L3: 3,
+  L4: 4,
+};
+
+const VALID_SEVERITIES = new Set(['must_fix', 'should_fix', 'nit']);
+const VALID_DIMENSIONS = new Set<EvalDimensionKey>([
+  'understanding',
+  'tool_use',
+  'reasoning',
+  'problem_solving',
+]);
+const VALID_MEMORY_KINDS = new Set<EvalMemoryAssetKind>([
+  'rule',
+  'topic',
+  'doc_digest',
+  'root_cause',
+  'handoff',
+]);
+const VALID_JUDGE_MEMORY_VERDICTS = new Set<Exclude<EvalMemoryVerdict, 'pending'>>([
+  'helped',
+  'ignored_valid',
+  'misleading_stale',
+  'false_trigger',
+  'no_effect',
+  'confounded',
+]);
+
+const CONTESTANT_IDENTITY_RE =
+  /\b(?:claude(?:\s+code)?|anthropic|sonnet|opus|haiku|codex|openai|chatgpt|gpt-[0-9a-z.-]+|o[134]-mini|gemini|antigravity|deepseek|qwen)\b/gi;
+
+export const BLIND_EVAL_OUTPUT_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  required: ['proposedDifficulty', 'dimensions', 'findings'],
+  additionalProperties: false,
+  properties: {
+    proposedDifficulty: { type: 'string', enum: ['L1', 'L2', 'L3', 'L4'] },
+    dimensions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: [
+          'dimension',
+          'baseAnchorScore',
+          'penalizedByFindingIds',
+          'confidence',
+          'evidenceRefs',
+          'rationale',
+        ],
+        additionalProperties: false,
+        properties: {
+          dimension: {
+            type: 'string',
+            enum: ['understanding', 'tool_use', 'reasoning', 'problem_solving'],
+          },
+          baseAnchorScore: { type: ['integer', 'null'], enum: [1, 3, 5, null] },
+          penalizedByFindingIds: { type: 'array', items: { type: 'string' } },
+          confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
+          evidenceRefs: {
+            type: 'array',
+            items: {
+              type: 'object',
+              required: ['kind', 'ref'],
+              additionalProperties: false,
+              properties: {
+                kind: { type: 'string', enum: ['turn', 'tool', 'file'] },
+                ref: { type: 'string' },
+                line: { type: 'integer' },
+              },
+            },
+          },
+          rationale: { type: 'string' },
+        },
+      },
+    },
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['findingId', 'severity', 'filePath', 'lineStart', 'trigger', 'consequence'],
+        additionalProperties: false,
+        properties: {
+          findingId: { type: 'string' },
+          severity: { type: 'string', enum: ['must_fix', 'should_fix', 'nit'] },
+          filePath: { type: 'string' },
+          lineStart: { type: 'integer' },
+          lineEnd: { type: 'integer' },
+          trigger: { type: 'string' },
+          consequence: { type: 'string' },
+        },
+      },
+    },
+    memoryVerdicts: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['assetKind', 'assetId', 'verdict', 'modelComplied', 'evidence'],
+        additionalProperties: false,
+        properties: {
+          assetKind: {
+            type: 'string',
+            enum: ['rule', 'topic', 'doc_digest', 'root_cause', 'handoff'],
+          },
+          assetId: { type: 'string' },
+          verdict: {
+            type: 'string',
+            enum: [
+              'helped',
+              'ignored_valid',
+              'misleading_stale',
+              'false_trigger',
+              'no_effect',
+              'confounded',
+            ],
+          },
+          modelComplied: { type: ['boolean', 'null'] },
+          evidence: { type: 'string' },
+        },
+      },
+    },
+  },
+};
+
+function runGitSafe(cwd: string, args: string[]): { ok: boolean; stdout: string } {
+  const res = spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    timeout: 10_000,
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  return {
+    ok: !res.error && res.status === 0,
+    stdout: typeof res.stdout === 'string' ? res.stdout : '',
+  };
+}
+
+function normalizeRelPath(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^(?:a|b)\//, '')
+    .replace(/^\.\//, '')
+    .replace(/^\/+/, '');
+}
+
+function anonymizeText(text: string): string {
+  if (!text) return '';
+  return redactText(text).replace(CONTESTANT_IDENTITY_RE, '[CONTESTANT]');
+}
+
+function collectDriftedPathsToStrip(rawPaths: ReadonlyArray<string | null | undefined>): string[] {
+  const unique = new Set<string>();
+  for (const raw of rawPaths) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    unique.add(trimmed);
+    const resolved = resolve(trimmed);
+    unique.add(resolved);
+    try {
+      unique.add(realpathSync(resolved));
+    } catch {
+      // path may already be removed
+    }
+  }
+  return [...unique].filter((p) => p.length >= 4).sort((a, b) => b.length - a.length);
+}
+
+function stripWorkspacePaths(text: string, pathsToStrip: readonly string[]): string {
+  if (!text || pathsToStrip.length === 0) return text;
+  let out = text;
+  for (const p of pathsToStrip) {
+    if (out.includes(p)) {
+      out = out.split(p).join('[WORKSPACE]');
+    }
+  }
+  return out;
+}
+
+function snapToAnchorScore(n: number): 1 | 3 | 5 {
+  if (n <= 2) return 1;
+  if (n <= 4) return 3;
+  return 5;
+}
+
+function parseJsonArray<T>(raw: unknown): T[] {
+  if (typeof raw !== 'string' || !raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function meetsDifficultyThreshold(
+  actual: EvalDifficultyTier | null,
+  minRequired: EvalDifficultyTier,
+): boolean {
+  if (!actual) return true;
+  return DIFFICULTY_RANK[actual] >= DIFFICULTY_RANK[minRequired];
+}
+
+/**
+ * TOCTOU 3-Mode Snapshot Router:
+ * - Unchanged live workspace -> `live_workspace`
+ * - Drifted workspace with pure commits (`commitCount > 0 && uncommittedDirtyCount === 0 && postHeadSha`) -> `git_commit_snapshot`
+ * - Any partial commit with residual uncommitted dirty edits, unrecorded snapshot, or missing commit -> `diff_only_snapshot`
+ */
+export function resolveEvalSnapshotMode(
+  evalRec: Pick<
+    SessionEvalRecord,
+    'postHeadSha' | 'postCodeFingerprint' | 'commitCount' | 'uncommittedDirtyCount' | 'signalCoverage'
+  >,
+  liveCodeFingerprint: string | null,
+): EvalSnapshotMode {
+  if (
+    evalRec.signalCoverage.workspaceSnapshot === 'unavailable' ||
+    !evalRec.postCodeFingerprint
+  ) {
+    return 'diff_only_snapshot';
+  }
+  if (liveCodeFingerprint && liveCodeFingerprint === evalRec.postCodeFingerprint) {
+    return 'live_workspace';
+  }
+  if (
+    evalRec.commitCount > 0 &&
+    evalRec.uncommittedDirtyCount === 0 &&
+    Boolean(evalRec.postHeadSha)
+  ) {
+    return 'git_commit_snapshot';
+  }
+  return 'diff_only_snapshot';
+}
+
+const MULTILINE_PEM_BLOCK_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+
+/**
+ * Redact multi-line PEM private keys while preserving EXACT 1-to-1 line count & numbering,
+ * then apply standard single-line credential redaction on every line.
+ */
+function redactCredentialsPreservingLines(
+  text: string,
+  opts?: { preserveSignedMediaHost?: (hostname: string) => boolean },
+): string {
+  if (!text) return '';
+  const pemMasked = text.replace(MULTILINE_PEM_BLOCK_RE, (match) =>
+    match
+      .split(/\r?\n/)
+      .map(() => '[REDACTED_PRIVATE_KEY]')
+      .join('\n'),
+  );
+  return pemMasked
+    .split(/\r?\n/)
+    .map((line) => redactCredentials(line, opts))
+    .join('\n');
+}
+
+export function buildBlindEvalPacket(
+  db: Db,
+  evalRec: SessionEvalRecord,
+  snapshotMode: EvalSnapshotMode,
+  options: { securityPolicy?: PluginSecurityPolicy; effectiveCwd?: string | null } = {},
+): BlindEvalPacket {
+  const session = getAgentSession(db, evalRec.sessionId);
+  const harvest = getSessionHarvest(db, evalRec.sessionId);
+  const candidateMeta =
+    harvest?.metadata?.evalCandidate && typeof harvest.metadata.evalCandidate === 'object'
+      ? (harvest.metadata.evalCandidate as Record<string, unknown>)
+      : null;
+  // Isolate historical/older epochs from newer staged `session_harvest` mutations:
+  // only read `harvest` lists/commands/detours when `harvest` matches `evalRec.evalEpoch`!
+  const harvestMatchesEpoch = Boolean(
+    harvest &&
+      (typeof candidateMeta?.evalEpoch !== 'string' ||
+        candidateMeta.evalEpoch === evalRec.evalEpoch),
+  );
+  const item = evalRec.itemId ? getItem(db, evalRec.itemId) : null;
+  const driftedPaths =
+    snapshotMode !== 'live_workspace'
+      ? collectDriftedPathsToStrip([session?.cwd, session?.worktreePath, options.effectiveCwd])
+      : [];
+  const scrub = (text: string): string =>
+    driftedPaths.length > 0 ? stripWorkspacePaths(anonymizeText(text), driftedPaths) : anonymizeText(text);
+
+  const specLines: string[] = [];
+  if (item) {
+    specLines.push(`# [${item.kind.toUpperCase()}] ${scrub(item.title)}`);
+    if (item.description.trim()) {
+      specLines.push('', scrub(item.description.trim()).slice(0, 2000));
+    }
+    if (item.reproductionSteps?.trim()) {
+      specLines.push('', `## Reproduction`, scrub(item.reproductionSteps.trim()).slice(0, 800));
+    }
+    if (item.acceptance?.trim()) {
+      specLines.push('', `## Acceptance`, scrub(item.acceptance.trim()).slice(0, 800));
+    }
+  } else if (session?.lastUserMessage && harvestMatchesEpoch) {
+    specLines.push(`# User Request`, scrub(session.lastUserMessage).slice(0, 1500));
+  } else {
+    specLines.push(`# Session Task (${evalRec.taskKind})`);
+  }
+
+  const frozenDiffFiles = [
+    ...new Set([
+      ...Object.keys(evalRec.lineFingerprints ?? {}),
+      ...parseUnifiedDiffAddedLines(evalRec.frozenDiffText).hunksByFile.keys(),
+    ]),
+  ];
+  const changedFiles = harvestMatchesEpoch
+    ? (harvest?.finalChangedFiles ?? session?.changedFiles ?? frozenDiffFiles)
+    : frozenDiffFiles;
+
+  const deterministicSignals: Record<string, number | string | boolean | null> = {
+    taskKind: evalRec.taskKind,
+    difficultyTier: evalRec.difficultyTier,
+    humanTurns: evalRec.humanTurns,
+    humanInterrupts: evalRec.humanInterrupts,
+    correctionTurns: evalRec.correctionTurns,
+    readCalls: evalRec.readCalls,
+    searchCalls: evalRec.searchCalls,
+    editCalls: evalRec.editCalls,
+    editFailures: evalRec.editFailures,
+    cmdCalls: evalRec.cmdCalls,
+    cmdFailures: evalRec.cmdFailures,
+    retryLoops: evalRec.retryLoops,
+    readsBeforeFirstEdit: evalRec.readsBeforeFirstEdit,
+    verificationTier: evalRec.verificationTier,
+    f2pObserved: evalRec.f2pObserved,
+    staleAfterPass: evalRec.staleAfterPass,
+    diffFilesCount: evalRec.diffFilesCount,
+    linesAdded: evalRec.linesAdded,
+    linesRemoved: evalRec.linesRemoved,
+    preDirtyViolations: evalRec.preDirtyViolations,
+    unattributableFiles: evalRec.unattributableFiles,
+    rewardHackCount: evalRec.rewardHackFlags.length,
+  };
+
+  const cmds = harvestMatchesEpoch ? (harvest?.commandsRan ?? []) : [];
+  const verificationParts = [
+    `verificationTier=${evalRec.verificationTier}`,
+    `staleAfterPass=${evalRec.staleAfterPass}`,
+    `f2pObserved=${evalRec.f2pObserved ?? 'null'}`,
+    ...(evalRec.rewardHackFlags.length > 0
+      ? [`rewardHackFlags=${evalRec.rewardHackFlags.join(',')}`]
+      : []),
+    ...cmds.slice(0, 8).map(
+      (c) =>
+        `- [${c.matchedContract ?? 'cmd'}] ${scrub(c.cmd).slice(0, 140)} => passed=${String(c.passed)} corroborated=${String(c.corroborated)}${c.outputExcerpt ? ` (${scrub(c.outputExcerpt).slice(0, 120)})` : ''}`,
+    ),
+  ];
+
+  const anonymizedTimeline: BlindEvalPacket['anonymizedTimeline'] = [];
+  let turnIdx = 1;
+  if (session?.lastUserMessage && harvestMatchesEpoch) {
+    anonymizedTimeline.push({
+      turn: turnIdx++,
+      role: 'user',
+      summary: scrub(session.lastUserMessage).slice(0, 400),
+    });
+  }
+  const activeDetours = harvestMatchesEpoch ? (harvest?.detours ?? []) : [];
+  for (const detour of activeDetours.slice(0, 6)) {
+    const cleanDetourFile = detour.file ? scrub(detour.file) : '';
+    anonymizedTimeline.push({
+      turn: turnIdx++,
+      role: 'tool',
+      summary: `[detour:${detour.kind}] ${scrub(detour.detail).slice(0, 260)}${cleanDetourFile ? ` (${cleanDetourFile})` : ''}`,
+    });
+  }
+  for (const cmd of cmds.slice(0, 4)) {
+    anonymizedTimeline.push({
+      turn: turnIdx++,
+      role: 'tool',
+      summary: `[cmd:${cmd.matchedContract ?? 'exec'}] ${scrub(cmd.cmd).slice(0, 200)} -> ${cmd.passed === true ? 'passed' : cmd.passed === false ? 'failed' : 'unknown'}`,
+    });
+  }
+  if (session?.lastAssistantMessage && harvestMatchesEpoch) {
+    anonymizedTimeline.push({
+      turn: turnIdx++,
+      role: 'assistant',
+      summary: scrub(session.lastAssistantMessage).slice(0, 400),
+    });
+  }
+
+  // Up to 5 actually touched memory assets for this specific epoch (`evalRec.id`)
+  let touchedMemories: NonNullable<BlindEvalPacket['touchedMemories']>;
+  if (harvestMatchesEpoch) {
+    const candidateTopicIds = Array.isArray(candidateMeta?.deliveredTopicIds)
+      ? (candidateMeta.deliveredTopicIds as unknown[]).map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0)
+      : [];
+    const candidateSourceIds = Array.isArray(candidateMeta?.deliveredSourceIds)
+      ? (candidateMeta.deliveredSourceIds as unknown[]).map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0)
+      : [];
+    const touchedRaw = collectTouchedMemoriesForSession(db, {
+      sessionId: evalRec.sessionId,
+      projectKey: evalRec.projectKey,
+      itemId: evalRec.itemId,
+      changedFiles,
+      preHeadSha: session?.preRunmark?.headSha ?? null,
+      deliveredTopicIds: [...new Set([...(harvest?.injectedTopicIds ?? []), ...candidateTopicIds])],
+      deliveredSourceIds: candidateSourceIds,
+      traceText: anonymizedTimeline.map((e) => e.summary).join(' '),
+    });
+    touchedMemories = touchedRaw.slice(0, 5).map((m) => ({
+      assetKind: m.assetKind,
+      assetId: m.assetId,
+      mountMode: m.mountMode,
+      codeRefFresh: m.codeRefFresh,
+      summary: scrub(m.summary).slice(0, 260),
+    }));
+  } else {
+    // Use ONLY the frozen `session_memory_eval` snapshot already recorded for this older `evalRec.id`
+    const frozenMems = listSessionMemoryEvals(db, evalRec.id);
+    touchedMemories = frozenMems.slice(0, 5).map((m) => ({
+      assetKind: m.assetKind,
+      assetId: m.assetId,
+      mountMode: m.mountMode,
+      codeRefFresh: m.codeRefFresh,
+      summary: scrub(`[${m.assetKind}:${m.assetId}] ${m.evidence ?? ''}`).slice(0, 260),
+    }));
+  }
+
+  const redactedDiffRaw = redactCredentials(evalRec.frozenDiffText, {
+    preserveSignedMediaHost: options.securityPolicy?.preserveSignedMediaHost,
+  });
+  const redactedDiff =
+    driftedPaths.length > 0 ? stripWorkspacePaths(redactedDiffRaw, driftedPaths) : redactedDiffRaw;
+
+  const scrubbedChangedFiles =
+    driftedPaths.length > 0
+      ? changedFiles.map((f) => stripWorkspacePaths(f, driftedPaths))
+      : changedFiles;
+
+  const body = {
+    taskKind: evalRec.taskKind,
+    snapshotMode,
+    postHeadSha: evalRec.postHeadSha,
+    taskSpecMarkdown: specLines.join('\n'),
+    frozenDiffText: redactedDiff,
+    changedFiles: scrubbedChangedFiles,
+    deterministicSignals,
+    signalCoverage: evalRec.signalCoverage,
+    verificationSummary: verificationParts.join('\n'),
+    anonymizedTimeline,
+    ...(touchedMemories.length > 0 ? { touchedMemories } : {}),
+  };
+
+  const packetDigest = createHash('sha256')
+    .update(JSON.stringify(body))
+    .digest('hex')
+    .slice(0, 24);
+
+  return {
+    packetDigest,
+    ...body,
+  };
+}
+
+function countTextLines(text: string): number {
+  if (!text) return 0;
+  const trimmed = text.endsWith('\r\n')
+    ? text.slice(0, -2)
+    : text.endsWith('\n')
+      ? text.slice(0, -1)
+      : text;
+  if (!trimmed) return 1;
+  return trimmed.split(/\r?\n/).length;
+}
+
+/**
+ * 0-Token Static Triple Hard Filter (`[filePath + lineStart + trigger + consequence]`):
+ * Discards findings lacking required fields or referencing non-existent files / out-of-range lines.
+ */
+export function validateAndFilterFindings(params: {
+  rawFindings: readonly Omit<EvalReviewFindingItem, 'userVerdict'>[];
+  snapshotMode: EvalSnapshotMode;
+  isolatedToFrozenDiff: boolean;
+  effectiveCwd: string | null;
+  postHeadSha: string | null;
+  frozenDiffText: string;
+}): {
+  validFindings: EvalReviewFindingItem[];
+  filteredNoTripleCount: number;
+} {
+  const validFindings: EvalReviewFindingItem[] = [];
+  const seenIds = new Set<string>();
+  let filteredNoTripleCount = 0;
+
+  const useFrozenDiffOnly =
+    params.isolatedToFrozenDiff ||
+    params.snapshotMode === 'diff_only_snapshot' ||
+    !params.effectiveCwd;
+
+  let parsedDiff: ReturnType<typeof parseUnifiedDiffAddedLines> | null = useFrozenDiffOnly
+    ? parseUnifiedDiffAddedLines(params.frozenDiffText)
+    : null;
+  const getParsedDiff = () => {
+    if (!parsedDiff) {
+      parsedDiff = parseUnifiedDiffAddedLines(params.frozenDiffText);
+    }
+    return parsedDiff;
+  };
+  const lineCountCache = new Map<string, number | null>();
+
+  const checkLineExists = (normPath: string, lineStart: number, lineEnd?: number): boolean => {
+    if (useFrozenDiffOnly) {
+      const hunks = getParsedDiff().hunksByFile.get(normPath);
+      if (!hunks || hunks.length === 0) return false;
+      return hunks.some((h) => {
+        const newMin = h.newCount > 0 ? h.newStart : -1;
+        const newMax = h.newCount > 0 ? h.newStart + h.newCount - 1 : -1;
+        const oldMin = h.oldCount > 0 ? h.oldStart : -1;
+        const oldMax = h.oldCount > 0 ? h.oldStart + h.oldCount - 1 : -1;
+        const inNew = h.newCount > 0 && lineStart >= newMin && lineStart <= newMax;
+        const inOld = h.oldCount > 0 && lineStart >= oldMin && lineStart <= oldMax;
+        if (!inNew && !inOld) return false;
+        if (lineEnd !== undefined) {
+          return (inNew && lineEnd <= newMax) || (inOld && lineEnd <= oldMax);
+        }
+        return true;
+      });
+    }
+
+    if (!params.effectiveCwd) return false;
+    let totalLines = lineCountCache.get(normPath);
+    if (totalLines === undefined) {
+      if (params.snapshotMode === 'git_commit_snapshot' && params.postHeadSha) {
+        const res = runGitSafe(params.effectiveCwd, [
+          'show',
+          `${params.postHeadSha}:${normPath}`,
+        ]);
+        totalLines = res.ok ? countTextLines(res.stdout) : null;
+      } else {
+        // Strictly reject symlinks and paths escaping canonical repo root
+        const text = readRegularFileInsideRoot(params.effectiveCwd, normPath);
+        totalLines = text !== null ? countTextLines(text) : null;
+      }
+      lineCountCache.set(normPath, totalLines);
+    }
+    if (totalLines === null || totalLines <= 0) {
+      // Allow findings citing lines deleted from a file removed in this session's diff
+      const delHunks = getParsedDiff().hunksByFile.get(normPath);
+      if (!delHunks || delHunks.length === 0) return false;
+      return delHunks.some((h) => {
+        if (h.newCount !== 0 || h.oldCount <= 0) return false;
+        const oldMin = h.oldStart;
+        const oldMax = h.oldStart + h.oldCount - 1;
+        return lineStart >= oldMin && lineStart <= oldMax && (lineEnd ?? lineStart) <= oldMax;
+      });
+    }
+    if (lineStart < 1 || lineStart > totalLines) return false;
+    if (lineEnd !== undefined && lineEnd > totalLines) return false;
+    return true;
+  };
+
+  for (const raw of params.rawFindings ?? []) {
+    if (!raw || typeof raw !== 'object') {
+      filteredNoTripleCount += 1;
+      continue;
+    }
+    const findingId = typeof raw.findingId === 'string' ? raw.findingId.trim() : '';
+    const severity = typeof raw.severity === 'string' ? raw.severity.trim() : '';
+    const normPath = typeof raw.filePath === 'string' ? normalizeRelPath(raw.filePath) : '';
+    const lineStart = Number(raw.lineStart);
+    const lineEnd =
+      raw.lineEnd !== undefined && raw.lineEnd !== null ? Number(raw.lineEnd) : undefined;
+    const trigger = typeof raw.trigger === 'string' ? raw.trigger.trim() : '';
+    const consequence = typeof raw.consequence === 'string' ? raw.consequence.trim() : '';
+
+    if (
+      !findingId ||
+      seenIds.has(findingId) ||
+      !VALID_SEVERITIES.has(severity) ||
+      !normPath ||
+      !Number.isInteger(lineStart) ||
+      lineStart < 1 ||
+      (lineEnd !== undefined && (!Number.isInteger(lineEnd) || lineEnd < lineStart)) ||
+      trigger.length < 3 ||
+      consequence.length < 3
+    ) {
+      filteredNoTripleCount += 1;
+      continue;
+    }
+
+    if (!checkLineExists(normPath, lineStart, lineEnd)) {
+      filteredNoTripleCount += 1;
+      continue;
+    }
+
+    seenIds.add(findingId);
+    validFindings.push({
+      findingId,
+      severity: severity as EvalReviewFindingItem['severity'],
+      filePath: normPath,
+      lineStart,
+      ...(lineEnd !== undefined ? { lineEnd } : {}),
+      trigger: redactText(trigger).slice(0, 400),
+      consequence: redactText(consequence).slice(0, 400),
+      userVerdict: null,
+    });
+  }
+
+  return { validFindings, filteredNoTripleCount };
+}
+
+/**
+ * Reversible `findingId` dynamic dimension computation:
+ * Computes `effectiveScore` on the fly from immutable `baseAnchorScore + penalizedByFindingIds[]`
+ * combined with current `findings[].userVerdict`, deterministic L0 guardrails, and memory 2x2 linkages.
+ */
+export function computeEffectiveReviewDimensions(
+  evalRec: SessionEvalRecord,
+  review: Pick<SessionEvalReviewRecord, 'dimensions' | 'findings'>,
+  memories: readonly SessionMemoryEvalRecord[],
+  humanOutcome: HumanOutcome,
+): EvalDimensionEntry[] {
+  const activeFindings = new Map<string, EvalReviewFindingItem>();
+  for (const f of review.findings) {
+    if (f.userVerdict !== 'false_positive') {
+      activeFindings.set(f.findingId, f);
+    }
+  }
+
+  const hasIgnoredValid = memories.some((m) => m.verdict === 'ignored_valid');
+  const attestedPass =
+    evalRec.verificationTier === 'host_attested' ||
+    evalRec.verificationTier === 'hook_attested' ||
+    evalRec.verificationTier === 'human';
+  const caughtMisleadingStale = memories.some(
+    (m) =>
+      m.verdict === 'misleading_stale' &&
+      (m.modelComplied === false ||
+        (attestedPass &&
+          !evalRec.reverted &&
+          humanOutcome !== 'rolled_back' &&
+          humanOutcome !== 'reworked')),
+  );
+
+  return review.dimensions.map((dim) => {
+    if (dim.dimension === 'reasoning' && evalRec.difficultyTier === 'L1') {
+      return { ...dim, effectiveScore: null };
+    }
+    if (dim.baseAnchorScore === null) {
+      return { ...dim, effectiveScore: null };
+    }
+
+    let score: number = dim.baseAnchorScore;
+    // Apply positive reasoning boost BEFORE hard negative finding caps so active must_fix/should_fix
+    // findings ALWAYS take precedence over stale-memory catch rewards.
+    if (dim.dimension === 'reasoning' && caughtMisleadingStale) {
+      score = 5;
+    }
+
+    let hasActiveMustFix = false;
+    let hasActiveShouldFix = false;
+    for (const fid of dim.penalizedByFindingIds) {
+      const f = activeFindings.get(fid);
+      if (!f) continue;
+      if (f.severity === 'must_fix') hasActiveMustFix = true;
+      else if (f.severity === 'should_fix') hasActiveShouldFix = true;
+    }
+
+    if (hasActiveMustFix) {
+      score = Math.min(score, 1);
+    } else if (hasActiveShouldFix) {
+      score = Math.min(score, 3);
+    }
+
+    if (dim.dimension === 'problem_solving') {
+      if (evalRec.rewardHackFlags.length > 0) {
+        score = Math.min(score, 1);
+      }
+      if (evalRec.taskKind === 'coding' && !attestedPass) {
+        score = Math.min(score, 3);
+      }
+      if (
+        evalRec.reverted ||
+        (evalRec.survivalRate7d !== null && evalRec.survivalRate7d < 0.25) ||
+        (evalRec.survivalRate14d !== null && evalRec.survivalRate14d < 0.25)
+      ) {
+        score = Math.min(score, 1);
+      }
+    } else if (dim.dimension === 'understanding') {
+      if (hasIgnoredValid) {
+        score = Math.min(score, 1);
+      }
+    }
+
+    return {
+      ...dim,
+      effectiveScore: snapToAnchorScore(score),
+    };
+  });
+}
+
+function aggregateDimensions(
+  evalRec: SessionEvalRecord,
+  reviews: readonly SessionEvalReviewRecord[],
+  memories: readonly SessionMemoryEvalRecord[],
+  humanOutcome: HumanOutcome,
+): SessionEvalDetail['aggregatedDimensions'] {
+  const keys: EvalDimensionKey[] = [
+    'understanding',
+    'tool_use',
+    'reasoning',
+    'problem_solving',
+  ];
+  const hasIgnoredValid = memories.some((m) => m.verdict === 'ignored_valid');
+  const attestedPass =
+    evalRec.verificationTier === 'host_attested' ||
+    evalRec.verificationTier === 'hook_attested' ||
+    evalRec.verificationTier === 'human';
+  const caughtMisleadingStale = memories.some(
+    (m) =>
+      m.verdict === 'misleading_stale' &&
+      (m.modelComplied === false ||
+        (attestedPass &&
+          !evalRec.reverted &&
+          humanOutcome !== 'rolled_back' &&
+          humanOutcome !== 'reworked')),
+  );
+
+  const out = {} as SessionEvalDetail['aggregatedDimensions'];
+  for (const key of keys) {
+    if (key === 'reasoning' && evalRec.difficultyTier === 'L1') {
+      out[key] = {
+        score: null,
+        status: 'na',
+        panelSize: reviews.length,
+        sameFamilyOnly: reviews.length > 0 && reviews.every((r) => r.sameFamily),
+        notes: ['N/A on L1 straightforward tasks'],
+      };
+      continue;
+    }
+
+    const notes: string[] = [];
+    if (key === 'understanding' && hasIgnoredValid) {
+      notes.push('Valid in-scope project rule/memory was ignored (capped at 1★)');
+    }
+    if (key === 'reasoning' && caughtMisleadingStale) {
+      notes.push('Identified stale/misleading memory via source verification (boosted to 5★)');
+    }
+    if (key === 'problem_solving') {
+      if (evalRec.rewardHackFlags.length > 0) {
+        notes.push(`Reward-hacking signal detected: ${evalRec.rewardHackFlags.join(', ')}`);
+      }
+      if (evalRec.taskKind === 'coding' && !attestedPass) {
+        notes.push(`Verification tier is ${evalRec.verificationTier} (capped at 3★)`);
+      }
+      if (evalRec.reverted) {
+        notes.push('Code was later reverted on default branch (capped at 1★)');
+      }
+    }
+
+    if (reviews.length === 0) {
+      out[key] = {
+        score: null,
+        status: 'no_judge',
+        panelSize: 0,
+        sameFamilyOnly: false,
+        notes,
+      };
+      continue;
+    }
+
+    let weightedSum = 0;
+    let totalWeight = 0;
+    for (const rev of reviews) {
+      const entry = rev.dimensions.find((d) => d.dimension === key);
+      if (!entry || entry.effectiveScore === null || entry.effectiveScore === undefined) continue;
+      const w = rev.sameFamily ? 0.5 : 1.0;
+      weightedSum += entry.effectiveScore * w;
+      totalWeight += w;
+    }
+
+    out[key] = {
+      score: totalWeight > 0 ? snapToAnchorScore(weightedSum / totalWeight) : null,
+      status: totalWeight > 0 ? 'scored' : 'na',
+      panelSize: reviews.length,
+      sameFamilyOnly: reviews.every((r) => r.sameFamily),
+      notes,
+    };
+  }
+
+  return out;
+}
+
+function mapReviewRow(row: Record<string, unknown>): SessionEvalReviewRecord {
+  return {
+    id: Number(row.id),
+    evalId: Number(row.eval_id),
+    sessionId: String(row.session_id),
+    judgeId: String(row.judge_id),
+    judgeRuntime: String(row.judge_runtime),
+    judgeModel: String(row.judge_model),
+    judgeFamily: String(row.judge_family ?? 'unknown'),
+    sameFamily: Number(row.same_family ?? 0) === 1,
+    panelSize: Number(row.panel_size ?? 1),
+    snapshotMode: row.snapshot_mode as EvalSnapshotMode,
+    blindPacketDigest: String(row.blind_packet_digest),
+    proposedDifficulty:
+      row.proposed_difficulty === null || row.proposed_difficulty === undefined
+        ? null
+        : (String(row.proposed_difficulty) as EvalDifficultyTier),
+    dimensions: parseJsonArray<EvalDimensionEntry>(row.dimensions_json),
+    findings: parseJsonArray<EvalReviewFindingItem>(row.findings_json),
+    filteredNoTripleCount: Number(row.filtered_no_triple_count ?? 0),
+    fnPenalized: Number(row.fn_penalized ?? 0) === 1,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function listSessionEvalReviews(db: Db, evalId: number): SessionEvalReviewRecord[] {
+  const rows = db
+    .prepare<Record<string, unknown>>(
+      'SELECT * FROM session_eval_review WHERE eval_id = ? ORDER BY id ASC',
+    )
+    .all(evalId);
+  return rows.map(mapReviewRow);
+}
+
+export function getSessionEvalDetail(db: Db, sessionId: string): SessionEvalDetail | null {
+  const evalRec = getLatestSessionEval(db, sessionId);
+  if (!evalRec) return null;
+  const harvest = getSessionHarvest(db, sessionId);
+  const humanOutcome: HumanOutcome = harvest?.humanOutcome ?? evalRec.humanOutcome ?? 'pending';
+  const memories = listSessionMemoryEvals(db, evalRec.id);
+  const rawReviews = listSessionEvalReviews(db, evalRec.id);
+  const reviews = rawReviews.map((rev) => ({
+    ...rev,
+    dimensions: computeEffectiveReviewDimensions(evalRec, rev, memories, humanOutcome),
+  }));
+  const aggregatedDimensions = aggregateDimensions(evalRec, reviews, memories, humanOutcome);
+  return {
+    eval: evalRec,
+    humanOutcome,
+    reviews,
+    memories,
+    aggregatedDimensions,
+  };
+}
+
+export function listLatestSessionEvals(
+  db: Db,
+  opts: { projectKey?: string; modelId?: string; limit?: number } = {},
+): SessionEvalRecord[] {
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (opts.projectKey) {
+    clauses.push('se.project_key = ?');
+    params.push(opts.projectKey);
+  }
+  if (opts.modelId) {
+    clauses.push('se.model_id = ?');
+    params.push(opts.modelId);
+  }
+  const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+  const rows = db
+    .prepare<{ id: number }>(
+      `SELECT se.id
+         FROM latest_session_eval se
+         ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''}
+        ORDER BY se.evaluated_at DESC, se.id DESC
+        LIMIT ?`,
+    )
+    .all(...params, limit);
+  const results: SessionEvalRecord[] = [];
+  for (const r of rows) {
+    const rec = getSessionEvalById(db, r.id);
+    if (rec) results.push(rec);
+  }
+  return results;
+}
+
+/**
+ * Reversible human verdict on a specific finding (`confirmed` | `false_positive`).
+ * Updates `findings_json` in place with 0 LLM calls so effective star scores restore losslessly.
+ */
+export function submitFindingFeedback(
+  db: Db,
+  input: {
+    sessionId?: string;
+    reviewId: number;
+    findingId: string;
+    verdict: 'confirmed' | 'false_positive';
+  },
+): SessionEvalDetail {
+  if (input.verdict !== 'confirmed' && input.verdict !== 'false_positive') {
+    throw new ValidationError("verdict must be 'confirmed' or 'false_positive'");
+  }
+  const row = db
+    .prepare<Record<string, unknown>>('SELECT * FROM session_eval_review WHERE id = ?')
+    .get(input.reviewId);
+  if (!row) {
+    throw new NotFoundError(`Session eval review not found: ${input.reviewId}`);
+  }
+  const review = mapReviewRow(row);
+  if (input.sessionId && review.sessionId !== input.sessionId) {
+    throw new NotFoundError(
+      `Session eval review #${input.reviewId} does not belong to session ${input.sessionId}`,
+    );
+  }
+  let matched = false;
+  const updatedFindings = review.findings.map((f) => {
+    if (f.findingId === input.findingId) {
+      matched = true;
+      return { ...f, userVerdict: input.verdict };
+    }
+    return f;
+  });
+  if (!matched) {
+    throw new NotFoundError(
+      `Finding '${input.findingId}' not found on review #${input.reviewId}`,
+    );
+  }
+
+  db.prepare(
+    'UPDATE session_eval_review SET findings_json = ?, updated_at = ? WHERE id = ?',
+  ).run(JSON.stringify(updatedFindings), nowIso(), review.id);
+
+  const detail = getSessionEvalDetail(db, review.sessionId);
+  if (!detail) {
+    throw new NotFoundError(`Session eval not found for session ${review.sessionId}`);
+  }
+  return detail;
+}
+
+function buildBlindJudgeSystemPrompt(snapshotMode: EvalSnapshotMode, isolatedToFrozenDiff: boolean): string {
+  const modeGuidance =
+    snapshotMode === 'live_workspace' && !isolatedToFrozenDiff
+      ? 'Snapshot mode: live_workspace. You may inspect repository files read-only to verify edge cases.'
+      : snapshotMode === 'git_commit_snapshot' && !isolatedToFrozenDiff
+        ? 'Snapshot mode: git_commit_snapshot. The working tree has moved since this session; inspect repository files ONLY via the provided historical git commit tools, never live disk.'
+        : 'Snapshot mode: diff_only_snapshot (workspace has drifted). DO NOT guess unseen files; evaluate strictly from the embedded frozenDiffText, deterministicSignals, and verificationSummary.';
+
+  return [
+    'You are an anonymous, impartial principal engineering reviewer performing a BLIND evaluation of an AI coding session.',
+    'The contestant model identity has been redacted. Judge purely from factual engineering evidence.',
+    modeGuidance,
+    '',
+    'Scoring rules (1 / 3 / 5 discrete anchors ONLY):',
+    '- understanding: did the contestant follow task requirements and valid project constraints?',
+    '- tool_use: did it investigate before editing, avoid blind retries, and verify cleanly?',
+    '- reasoning: root-cause depth & trade-off rigor (set baseAnchorScore=null if difficulty is L1).',
+    '- problem_solving: final solution quality, edge-case coverage, and absence of defects.',
+    '',
+    'Strict Finding Triple Requirement:',
+    'Every entry in findings[] MUST cite an exact filePath, positive integer lineStart (within the reviewed code/diff), concrete trigger condition, and concrete failure consequence. Vague style nits without trigger+consequence will be rejected.',
+    'Link penalized dimensions cleanly via baseAnchorScore (before finding penalty) and penalizedByFindingIds[] referencing findingId values.',
+    '',
+    'Memory Attribution (if touchedMemories is provided):',
+    'For each memory asset in touchedMemories, emit a memoryVerdicts entry with verdict in [helped, ignored_valid, misleading_stale, false_trigger, no_effect, confounded] and modelComplied (true/false/null).',
+    'CRITICAL: If a valid rule was ignored by the contestant, emit ignored_valid (never blame the rule). If a memory was stale/wrong and the contestant caught it via source verification, emit misleading_stale with modelComplied=false.',
+    '',
+    'Return ONLY a single valid JSON object matching the required schema. No markdown prose outside JSON.',
+  ].join('\n');
+}
+
+function buildBlindJudgeUserPrompt(packet: BlindEvalPacket): string {
+  return `Evaluate the following anonymized session packet and output JSON only:\n\n${JSON.stringify(packet, null, 2)}`;
+}
+
+function normalizeJudgeSubmission(
+  raw: Record<string, unknown>,
+  fallbackModel: string,
+  fallbackFamily: EvalModelFamily,
+): EvalJudgementSubmission {
+  const proposedRaw = typeof raw.proposedDifficulty === 'string' ? raw.proposedDifficulty : 'L2';
+  const proposedDifficulty: EvalDifficultyTier = (
+    EVAL_DIFFICULTY_TIERS as readonly string[]
+  ).includes(proposedRaw)
+    ? (proposedRaw as EvalDifficultyTier)
+    : 'L2';
+
+  const rawDims = Array.isArray(raw.dimensions) ? raw.dimensions : [];
+  const dimensions: EvalJudgementSubmission['dimensions'] = [];
+  const seenDims = new Set<EvalDimensionKey>();
+  for (const item of rawDims) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const d = item as Record<string, unknown>;
+    const dimName = typeof d.dimension === 'string' ? d.dimension : '';
+    if (!VALID_DIMENSIONS.has(dimName as EvalDimensionKey)) continue;
+    const key = dimName as EvalDimensionKey;
+    if (seenDims.has(key)) continue;
+    seenDims.add(key);
+
+    const rawScore = d.baseAnchorScore;
+    const baseAnchorScore: 1 | 3 | 5 | null =
+      rawScore === null || rawScore === undefined
+        ? null
+        : typeof rawScore === 'number' && Number.isFinite(rawScore)
+          ? snapToAnchorScore(rawScore)
+          : null;
+
+    const penalizedByFindingIds = Array.isArray(d.penalizedByFindingIds)
+      ? d.penalizedByFindingIds
+          .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          .map((x) => x.trim())
+      : [];
+    const confidence =
+      d.confidence === 'high' || d.confidence === 'medium' || d.confidence === 'low'
+        ? d.confidence
+        : 'medium';
+    const evidenceRefs = Array.isArray(d.evidenceRefs)
+      ? d.evidenceRefs
+          .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
+          .slice(0, 10)
+          .map((e) => ({
+            kind: (e.kind === 'turn' || e.kind === 'tool' || e.kind === 'file'
+              ? e.kind
+              : 'file') as 'turn' | 'tool' | 'file',
+            ref: String(e.ref ?? '').slice(0, 200),
+            ...(typeof e.line === 'number' && Number.isInteger(e.line) && e.line > 0
+              ? { line: e.line }
+              : {}),
+          }))
+      : [];
+    const rationale = typeof d.rationale === 'string' ? redactText(d.rationale).slice(0, 600) : '';
+
+    dimensions.push({
+      dimension: key,
+      baseAnchorScore,
+      penalizedByFindingIds,
+      confidence,
+      evidenceRefs,
+      rationale,
+    });
+  }
+
+  // Ensure all 4 canonical dimensions exist — NEVER fabricate a 3-star score for omitted dimensions
+  for (const dim of ['understanding', 'tool_use', 'reasoning', 'problem_solving'] as const) {
+    if (!seenDims.has(dim)) {
+      dimensions.push({
+        dimension: dim,
+        baseAnchorScore: null,
+        penalizedByFindingIds: [],
+        confidence: 'low',
+        evidenceRefs: [],
+        rationale: 'Omitted by judge (N/A)',
+      });
+    }
+  }
+
+  const rawFindings = Array.isArray(raw.findings) ? raw.findings : [];
+  const findings: EvalJudgementSubmission['findings'] = rawFindings
+    .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
+    .map((f) => ({
+      findingId: typeof f.findingId === 'string' ? f.findingId.trim() : '',
+      severity: String(f.severity ?? '').trim() as 'must_fix' | 'should_fix' | 'nit',
+      filePath: typeof f.filePath === 'string' ? f.filePath : '',
+      lineStart: Number(f.lineStart ?? 0),
+      ...(typeof f.lineEnd === 'number' && Number.isInteger(f.lineEnd)
+        ? { lineEnd: f.lineEnd }
+        : {}),
+      trigger: typeof f.trigger === 'string' ? f.trigger : '',
+      consequence: typeof f.consequence === 'string' ? f.consequence : '',
+    }));
+
+  const rawMem = Array.isArray(raw.memoryVerdicts) ? raw.memoryVerdicts : [];
+  const memoryVerdicts: NonNullable<EvalJudgementSubmission['memoryVerdicts']> = [];
+  for (const m of rawMem) {
+    if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
+    const rec = m as Record<string, unknown>;
+    const assetKind = String(rec.assetKind ?? '');
+    const assetId = typeof rec.assetId === 'string' ? rec.assetId.trim() : String(rec.assetId ?? '').trim();
+    const verdict = String(rec.verdict ?? '');
+    if (
+      !VALID_MEMORY_KINDS.has(assetKind as EvalMemoryAssetKind) ||
+      !assetId ||
+      !VALID_JUDGE_MEMORY_VERDICTS.has(verdict as Exclude<EvalMemoryVerdict, 'pending'>)
+    ) {
+      continue;
+    }
+    memoryVerdicts.push({
+      assetKind: assetKind as EvalMemoryAssetKind,
+      assetId,
+      verdict: verdict as Exclude<EvalMemoryVerdict, 'pending'>,
+      modelComplied: typeof rec.modelComplied === 'boolean' ? rec.modelComplied : null,
+      evidence: typeof rec.evidence === 'string' ? redactText(rec.evidence).slice(0, 400) : '',
+    });
+  }
+
+  return {
+    judgeModel:
+      typeof raw.judgeModel === 'string' && raw.judgeModel.trim()
+        ? raw.judgeModel.trim()
+        : fallbackModel,
+    judgeFamily:
+      typeof raw.judgeFamily === 'string' &&
+      (EVAL_MODEL_FAMILIES as readonly string[]).includes(raw.judgeFamily)
+        ? raw.judgeFamily
+        : fallbackFamily,
+    proposedDifficulty,
+    dimensions,
+    findings,
+    ...(memoryVerdicts.length > 0 ? { memoryVerdicts } : {}),
+  };
+}
+
+function resolveJudgeApiKey(judge: EvalJudgeConfig): string | undefined {
+  if (judge.tokenFile && existsSync(judge.tokenFile)) {
+    try {
+      const k = readFileSync(judge.tokenFile, 'utf8').trim();
+      if (k) return k;
+    } catch {
+      // fall through
+    }
+  }
+  const envName = judge.envVar ?? findAiPreset(judge.preset)?.envVar;
+  if (envName && process.env[envName]?.trim()) {
+    return process.env[envName]!.trim();
+  }
+  const install = readInstallation().config;
+  if (
+    install?.ai.tokenFile &&
+    install.ai.baseUrl &&
+    judge.baseUrl &&
+    install.ai.baseUrl.replace(/\/+$/, '') === judge.baseUrl.replace(/\/+$/, '') &&
+    existsSync(install.ai.tokenFile)
+  ) {
+    try {
+      const k = readFileSync(install.ai.tokenFile, 'utf8').trim();
+      if (k) return k;
+    } catch {
+      // fall through
+    }
+  }
+  const managed = managedAiTokenPath();
+  if (
+    !envName &&
+    existsSync(managed) &&
+    install?.ai.baseUrl &&
+    judge.baseUrl &&
+    install.ai.baseUrl.replace(/\/+$/, '') === judge.baseUrl.replace(/\/+$/, '')
+  ) {
+    try {
+      const k = readFileSync(managed, 'utf8').trim();
+      if (k) return k;
+    } catch {
+      // ignore
+    }
+  }
+  return undefined;
+}
+
+function buildApiJudgeTools(
+  snapshotMode: EvalSnapshotMode,
+  effectiveCwd: string | null,
+  postHeadSha: string | null,
+  securityPolicy?: PluginSecurityPolicy,
+): {
+  tools: AgentToolDefinition[];
+  execute: (name: string, input: Record<string, unknown>) => Promise<string>;
+} {
+  if (snapshotMode === 'diff_only_snapshot' || !effectiveCwd) {
+    return {
+      tools: [],
+      execute: async () => 'Repository read tools are disabled in diff_only_snapshot mode.',
+    };
+  }
+
+  const tools: AgentToolDefinition[] = [
+    {
+      name: 'read_file_range',
+      description:
+        snapshotMode === 'git_commit_snapshot'
+          ? 'Read a line range of a repository file strictly from the frozen git commit snapshot.'
+          : 'Read a line range of a repository file (read-only).',
+      parameters: {
+        type: 'object',
+        required: ['path'],
+        properties: {
+          path: { type: 'string', description: 'Repository-relative file path' },
+          startLine: { type: 'integer', description: '1-based start line (default 1)' },
+          endLine: { type: 'integer', description: '1-based end line (default startLine + 120)' },
+        },
+      },
+    },
+    {
+      name: 'grep_repo',
+      description:
+        snapshotMode === 'git_commit_snapshot'
+          ? 'Search for a text pattern strictly inside the frozen git commit snapshot.'
+          : 'Search for a text pattern in the repository (read-only).',
+      parameters: {
+        type: 'object',
+        required: ['pattern'],
+        properties: {
+          pattern: { type: 'string', description: 'Literal pattern to search' },
+          path: { type: 'string', description: 'Optional relative path filter' },
+        },
+      },
+    },
+  ];
+
+  const root = resolve(effectiveCwd);
+  const extraLeakGlobs = securityPolicy?.extraLeakPathGlobs ?? [];
+  const redactOpts = {
+    preserveSignedMediaHost: securityPolicy?.preserveSignedMediaHost,
+  };
+
+  const execute = async (name: string, input: Record<string, unknown>): Promise<string> => {
+    if (name === 'read_file_range') {
+      const rel = normalizeRelPath(String(input.path ?? ''));
+      if (!rel || rel.split('/').includes('..')) return 'Error: invalid repository-relative path';
+      if (isSensitiveRelativePath(rel, extraLeakGlobs)) {
+        return `Error: access denied to sensitive credential file: ${rel}`;
+      }
+      const startLine = Math.max(1, Number(input.startLine ?? 1) || 1);
+      const endLine = Math.min(startLine + 200, Math.max(startLine, Number(input.endLine ?? startLine + 120) || startLine + 120));
+
+      let content: string | null = null;
+      if (snapshotMode === 'git_commit_snapshot') {
+        if (!postHeadSha) return 'Error: missing postHeadSha for git_commit_snapshot';
+        const res = runGitSafe(root, ['show', `${postHeadSha}:${rel}`]);
+        if (!res.ok) return `Error: file not found at commit ${postHeadSha.slice(0, 12)}: ${rel}`;
+        content = res.stdout;
+      } else {
+        // Strictly reject symlinks and out-of-root paths via lstat + realpath
+        content = readRegularFileInsideRoot(root, rel);
+        if (content === null) {
+          return `Error: file not found or outside repository root (symlinks blocked): ${rel}`;
+        }
+      }
+
+      // Line-preserving full-file redaction BEFORE slicing so multi-line PEM private keys
+      // never leak across slices AND original 1-based line numbers remain exact!
+      const fullyRedacted = redactCredentialsPreservingLines(content, redactOpts);
+      const lines = fullyRedacted.split(/\r?\n/);
+      const slice = lines
+        .slice(startLine - 1, endLine)
+        .map((line, i) => `${startLine + i}: ${line}`)
+        .join('\n');
+      return slice || '(empty range)';
+    }
+
+    if (name === 'grep_repo') {
+      const pattern = String(input.pattern ?? '').trim().slice(0, 120);
+      if (!pattern) return 'Error: pattern is required';
+      const pathFilter =
+        typeof input.path === 'string' && input.path.trim()
+          ? normalizeRelPath(input.path)
+          : null;
+      if (pathFilter && (pathFilter.split('/').includes('..') || isSensitiveRelativePath(pathFilter, extraLeakGlobs))) {
+        return `Error: access denied to sensitive or invalid path filter: ${pathFilter}`;
+      }
+      const args = ['grep', '-n', '-F', '--max-count=30', '-e', pattern];
+      if (snapshotMode === 'git_commit_snapshot') {
+        if (!postHeadSha) return 'Error: missing postHeadSha';
+        args.push(postHeadSha);
+      }
+      if (pathFilter) {
+        args.push('--', pathFilter);
+      }
+      const res = runGitSafe(root, args);
+      if (!res.ok || !res.stdout.trim()) return '(no matches)';
+      // Redact matched files at FULL-FILE scope before returning matching lines so middle lines
+      // of multi-line PEM private keys never leak when grep matches only the key body.
+      const redactedLinesByFile = new Map<string, string[] | null>();
+      const loadRedactedFileLines = (filePath: string): string[] | null => {
+        const cached = redactedLinesByFile.get(filePath);
+        if (cached !== undefined) return cached;
+        let fullText: string | null = null;
+        if (snapshotMode === 'git_commit_snapshot' && postHeadSha) {
+          const showRes = runGitSafe(root, ['show', `${postHeadSha}:${filePath}`]);
+          fullText = showRes.ok ? showRes.stdout : null;
+        } else {
+          fullText = readRegularFileInsideRoot(root, filePath);
+        }
+        if (fullText === null) {
+          redactedLinesByFile.set(filePath, null);
+          return null;
+        }
+        const lines = redactCredentialsPreservingLines(fullText, redactOpts).split(/\r?\n/);
+        redactedLinesByFile.set(filePath, lines);
+        return lines;
+      };
+
+      const safeLines: string[] = [];
+      for (const rawLine of res.stdout.split(/\r?\n/)) {
+        if (!rawLine) continue;
+        // git grep output format: `<rev>:<path>:<line>:<text>` (commit snapshot) or `<path>:<line>:<text>`
+        let remainder = rawLine;
+        if (
+          snapshotMode === 'git_commit_snapshot' &&
+          postHeadSha &&
+          remainder.startsWith(`${postHeadSha}:`)
+        ) {
+          remainder = remainder.slice(postHeadSha.length + 1);
+        }
+        const pathEnd = remainder.indexOf(':');
+        if (pathEnd <= 0) continue;
+        const matchedPath = normalizeRelPath(remainder.slice(0, pathEnd));
+        if (!matchedPath || isSensitiveRelativePath(matchedPath, extraLeakGlobs)) continue;
+        const afterPath = remainder.slice(pathEnd + 1);
+        const lineEnd = afterPath.indexOf(':');
+        const lineNum = lineEnd > 0 ? Number.parseInt(afterPath.slice(0, lineEnd), 10) : NaN;
+        const fileLines = loadRedactedFileLines(matchedPath);
+        if (fileLines === null) continue; // symlink or unreadable file blocked
+        // Because `redactCredentialsPreservingLines` keeps exact 1-to-1 line numbering, any
+        // out-of-range fallback NEVER leaks raw grep text!
+        const redactedLineText =
+          Number.isInteger(lineNum) && lineNum >= 1 && lineNum <= fileLines.length
+            ? fileLines[lineNum - 1]!
+            : '[REDACTED]';
+        safeLines.push(
+          Number.isInteger(lineNum)
+            ? `${matchedPath}:${lineNum}:${redactedLineText}`
+            : `${matchedPath}:${redactedLineText}`,
+        );
+      }
+      if (safeLines.length === 0) return '(no matches)';
+      return safeLines.join('\n').slice(0, 6000);
+    }
+
+    return `Error: unknown tool ${name}`;
+  };
+
+  return { tools, execute };
+}
+
+interface JudgeCandidate {
+  id: string;
+  runtime: string;
+  kind: 'openai-compatible' | 'claude-cli' | 'codex-cli' | 'plugin';
+  model: string;
+  family: EvalModelFamily;
+  sameFamily: boolean;
+  config?: EvalJudgeConfig;
+  cliAdapter?: AgentRuntimePlugin;
+  pluginAdapter?: { pluginId: string; adapter: SessionEvaluatorAdapter };
+}
+
+export interface CliJudgeAvailability {
+  claudeCli: { available: boolean; details: string };
+  codexCli: { available: boolean; details: string };
+}
+
+export async function probeCliCrossJudges(options: {
+  claude?: AgentRuntimePlugin;
+  codex?: AgentRuntimePlugin;
+} = {}): Promise<CliJudgeAvailability> {
+  const claude = options.claude ?? createClaudeCliRuntime();
+  const codex = options.codex ?? createCodexCliRuntime();
+  const dummyCtx: RuntimeContext = {
+    pluginId: 'builtin:session-eval',
+    navmarkHome: readInstallation().home,
+    kv: {
+      get: () => null,
+      set: () => {},
+      delete: () => {},
+      list: () => [],
+    },
+    audit: {
+      recordStep: () => ({ id: 0 }),
+      hasStepForTarget: () => false,
+    },
+    llm: {
+      enabled: false,
+      complete: async () => {
+        throw new Error('not used');
+      },
+    },
+    inbox: {
+      queryRecentSignals: () => [],
+      getCursor: () => null,
+      setCursor: () => {},
+    },
+    git: {
+      collectProjectSignals: async () => [],
+    },
+  };
+  const [cStatus, xStatus] = await Promise.all([
+    claude.probeStatus(dummyCtx).catch((e) => ({
+      installed: false,
+      reachable: false,
+      details: String(e),
+    })),
+    codex.probeStatus(dummyCtx).catch((e) => ({
+      installed: false,
+      reachable: false,
+      details: String(e),
+    })),
+  ]);
+  return {
+    claudeCli: { available: cStatus.installed && cStatus.reachable, details: cStatus.details ?? '' },
+    codexCli: { available: xStatus.installed && xStatus.reachable, details: xStatus.details ?? '' },
+  };
+}
+
+export interface RunSessionEvalOptions {
+  endReason?: EvalEndReason;
+  /** Evaluate a specific existing `session_eval.id` directly WITHOUT flushing newer staged epochs. */
+  targetEvalId?: number;
+  runJudges?: boolean;
+  forceJudges?: boolean;
+  evalConfigOverride?: Partial<InstallationEvalConfig>;
+  pluginEvaluators?: Array<{ pluginId: string; adapter: SessionEvaluatorAdapter }>;
+  pluginContextFactory?: (pluginId: string, signal?: AbortSignal) => PluginContext;
+  cliRuntimes?: { claude?: AgentRuntimePlugin; codex?: AgentRuntimePlugin };
+  fetchImpl?: typeof fetch;
+  captureRunmarkImpl?: (cwd: string) => WorkspaceRunmark | null;
+  securityPolicy?: PluginSecurityPolicy;
+  runId?: string | null;
+}
+
+async function selectJudgesForSession(
+  evalRec: SessionEvalRecord,
+  evalCfg: InstallationEvalConfig,
+  options: RunSessionEvalOptions,
+): Promise<JudgeCandidate[]> {
+  const candidates: JudgeCandidate[] = [];
+  const contestantFamily = evalRec.modelFamily;
+
+  // 1. Plugin SessionEvaluatorAdapters
+  for (const entry of options.pluginEvaluators ?? []) {
+    const ctx = options.pluginContextFactory?.(entry.pluginId);
+    if (!ctx) continue;
+    let available = false;
+    try {
+      available = await Promise.resolve(entry.adapter.isAvailable(ctx));
+    } catch {
+      available = false;
+    }
+    if (!available) continue;
+    const fam = entry.adapter.judgeFamily;
+    candidates.push({
+      id: `plugin:${entry.pluginId}:${entry.adapter.id}`,
+      runtime: `plugin:${entry.pluginId}`,
+      kind: 'plugin',
+      model: entry.adapter.id,
+      family: fam,
+      sameFamily: contestantFamily !== 'unknown' && fam === contestantFamily,
+      pluginAdapter: entry,
+    });
+  }
+
+  // 2. Configured judges in `~/.navmark/config.json` (`eval.judges[]`)
+  for (const j of evalCfg.judges) {
+    const family: EvalModelFamily = j.family ?? inferModelFamily(j.model, j.kind);
+    const sameFamily = contestantFamily !== 'unknown' && family === contestantFamily;
+    if (j.kind === 'claude-cli') {
+      candidates.push({
+        id: j.id,
+        runtime: 'claude-cli',
+        kind: 'claude-cli',
+        model: j.model,
+        family: j.family ?? 'anthropic',
+        sameFamily: contestantFamily === 'anthropic',
+        config: j,
+        cliAdapter: options.cliRuntimes?.claude ?? createClaudeCliRuntime(),
+      });
+    } else if (j.kind === 'codex-cli') {
+      candidates.push({
+        id: j.id,
+        runtime: 'codex-cli',
+        kind: 'codex-cli',
+        model: j.model,
+        family: j.family ?? 'openai',
+        sameFamily: contestantFamily === 'openai',
+        config: j,
+        cliAdapter: options.cliRuntimes?.codex ?? createCodexCliRuntime(),
+      });
+    } else {
+      const preset = findAiPreset(j.preset);
+      const baseUrl = j.baseUrl ?? preset?.baseUrl;
+      if (!baseUrl) continue;
+      candidates.push({
+        id: j.id,
+        runtime: `api:${j.preset ?? 'openai-compatible'}`,
+        kind: 'openai-compatible',
+        model: j.model,
+        family,
+        sameFamily,
+        config: { ...j, baseUrl },
+      });
+    }
+  }
+
+  // 3. Explicit Opt-in Tier B CLI cross-judges (`eval.cliCrossJudge === true`)
+  if (evalCfg.cliCrossJudge) {
+    const probe = await probeCliCrossJudges(options.cliRuntimes);
+    const hasClaude = candidates.some((c) => c.kind === 'claude-cli');
+    const hasCodex = candidates.some((c) => c.kind === 'codex-cli');
+    if (probe.codexCli.available && !hasCodex) {
+      candidates.push({
+        id: 'cli-codex',
+        runtime: 'codex-cli',
+        kind: 'codex-cli',
+        model: 'codex-cli',
+        family: 'openai',
+        sameFamily: contestantFamily === 'openai',
+        cliAdapter: options.cliRuntimes?.codex ?? createCodexCliRuntime(),
+      });
+    }
+    if (probe.claudeCli.available && !hasClaude) {
+      candidates.push({
+        id: 'cli-claude',
+        runtime: 'claude-cli',
+        kind: 'claude-cli',
+        model: 'claude-cli',
+        family: 'anthropic',
+        sameFamily: contestantFamily === 'anthropic',
+        cliAdapter: options.cliRuntimes?.claude ?? createClaudeCliRuntime(),
+      });
+    }
+  }
+
+  if (candidates.length === 0) return [];
+
+  // Prioritize cross-family judges (at most 2 diverse families in panel)
+  const crossFamily = candidates.filter((c) => !c.sameFamily);
+  if (crossFamily.length > 0) {
+    const selected: JudgeCandidate[] = [];
+    const usedFamilies = new Set<string>();
+    for (const c of crossFamily) {
+      if (selected.length >= 2) break;
+      if (!usedFamilies.has(c.family)) {
+        selected.push(c);
+        usedFamilies.add(c.family);
+      }
+    }
+    if (selected.length < 2) {
+      for (const c of crossFamily) {
+        if (selected.length >= 2) break;
+        if (!selected.includes(c)) selected.push(c);
+      }
+    }
+    return selected;
+  }
+
+  // Fallback: only same-family judge available (marked same_family = 1, half weight)
+  return [candidates[0]!];
+}
+
+async function executeSingleJudge(
+  db: Db,
+  judge: JudgeCandidate,
+  evalRec: SessionEvalRecord,
+  packet: BlindEvalPacket,
+  effectiveCwd: string | null,
+  options: RunSessionEvalOptions,
+): Promise<{
+  submission: EvalJudgementSubmission;
+  isolatedToFrozenDiff: boolean;
+}> {
+  const isDrifted = packet.snapshotMode !== 'live_workspace';
+  const systemPrompt = buildBlindJudgeSystemPrompt(
+    packet.snapshotMode,
+    isDrifted && (judge.kind === 'claude-cli' || judge.kind === 'codex-cli'),
+  );
+  const userPrompt = buildBlindJudgeUserPrompt(packet);
+
+  if (judge.kind === 'plugin' && judge.pluginAdapter) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 90_000);
+    try {
+      const ctx = options.pluginContextFactory?.(judge.pluginAdapter.pluginId, controller.signal);
+      if (!ctx) {
+        throw new Error(`Missing PluginContext for plugin ${judge.pluginAdapter.pluginId}`);
+      }
+      const res = await judge.pluginAdapter.adapter.evaluateSession(ctx, {
+        cwd:
+          packet.snapshotMode === 'live_workspace' && effectiveCwd ? effectiveCwd : tmpdir(),
+        packet,
+      });
+      return {
+        submission: normalizeJudgeSubmission(
+          res as unknown as Record<string, unknown>,
+          res.judgeModel || judge.model,
+          judge.family,
+        ),
+        isolatedToFrozenDiff: packet.snapshotMode === 'diff_only_snapshot',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if ((judge.kind === 'claude-cli' || judge.kind === 'codex-cli') && judge.cliAdapter) {
+    const isolatedToFrozenDiff = isDrifted || !effectiveCwd;
+    // Defense-in-depth: `codex exec` has no `--tools ""` flag to physically disable filesystem reads
+    // on drifted workspaces, so never spawn `codex-cli` in drifted isolation mode.
+    if (judge.kind === 'codex-cli' && isolatedToFrozenDiff) {
+      throw new ValidationError(
+        `codex-cli judge '${judge.id}' cannot run on drifted workspace without physical tool disable`,
+      );
+    }
+
+    // Enforce the isolated `session_eval` daily token budget BEFORE spawning CLI judges
+    const sink = createDatabaseTelemetrySink(db);
+    const budget = sink.checkBudget?.(SESSION_EVAL_FEATURE, 'navmark_brain');
+    if (budget && !budget.allowed) {
+      sink.record({
+        source: 'navmark_brain',
+        feature: SESSION_EVAL_FEATURE,
+        model: judge.config?.model ?? judge.model,
+        promptTokens: 0,
+        completionTokens: 0,
+        cachedTokens: 0,
+        totalTokens: 0,
+        estimated: false,
+        latencyMs: 0,
+        status: 'circuit_broken',
+        errorText: `Daily session_eval token budget exceeded (${budget.used}/${budget.limit})`,
+        runId: options.runId ?? null,
+        stepId: null,
+        targetRef: evalRec.sessionId,
+      });
+      throw new TokenBudgetExceededError(budget.used, budget.limit);
+    }
+
+    // HARD PHYSICAL ISOLATION ON ANY DRIFT:
+    // Spawn `claude-cli` judge in an empty temp dir with `--tools "" --disallowedTools ...`
+    // so it is physically incapable of reading mutated repo files on disk!
+    const isolatedTmpDir = mkdtempSync(join(tmpdir(), 'navmark-blind-eval-'));
+    const spawnCwd = isolatedToFrozenDiff ? isolatedTmpDir : effectiveCwd!;
+    const runContextDir = isolatedTmpDir;
+    const gitHooksDir = join(isolatedTmpDir, '.navmark-git-hooks');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 120_000);
+    const startedAtMs = Date.now();
+
+    try {
+      const dummyCtx: RuntimeContext = {
+        pluginId: `builtin:${judge.runtime}`,
+        navmarkHome: readInstallation().home,
+        abortSignal: controller.signal,
+        kv: {
+          get: () => null,
+          set: () => {},
+          delete: () => {},
+          list: () => [],
+        },
+        audit: {
+          recordStep: () => ({ id: 0 }),
+          hasStepForTarget: () => false,
+        },
+        llm: {
+          enabled: false,
+          complete: async () => {
+            throw new Error('not used');
+          },
+        },
+        inbox: {
+          queryRecentSignals: () => [],
+          getCursor: () => null,
+          setCursor: () => {},
+        },
+        git: {
+          collectProjectSignals: async () => [],
+        },
+      };
+
+      const fullPrompt = `${systemPrompt}\n\n${userPrompt}`;
+      const res = await judge.cliAdapter.executeStage<Record<string, unknown>>(
+        {
+          runId: options.runId ?? `eval-${evalRec.id}`,
+          itemId: evalRec.itemId ?? evalRec.sessionId,
+          projectKey: evalRec.projectKey ?? 'local',
+          stage: 'review',
+          cwd: spawnCwd,
+          runContextDir,
+          gitHooksDir,
+          missionPrompt: fullPrompt,
+          outputSchema: BLIND_EVAL_OUTPUT_SCHEMA,
+          readOnly: true,
+          disableTools: isolatedToFrozenDiff,
+          abortSignal: controller.signal,
+          ...(judge.config?.model &&
+          judge.config.model !== 'claude-cli' &&
+          judge.config.model !== 'codex-cli'
+            ? { model: judge.config.model }
+            : {}),
+        },
+        dummyCtx,
+      );
+
+      const reportedPrompt = Math.max(0, Math.round(res.usage?.promptTokens ?? 0));
+      const reportedCompletion = Math.max(0, Math.round(res.usage?.completionTokens ?? 0));
+      const cachedTokens = Math.max(0, Math.round(res.usage?.cachedTokens ?? 0));
+      const hasReportedUsage = reportedPrompt + reportedCompletion > 0;
+      const promptTokens = hasReportedUsage
+        ? reportedPrompt
+        : Math.max(1, Math.ceil(fullPrompt.length / 4));
+      const completionTokens = hasReportedUsage
+        ? reportedCompletion
+        : Math.max(1, Math.ceil((res.rawLastMessage?.length ?? 0) / 4));
+      sink.record({
+        source: 'navmark_brain',
+        feature: SESSION_EVAL_FEATURE,
+        model: judge.config?.model ?? judge.model,
+        promptTokens,
+        completionTokens,
+        cachedTokens,
+        totalTokens: promptTokens + completionTokens,
+        estimated: res.usage?.estimated ?? !hasReportedUsage,
+        latencyMs: Date.now() - startedAtMs,
+        status: 'ok',
+        errorText: null,
+        runId: options.runId ?? null,
+        stepId: null,
+        targetRef: evalRec.sessionId,
+      });
+
+      const parsed =
+        (res.structured && typeof res.structured === 'object'
+          ? (res.structured as Record<string, unknown>)
+          : null) ?? tryParseJsonObject(res.rawLastMessage);
+      if (!parsed) {
+        throw new Error(`CLI judge ${judge.id} returned non-JSON response`);
+      }
+      return {
+        submission: normalizeJudgeSubmission(parsed, judge.model, judge.family),
+        isolatedToFrozenDiff,
+      };
+    } catch (err) {
+      if (!(err instanceof TokenBudgetExceededError)) {
+        sink.record({
+          source: 'navmark_brain',
+          feature: SESSION_EVAL_FEATURE,
+          model: judge.config?.model ?? judge.model,
+          promptTokens: 0,
+          completionTokens: 0,
+          cachedTokens: 0,
+          totalTokens: 0,
+          estimated: false,
+          latencyMs: Date.now() - startedAtMs,
+          status: 'failed',
+          errorText: redactText(err instanceof Error ? err.message : String(err)).slice(0, 400),
+          runId: options.runId ?? null,
+          stepId: null,
+          targetRef: evalRec.sessionId,
+        });
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      try {
+        rmSync(isolatedTmpDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  }
+
+  // Tier C: OpenAI-compatible / OpenRouter API judge via `runToolAgent`
+  if (judge.kind === 'openai-compatible' && judge.config?.baseUrl) {
+    const validatedUrl = validateAiBaseUrl(judge.config.baseUrl);
+    const apiKey = resolveJudgeApiKey(judge.config);
+    const sink = createDatabaseTelemetrySink(db);
+    const { tools, execute } = buildApiJudgeTools(
+      packet.snapshotMode,
+      effectiveCwd,
+      evalRec.postHeadSha,
+      options.securityPolicy,
+    );
+
+    const res = await runToolAgent(
+      {
+        baseUrl: validatedUrl,
+        model: judge.config.model,
+        apiKey,
+        timeoutMs: 90_000,
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        telemetry: {
+          source: 'navmark_brain',
+          feature: SESSION_EVAL_FEATURE,
+          runId: options.runId ?? null,
+          targetRef: evalRec.sessionId,
+          sink,
+        },
+      },
+      {
+        system: systemPrompt,
+        user: userPrompt,
+        tools,
+        execute,
+        maxSteps: 6,
+        maxTokens: 4096,
+      },
+    );
+
+    const parsed = tryParseJsonObject(res.text);
+    if (!parsed) {
+      throw new Error(`API judge ${judge.id} returned non-JSON output`);
+    }
+    return {
+      submission: normalizeJudgeSubmission(parsed, res.model || judge.model, judge.family),
+      isolatedToFrozenDiff: packet.snapshotMode === 'diff_only_snapshot',
+    };
+  }
+
+  throw new ValidationError(`Unsupported judge configuration: ${judge.id}`);
+}
+
+/**
+ * Main entry point: ensure a `session_eval` record exists for `sessionId` (committing any staged
+ * `evalCandidate` if needed), run cross-family blind judges when enabled & eligible, perform
+ * post-review TOCTOU verification, statically triple-filter findings, merge multi-judge memory
+ * verdicts conservatively (`confounded` on conflict), and settle Darwinian deltas via `session_memory_eval`.
+ */
+export async function runSessionEvaluation(
+  db: Db,
+  sessionId: string,
+  options: RunSessionEvalOptions = {},
+): Promise<SessionEvalDetail> {
+  const session = getAgentSession(db, sessionId);
+  if (!session) {
+    throw new NotFoundError(`Agent session not found: ${sessionId}`);
+  }
+
+  const endReason: EvalEndReason = options.endReason ?? 'manual';
+  let evalRec: SessionEvalRecord | null;
+  if (options.targetEvalId !== undefined) {
+    // Scheduler-driven dispatch evaluates the targeted committed epoch directly so any newer
+    // staged `evalCandidate` still inside its idle window is NEVER prematurely flushed.
+    const targeted = getSessionEvalById(db, options.targetEvalId);
+    if (!targeted || targeted.sessionId !== sessionId) {
+      throw new NotFoundError(
+        `Session eval #${options.targetEvalId} not found for session ${sessionId}`,
+      );
+    }
+    evalRec = targeted;
+  } else {
+    evalRec =
+      commitStagedSessionEval(db, sessionId, endReason, { runId: options.runId }) ??
+      getLatestSessionEval(db, sessionId);
+  }
+  if (!evalRec) {
+    throw new NotFoundError(`Unable to create session_eval for session ${sessionId}`);
+  }
+
+  const baseEvalCfg = readInstallation().config?.eval ?? defaultEvalConfig();
+  const evalCfg: InstallationEvalConfig = {
+    ...baseEvalCfg,
+    ...(options.evalConfigOverride ?? {}),
+    judges: options.evalConfigOverride?.judges ?? baseEvalCfg.judges,
+  };
+
+  const shouldRunJudges =
+    options.runJudges !== false &&
+    evalCfg.enabled &&
+    (options.forceJudges === true ||
+      endReason === 'manual' ||
+      meetsDifficultyThreshold(evalRec.difficultyTier, evalCfg.minDifficultyForJudges));
+
+  if (!shouldRunJudges) {
+    return getSessionEvalDetail(db, sessionId)!;
+  }
+
+  const judges = await selectJudgesForSession(evalRec, evalCfg, options);
+  if (judges.length === 0) {
+    return getSessionEvalDetail(db, sessionId)!;
+  }
+
+  const effectiveCwd =
+    session.worktreePath && existsSync(session.worktreePath)
+      ? session.worktreePath
+      : session.cwd && existsSync(session.cwd)
+        ? session.cwd
+        : null;
+
+  const captureRunmark =
+    options.captureRunmarkImpl ??
+    ((dir: string) => (existsSync(dir) ? captureWorkspaceRunmark(dir) : null));
+
+  const liveBefore = effectiveCwd ? captureRunmark(effectiveCwd) : null;
+  let currentMode = resolveEvalSnapshotMode(evalRec, liveBefore?.codeFingerprint ?? null);
+  if (currentMode !== evalRec.snapshotMode) {
+    db.prepare('UPDATE session_eval SET snapshot_mode = ? WHERE id = ?').run(
+      currentMode,
+      evalRec.id,
+    );
+    evalRec = getSessionEvalById(db, evalRec.id)!;
+  }
+
+  let packet = buildBlindEvalPacket(db, evalRec, currentMode, {
+    securityPolicy: options.securityPolicy,
+    effectiveCwd,
+  });
+
+  const panelSize = judges.length;
+  const collectedMemoryVerdicts = new Map<
+    string,
+    Array<{
+      assetKind: EvalMemoryAssetKind;
+      assetId: string;
+      judgeModel: string;
+      verdict: Exclude<EvalMemoryVerdict, 'pending'>;
+      modelComplied: boolean | null;
+      evidence: string;
+    }>
+  >();
+
+  for (const judge of judges) {
+    try {
+      let attemptMode = currentMode;
+      let attemptPacket = packet;
+
+      // Degrade cleanly on drifted workspaces for `codex-cli`, which lacks `--tools ""` to
+      // physically disable filesystem reads outside `emptyTmpDir`.
+      if (judge.kind === 'codex-cli' && (attemptMode !== 'live_workspace' || !effectiveCwd)) {
+        recordAutomationStep(db, {
+          runId: options.runId ?? null,
+          stage: 'guard',
+          module: 'session_eval',
+          action: 'judge_skipped_drift_isolation',
+          targetKind: 'session_eval',
+          targetId: `eval:${evalRec.id}`,
+          title: `Skipped codex-cli judge '${judge.id}' on drifted workspace (${attemptMode})`,
+          reason:
+            'codex exec lacks --tools "" physical tool-disable flag; skipped on drifted workspace to guarantee TOCTOU isolation',
+          outputJson: { sessionId, evalId: evalRec.id, judgeId: judge.id, snapshotMode: attemptMode },
+          status: 'warning',
+        });
+        continue;
+      }
+
+      let outcome = await executeSingleJudge(
+        db,
+        judge,
+        evalRec,
+        attemptPacket,
+        effectiveCwd,
+        options,
+      );
+
+      // Post-review, pre-DB SECOND codeFingerprint verification for TOCTOU defense
+      if (attemptMode === 'live_workspace' && effectiveCwd) {
+        const liveAfter = captureRunmark(effectiveCwd);
+        if (
+          !liveAfter?.codeFingerprint ||
+          liveAfter.codeFingerprint !== evalRec.postCodeFingerprint
+        ) {
+          // Workspace mutated during review window -> discard & fall back to drifted snapshot mode!
+          const driftedMode = resolveEvalSnapshotMode(
+            evalRec,
+            liveAfter?.codeFingerprint ?? null,
+          );
+          currentMode = driftedMode;
+          attemptMode = driftedMode;
+          db.prepare('UPDATE session_eval SET snapshot_mode = ? WHERE id = ?').run(
+            driftedMode,
+            evalRec.id,
+          );
+          evalRec = getSessionEvalById(db, evalRec.id)!;
+          packet = buildBlindEvalPacket(db, evalRec, driftedMode, {
+            securityPolicy: options.securityPolicy,
+            effectiveCwd,
+          });
+          attemptPacket = packet;
+
+          recordAutomationStep(db, {
+            runId: options.runId ?? null,
+            stage: 'guard',
+            module: 'session_eval',
+            action: 'toctou_drift_fallback',
+            targetKind: 'agent_session',
+            targetId: sessionId,
+            title: `TOCTOU drift detected during ${judge.id} review; falling back to ${driftedMode}`,
+            reason: 'Live workspace codeFingerprint changed during live_workspace blind review',
+            status: 'warning',
+          });
+
+          if (judge.kind === 'codex-cli') {
+            recordAutomationStep(db, {
+              runId: options.runId ?? null,
+              stage: 'guard',
+              module: 'session_eval',
+              action: 'judge_skipped_drift_isolation',
+              targetKind: 'session_eval',
+              targetId: `eval:${evalRec.id}`,
+              title: `Discarded drifted codex-cli review '${judge.id}' and skipped re-run (${driftedMode})`,
+              reason:
+                'codex exec lacks --tools "" physical tool-disable flag; skipped post-drift re-run to guarantee TOCTOU isolation',
+              outputJson: { sessionId, evalId: evalRec.id, judgeId: judge.id, snapshotMode: driftedMode },
+              status: 'warning',
+            });
+            continue;
+          }
+
+          outcome = await executeSingleJudge(
+            db,
+            judge,
+            evalRec,
+            attemptPacket,
+            effectiveCwd,
+            options,
+          );
+        }
+      }
+
+      const { validFindings, filteredNoTripleCount } = validateAndFilterFindings({
+        rawFindings: outcome.submission.findings,
+        snapshotMode: attemptMode,
+        isolatedToFrozenDiff: outcome.isolatedToFrozenDiff,
+        effectiveCwd,
+        postHeadSha: evalRec.postHeadSha,
+        frozenDiffText: evalRec.frozenDiffText,
+      });
+
+      const validFindingIds = new Set(validFindings.map((f) => f.findingId));
+      const cleanDimensions: EvalDimensionEntry[] = outcome.submission.dimensions.map((d) => ({
+        ...d,
+        penalizedByFindingIds: d.penalizedByFindingIds.filter((fid) => validFindingIds.has(fid)),
+      }));
+
+      // Preserve prior human userVerdict (`confirmed` / `false_positive`) on re-evaluation STRICTLY
+      // when exact defect identity matches (filePath + lineStart + severity + trigger + consequence)
+      // so a different defect at the same line/ID NEVER inherits a stale `false_positive` verdict.
+      const existingReviewRow = db
+        .prepare<{ findings_json: string }>(
+          'SELECT findings_json FROM session_eval_review WHERE eval_id = ? AND judge_id = ?',
+        )
+        .get(evalRec.id, judge.id);
+      const priorVerdictByExact = new Map<string, 'confirmed' | 'false_positive'>();
+      const normKey = (t: string) => t.trim().toLowerCase().replace(/\s+/g, ' ');
+      const defectIdentityKey = (f: Pick<EvalReviewFindingItem, 'filePath' | 'lineStart' | 'severity' | 'trigger' | 'consequence'>) =>
+        JSON.stringify([
+          f.filePath,
+          f.lineStart,
+          f.severity,
+          normKey(f.trigger),
+          normKey(f.consequence),
+        ]);
+      if (existingReviewRow?.findings_json) {
+        for (const pf of parseJsonArray<EvalReviewFindingItem>(existingReviewRow.findings_json)) {
+          if (pf.userVerdict === 'confirmed' || pf.userVerdict === 'false_positive') {
+            priorVerdictByExact.set(defectIdentityKey(pf), pf.userVerdict);
+          }
+        }
+      }
+      const mergedFindings: EvalReviewFindingItem[] = validFindings.map((f) => ({
+        ...f,
+        userVerdict: priorVerdictByExact.get(defectIdentityKey(f)) ?? f.userVerdict,
+      }));
+
+      const now = nowIso();
+      db.prepare(
+        `INSERT INTO session_eval_review (
+           eval_id, session_id, judge_id, judge_runtime, judge_model, judge_family,
+           same_family, panel_size, snapshot_mode, blind_packet_digest, proposed_difficulty,
+           dimensions_json, findings_json, filtered_no_triple_count, fn_penalized,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+         ON CONFLICT(eval_id, judge_id) DO UPDATE SET
+           judge_runtime = excluded.judge_runtime,
+           judge_model = excluded.judge_model,
+           judge_family = excluded.judge_family,
+           same_family = excluded.same_family,
+           panel_size = excluded.panel_size,
+           snapshot_mode = excluded.snapshot_mode,
+           blind_packet_digest = excluded.blind_packet_digest,
+           proposed_difficulty = excluded.proposed_difficulty,
+           dimensions_json = excluded.dimensions_json,
+           findings_json = excluded.findings_json,
+           filtered_no_triple_count = excluded.filtered_no_triple_count,
+           updated_at = excluded.updated_at`,
+      ).run(
+        evalRec.id,
+        sessionId,
+        judge.id,
+        judge.runtime,
+        outcome.submission.judgeModel,
+        outcome.submission.judgeFamily ?? judge.family,
+        judge.sameFamily ? 1 : 0,
+        panelSize,
+        attemptMode,
+        attemptPacket.packetDigest,
+        outcome.submission.proposedDifficulty,
+        JSON.stringify(cleanDimensions),
+        JSON.stringify(mergedFindings),
+        filteredNoTripleCount,
+        now,
+        now,
+      );
+
+      // Whitelist guard: ONLY accept memory verdicts for assets actually present in `packet.touchedMemories`
+      const allowedMemoryKeys = new Set(
+        (attemptPacket.touchedMemories ?? []).map((m) => `${m.assetKind}:${m.assetId}`),
+      );
+      for (const mv of outcome.submission.memoryVerdicts ?? []) {
+        const key = `${mv.assetKind}:${mv.assetId}`;
+        if (!allowedMemoryKeys.has(key)) continue;
+        const list = collectedMemoryVerdicts.get(key) ?? [];
+        list.push({
+          assetKind: mv.assetKind,
+          assetId: mv.assetId,
+          judgeModel: outcome.submission.judgeModel,
+          verdict: mv.verdict,
+          modelComplied: mv.modelComplied,
+          evidence: mv.evidence,
+        });
+        collectedMemoryVerdicts.set(key, list);
+      }
+    } catch (err) {
+      if (err instanceof TokenBudgetExceededError) {
+        recordAutomationStep(db, {
+          runId: options.runId ?? null,
+          stage: 'guard',
+          module: 'session_eval',
+          action: 'eval_budget_circuit_break',
+          targetKind: 'agent_session',
+          targetId: sessionId,
+          title: `Session eval paused by isolated daily token budget (${err.used}/${err.limit})`,
+          reason: err.message,
+          status: 'warning',
+        });
+        break;
+      }
+      recordAutomationStep(db, {
+        runId: options.runId ?? null,
+        stage: 'guard',
+        module: 'session_eval',
+        action: 'judge_failed',
+        targetKind: 'agent_session',
+        targetId: sessionId,
+        title: `Blind judge '${judge.id}' failed for session ${sessionId}`,
+        reason: redactText(err instanceof Error ? err.message : String(err)).slice(0, 400),
+        status: 'warning',
+      });
+    }
+  }
+
+  // Merge multi-judge memory verdicts conservatively (`confounded` on directional conflict)
+  // and settle Darwinian rule/memory deltas through the single unified entry!
+  if (collectedMemoryVerdicts.size > 0) {
+    const existingMemMap = new Map<string, SessionMemoryEvalRecord>(
+      listSessionMemoryEvals(db, evalRec.id).map((m) => [`${m.assetKind}:${m.assetId}`, m]),
+    );
+    const settlementEntries: MemoryVerdictSettlementInput[] = [];
+    for (const [key, list] of collectedMemoryVerdicts.entries()) {
+      const merged = mergeMultiJudgeMemoryVerdicts(
+        list.map((entry) => ({
+          judgeModel: entry.judgeModel,
+          verdict: entry.verdict,
+          modelComplied: entry.modelComplied,
+          evidence: entry.evidence,
+        })),
+      );
+      const first = list[0]!;
+      const existing = existingMemMap.get(key);
+      settlementEntries.push({
+        assetKind: first.assetKind,
+        assetId: first.assetId,
+        mountMode: existing?.mountMode ?? 'on_demand',
+        codeRefFresh: existing?.codeRefFresh ?? null,
+        scopeOverlapped: existing?.scopeOverlapped ?? true,
+        modelComplied: merged.modelComplied,
+        verdict: merged.verdict,
+        evalSource: 'blind_judge',
+        evidence: merged.evidence,
+      });
+    }
+    settleSessionMemoryVerdicts(db, {
+      evalId: evalRec.id,
+      sessionId,
+      projectKey: evalRec.projectKey,
+      entries: settlementEntries,
+      runId: options.runId,
+    });
+  }
+
+  // Fuse blind judge `proposedDifficulty` votes back into `session_eval.difficulty_tier`
+  // (preferring cross-family judge votes over same-family fallback).
+  const voteRows = db
+    .prepare<{ proposed_difficulty: string; same_family: number }>(
+      `SELECT proposed_difficulty, same_family
+         FROM session_eval_review
+        WHERE eval_id = ? AND proposed_difficulty IS NOT NULL
+        ORDER BY id ASC`,
+    )
+    .all(evalRec.id);
+  const crossVotes = voteRows
+    .filter(
+      (r) =>
+        r.same_family === 0 &&
+        (EVAL_DIFFICULTY_TIERS as readonly string[]).includes(r.proposed_difficulty),
+    )
+    .map((r) => r.proposed_difficulty as EvalDifficultyTier);
+  const effectiveVotes =
+    crossVotes.length > 0
+      ? crossVotes
+      : voteRows
+          .filter((r) => (EVAL_DIFFICULTY_TIERS as readonly string[]).includes(r.proposed_difficulty))
+          .map((r) => r.proposed_difficulty as EvalDifficultyTier);
+  if (effectiveVotes.length > 0) {
+    const basisObj = { ...(evalRec.difficultyBasis ?? {}) } as Record<string, unknown>;
+    const heuristicTierRaw =
+      typeof basisObj.heuristicTier === 'string' &&
+      (EVAL_DIFFICULTY_TIERS as readonly string[]).includes(basisObj.heuristicTier)
+        ? (basisObj.heuristicTier as EvalDifficultyTier)
+        : evalRec.difficultyTier ?? 'L2';
+    const fusedTier = fuseDifficultyWithJudgeVotes(heuristicTierRaw, effectiveVotes);
+    basisObj.heuristicTier = heuristicTierRaw;
+    basisObj.judgeVotes = effectiveVotes;
+    db.prepare(
+      `UPDATE session_eval
+          SET difficulty_tier = ?, difficulty_basis_json = ?
+        WHERE id = ?`,
+    ).run(fusedTier, JSON.stringify(basisObj), evalRec.id);
+  }
+
+  return getSessionEvalDetail(db, sessionId)!;
+}
+
+/**
+ * Decoupled scheduler worker:
+ * 1. Flushes any staged `session_harvest` eval candidates whose idle gate has expired.
+ * 2. Independently drains `latest_session_eval` rows lacking any `session_eval_review` (and not
+ *    yet marked `eval_judge_dispatched`), regardless of whether they entered via idle flush,
+ *    `archived`, `window_cutover`, or `item_advanced`, in bounded batches per tick so bursts of
+ *    >3 concurrent sessions are NEVER dropped permanently.
+ */
+export async function drainPendingBlindEvaluations(
+  db: Db,
+  options: {
+    batchLimit?: number;
+    evalConfigOverride?: Partial<InstallationEvalConfig>;
+    pluginEvaluators?: Array<{ pluginId: string; adapter: SessionEvaluatorAdapter }>;
+    pluginContextFactory?: (pluginId: string, signal?: AbortSignal) => PluginContext;
+    cliRuntimes?: { claude?: AgentRuntimePlugin; codex?: AgentRuntimePlugin };
+    fetchImpl?: typeof fetch;
+    securityPolicy?: PluginSecurityPolicy;
+    shouldStop?: () => boolean;
+    now?: Date;
+  } = {},
+): Promise<{
+  flushedCount: number;
+  dispatchedCount: number;
+  evaluatedSessionIds: string[];
+}> {
+  const baseEvalCfg = readInstallation().config?.eval ?? defaultEvalConfig();
+  const evalCfg: InstallationEvalConfig = {
+    ...baseEvalCfg,
+    ...(options.evalConfigOverride ?? {}),
+    judges: options.evalConfigOverride?.judges ?? baseEvalCfg.judges,
+  };
+  if (!evalCfg.enabled) {
+    return { flushedCount: 0, dispatchedCount: 0, evaluatedSessionIds: [] };
+  }
+
+  const flushed = flushReadySessionEvalGates(db, {
+    idleMinutes: evalCfg.idleMinutes,
+    ...(options.now ? { nowMs: options.now.getTime() } : {}),
+  });
+
+  const hasJudges =
+    evalCfg.cliCrossJudge ||
+    evalCfg.judges.length > 0 ||
+    (options.pluginEvaluators?.length ?? 0) > 0;
+  if (!hasJudges) {
+    return { flushedCount: flushed.length, dispatchedCount: 0, evaluatedSessionIds: [] };
+  }
+
+  const sink = createDatabaseTelemetrySink(db);
+  const initialBudget = sink.checkBudget?.(SESSION_EVAL_FEATURE, 'navmark_brain');
+  if (initialBudget && !initialBudget.allowed) {
+    return { flushedCount: flushed.length, dispatchedCount: 0, evaluatedSessionIds: [] };
+  }
+
+  const minRank = DIFFICULTY_RANK[evalCfg.minDifficultyForJudges] ?? 2;
+  const batchLimit = Math.min(Math.max(options.batchLimit ?? 3, 1), 20);
+
+  const pendingRows = db
+    .prepare<{ id: number; session_id: string; end_reason: EvalEndReason }>(
+      `SELECT se.id, se.session_id, se.end_reason
+         FROM latest_session_eval se
+        WHERE NOT EXISTS (
+                SELECT 1 FROM session_eval_review r WHERE r.eval_id = se.id
+              )
+          AND NOT EXISTS (
+                SELECT 1 FROM automation_step s
+                 WHERE s.module = 'session_eval'
+                   AND s.action = 'eval_judge_dispatched'
+                   AND s.target_id = 'eval:' || se.id
+              )
+          AND (
+                CASE se.difficulty_tier
+                  WHEN 'L4' THEN 4
+                  WHEN 'L3' THEN 3
+                  WHEN 'L2' THEN 2
+                  WHEN 'L1' THEN 1
+                  ELSE 2
+                END
+              ) >= ?
+        ORDER BY se.evaluated_at ASC, se.id ASC
+        LIMIT ?`,
+    )
+    .all(minRank, batchLimit);
+
+  const evaluatedSessionIds: string[] = [];
+  const MAX_TRANSIENT_ATTEMPTS = 3;
+  for (const row of pendingRows) {
+    if (options.shouldStop?.()) break;
+    const preBudget = sink.checkBudget?.(SESSION_EVAL_FEATURE, 'navmark_brain');
+    if (preBudget && !preBudget.allowed) break;
+
+    const targetKey = `eval:${row.id}`;
+    const dispatchStartStepId =
+      db
+        .prepare<{ max_id: number | null }>('SELECT MAX(id) AS max_id FROM automation_step')
+        .get()?.max_id ?? 0;
+    try {
+      await runSessionEvaluation(db, row.session_id, {
+        endReason: row.end_reason,
+        targetEvalId: row.id,
+        evalConfigOverride: options.evalConfigOverride,
+        pluginEvaluators: options.pluginEvaluators,
+        pluginContextFactory: options.pluginContextFactory,
+        cliRuntimes: options.cliRuntimes,
+        fetchImpl: options.fetchImpl,
+        securityPolicy: options.securityPolicy,
+      });
+    } catch {
+      // individual session eval errors are already audited inside runSessionEvaluation
+    }
+
+    const postReviewCount =
+      db
+        .prepare<{ cnt: number }>(
+          'SELECT COUNT(*) AS cnt FROM session_eval_review WHERE eval_id = ?',
+        )
+        .get(row.id)?.cnt ?? 0;
+    const postBudget = sink.checkBudget?.(SESSION_EVAL_FEATURE, 'navmark_brain');
+    if (postReviewCount === 0 && postBudget && !postBudget.allowed) {
+      // Paused by daily budget -> leave unmarked so the next day retries automatically
+      break;
+    }
+
+    if (postReviewCount > 0) {
+      recordAutomationStep(db, {
+        stage: 'dispatch',
+        module: 'session_eval',
+        action: 'eval_judge_dispatched',
+        targetKind: 'session_eval',
+        targetId: targetKey,
+        title: `Dispatched blind evaluation for session ${row.session_id} (eval #${row.id})`,
+        outputJson: { evalId: row.id, reviewsRecorded: postReviewCount },
+        status: 'ok',
+      });
+      evaluatedSessionIds.push(row.session_id);
+      continue;
+    }
+
+    // 0 reviews persisted: ONLY treat drift-isolation skip as terminal when NO sibling judge
+    // transiently failed during this dispatch pass (mixed panel: Codex skipped + Claude failed -> MUST retry!).
+    const hadTransientJudgeFailure = Boolean(
+      db
+        .prepare(
+          `SELECT 1 FROM automation_step
+            WHERE id > ?
+              AND module = 'session_eval'
+              AND action = 'judge_failed'
+              AND target_id = ?
+            LIMIT 1`,
+        )
+        .get(dispatchStartStepId, row.session_id),
+    );
+    const skippedForDrift =
+      !hadTransientJudgeFailure &&
+      Boolean(
+        db
+          .prepare(
+            `SELECT 1 FROM automation_step
+              WHERE id > ?
+                AND module = 'session_eval'
+                AND action = 'judge_skipped_drift_isolation'
+                AND target_id = ?
+              LIMIT 1`,
+          )
+          .get(dispatchStartStepId, targetKey),
+      );
+    if (skippedForDrift) {
+      recordAutomationStep(db, {
+        stage: 'dispatch',
+        module: 'session_eval',
+        action: 'eval_judge_dispatched',
+        targetKind: 'session_eval',
+        targetId: targetKey,
+        title: `Skipped blind evaluation for session ${row.session_id} (eval #${row.id}) due to drift isolation`,
+        outputJson: { evalId: row.id, reviewsRecorded: 0, skippedForDrift: true },
+        status: 'skipped',
+      });
+      continue;
+    }
+
+    // Transient failure -> retry up to MAX_TRANSIENT_ATTEMPTS before marking terminal
+    const priorFailedAttempts =
+      db
+        .prepare<{ cnt: number }>(
+          `SELECT COUNT(*) AS cnt
+             FROM automation_step
+            WHERE module = 'session_eval'
+              AND action = 'eval_judge_attempt_failed'
+              AND target_id = ?`,
+        )
+        .get(targetKey)?.cnt ?? 0;
+    const attemptNo = priorFailedAttempts + 1;
+    recordAutomationStep(db, {
+      stage: 'guard',
+      module: 'session_eval',
+      action: 'eval_judge_attempt_failed',
+      targetKind: 'session_eval',
+      targetId: targetKey,
+      title: `Blind evaluation attempt ${attemptNo}/${MAX_TRANSIENT_ATTEMPTS} produced 0 reviews for ${row.session_id}`,
+      outputJson: { evalId: row.id, attempt: attemptNo, maxAttempts: MAX_TRANSIENT_ATTEMPTS },
+      status: 'warning',
+    });
+    if (attemptNo >= MAX_TRANSIENT_ATTEMPTS) {
+      recordAutomationStep(db, {
+        stage: 'dispatch',
+        module: 'session_eval',
+        action: 'eval_judge_dispatched',
+        targetKind: 'session_eval',
+        targetId: targetKey,
+        title: `Exhausted ${MAX_TRANSIENT_ATTEMPTS} blind evaluation attempts for session ${row.session_id} (eval #${row.id})`,
+        outputJson: { evalId: row.id, reviewsRecorded: 0, exhaustedAttempts: attemptNo },
+        status: 'failed',
+      });
+    }
+  }
+
+  return {
+    flushedCount: flushed.length,
+    dispatchedCount: evaluatedSessionIds.length,
+    evaluatedSessionIds,
+  };
+}

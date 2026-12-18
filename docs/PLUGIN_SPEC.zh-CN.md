@@ -88,6 +88,7 @@ export interface NavMarkPlugin {
   issueTrackers?: IssueTrackerAdapter[];
   agentRuntimes?: AgentRuntimePlugin[];
   historyAdapters?: HistoryAdapter[];
+  sessionEvaluators?: SessionEvaluatorAdapter[];
   reranker?: RerankerAdapter;
   briefExtractor?: BriefExtractorAdapter;
   lifecyclePolicy?: LifecyclePolicyAdapter;
@@ -132,7 +133,7 @@ export default defineNavMarkPlugin((options = {}) => ({
 
 ### 多插件叠加与优先级规则
 
-- **列表型插槽**（`inboxSources`、`issueTrackers`、`agentRuntimes`、`historyAdapters`、`docProviders`、`launchTargets`、`quickTags`）：按注册顺序合并所有插件提供的适配器。
+- **列表型插槽**（`inboxSources`、`issueTrackers`、`agentRuntimes`、`historyAdapters`、`sessionEvaluators`、`docProviders`、`launchTargets`、`quickTags`）：按注册顺序合并所有插件提供的适配器。
 - **单例型插槽**（`reranker`、`briefExtractor`、`lifecyclePolicy`、`projectClassifier`）：后注册的外部插件优先生效。
 - **安全脱敏策略**（`securityPolicy`）：跨所有已注册插件聚合（`extraLeakPathGlobs` 去重合并、`preserveSignedMediaHost` 逻辑或、`collectLiveSecrets` 合并并在内存中缓存 `60s`）。
 
@@ -557,7 +558,15 @@ export interface StageExecutionResult<TOutput = unknown> {
 export interface RuntimeContext extends PluginContext {}
 
 export interface RuntimeSyncContext extends RuntimeContext {
+  /**
+   * 写入外部运行时会话元数据。
+   * 当省略 `preRunmark` 时，仅在该外部会话首次被观测且处于活跃运行态时由内核自动补拍 `WorkspaceRunmark`；
+   * 首次同步即已归档/完结的历史老会话不会补拍假基线（标记 `snapshotAvailability = 'unavailable'`）。
+   */
   upsertExternalSession(input: ExternalSessionUpsertInput): void;
+  /**
+   * 提交已沉淀会话收割数据，支持附带可选 `injectedTopicIds`、`signals` 与 `signalCoverage` 遥测计数。
+   */
   ingestSettledSessionTree(submission: ExternalHarvestSubmission): Promise<void>;
 }
 
@@ -654,6 +663,97 @@ export interface HistoryAdapter {
   shouldSkipRawLine(headAscii: string, byteLength: number): boolean;
   parseLine(record: Record<string, unknown>, meta: SessionMetaAccumulator): NormalizedHistoryEntry[];
   sessionIdFromPath?(filePath: string): string | null;
+}
+```
+
+---
+
+### 4.4b `sessionEvaluators` (`SessionEvaluatorAdapter[]`)
+
+可选的自定义盲审裁判适配器插槽（例如企业内部大模型网关）。所有返回指摘均由开源内核 0 Token 静态三元组校验器（`filePath + line + trigger + consequence`）无差别过滤，不享任何豁免特权。
+
+```ts
+export type SignalCoverageState = 'measured' | 'unavailable';
+export type EvalSnapshotMode = 'live_workspace' | 'git_commit_snapshot' | 'diff_only_snapshot';
+
+export interface SessionEvalSignalCounters {
+  modelId?: string | null;
+  effort?: string | null;
+  reasoningVisibility?: 'plaintext' | 'summary' | 'encrypted' | 'absent' | 'unknown';
+  humanTurns?: number | null;
+  humanInterrupts?: number | null;
+  correctionTurns?: number | null;
+  readCalls?: number | null;
+  searchCalls?: number | null;
+  editCalls?: number | null;
+  editFailures?: number | null;
+  cmdCalls?: number | null;
+  cmdFailures?: number | null;
+  retryLoops?: number | null;
+  readsBeforeFirstEdit?: number | null;
+  f2pObserved?: boolean | null;
+}
+
+export interface BlindEvalPacket {
+  packetDigest: string;
+  taskKind: 'coding' | 'investigation';
+  snapshotMode: EvalSnapshotMode;
+  postHeadSha: string | null;
+  taskSpecMarkdown: string;
+  frozenDiffText: string;
+  changedFiles: string[];
+  deterministicSignals: Record<string, number | string | boolean | null>;
+  signalCoverage: Record<string, SignalCoverageState>;
+  verificationSummary: string;
+  anonymizedTimeline: Array<{ turn: number; role: 'user' | 'assistant' | 'tool'; summary: string }>;
+  touchedMemories?: Array<{
+    assetKind: 'rule' | 'topic' | 'doc_digest' | 'root_cause' | 'handoff';
+    assetId: string;
+    mountMode: 'inline' | 'context_bundle' | 'on_demand' | 'handoff_resume';
+    codeRefFresh: boolean | null;
+    summary: string;
+  }>;
+}
+
+export interface EvalJudgementSubmission {
+  judgeModel: string;
+  judgeFamily?: string;
+  proposedDifficulty: 'L1' | 'L2' | 'L3' | 'L4';
+  dimensions: Array<{
+    dimension: 'understanding' | 'tool_use' | 'reasoning' | 'problem_solving';
+    baseAnchorScore: 1 | 3 | 5 | null;
+    penalizedByFindingIds: string[];
+    confidence: 'high' | 'medium' | 'low';
+    evidenceRefs: Array<{ kind: 'turn' | 'tool' | 'file'; ref: string; line?: number }>;
+    rationale: string;
+  }>;
+  findings: Array<{
+    findingId: string;
+    severity: 'must_fix' | 'should_fix' | 'nit';
+    filePath: string;
+    lineStart: number;
+    lineEnd?: number;
+    trigger: string;
+    consequence: string;
+  }>;
+  memoryVerdicts?: Array<{
+    assetKind: 'rule' | 'topic' | 'doc_digest' | 'root_cause' | 'handoff';
+    assetId: string;
+    verdict: 'helped' | 'ignored_valid' | 'misleading_stale' | 'false_trigger' | 'no_effect' | 'confounded';
+    modelComplied: boolean | null;
+    evidence: string;
+  }>;
+}
+
+export interface SessionEvaluatorAdapter {
+  readonly id: string;
+  readonly label: LocalizedText;
+  readonly judgeFamily: 'anthropic' | 'openai' | 'google' | 'deepseek' | 'qwen' | 'meta' | 'other';
+  isAvailable(ctx: PluginContext): Promise<boolean> | boolean;
+  evaluateSession(
+    ctx: PluginContext,
+    params: { cwd: string; packet: BlindEvalPacket },
+  ): Promise<EvalJudgementSubmission>;
 }
 ```
 

@@ -11,8 +11,10 @@ import {
   DEFAULT_DAILY_AGENT_TOKEN_LIMIT,
   getDailyAgentTokenLimit,
   getDailyTokenLimit,
+  getEvalDailyTokenLimit,
   listAutomationSteps,
   todayBrainTokensUsed,
+  todayEvalTokensUsed,
 } from './automationAudit.js';
 import { knowledgeMetrics } from './knowledgeMetrics.js';
 import { INLINE_RULE_MAX_CHARS } from './ruleAttribution.js';
@@ -63,6 +65,11 @@ export function computeDualTokenSummary(
       ? Math.min(999, Math.round((runtimeUsed / runtimeLimit) * 1000) / 10)
       : null;
 
+  const evalLimit = getEvalDailyTokenLimit(db);
+  const evalUsed = todayEvalTokensUsed(db, now);
+  const evalPct =
+    evalLimit > 0 ? Math.min(999, Math.round((evalUsed / evalLimit) * 1000) / 10) : null;
+
   return {
     brain: {
       todayUsed: brainUsed,
@@ -76,6 +83,12 @@ export function computeDualTokenSummary(
       pct: runtimePct,
       estimated: runtimeEstimated,
       autoCircuitBroken: runtimeLimit > 0 && runtimeUsed >= runtimeLimit,
+    },
+    sessionEval: {
+      todayUsed: evalUsed,
+      dailyLimit: evalLimit,
+      pct: evalPct,
+      circuitBroken: evalLimit > 0 && evalUsed >= evalLimit,
     },
   };
 }
@@ -244,6 +257,8 @@ export function computeEvolutionScorecard(
     .get(since);
 
   let harvestedSessions = 0;
+  let confirmedSessions = 0;
+  let pendingSessions = 0;
   let firstPassReviewCount = 0;
   let reworkedCount = 0;
   let rolledBackCount = 0;
@@ -251,19 +266,26 @@ export function computeEvolutionScorecard(
     const harvAgg = db
       .prepare<{
         total: number;
+        confirmed: number;
+        pending: number;
         first_pass: number;
         reworked: number;
         rolled_back: number;
       }>(
         `SELECT COUNT(*) AS total,
-                COALESCE(SUM(CASE WHEN human_outcome IN ('pending','accepted') AND rework_commits_count = 0 AND COALESCE(review_verdict, 'pass') != 'block' THEN 1 ELSE 0 END), 0) AS first_pass,
-                COALESCE(SUM(CASE WHEN human_outcome = 'reworked' OR rework_commits_count > 0 THEN 1 ELSE 0 END), 0) AS reworked,
-                COALESCE(SUM(CASE WHEN human_outcome = 'rolled_back' THEN 1 ELSE 0 END), 0) AS rolled_back
-           FROM session_harvest
-          WHERE created_at >= ?`,
+                COALESCE(SUM(CASE WHEN sh.human_outcome <> 'pending' THEN 1 ELSE 0 END), 0) AS confirmed,
+                COALESCE(SUM(CASE WHEN sh.human_outcome = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
+                COALESCE(SUM(CASE WHEN sh.human_outcome = 'accepted' AND sh.rework_commits_count = 0 AND COALESCE(sh.review_verdict, 'pass') <> 'block' AND COALESCE(se.reverted, 0) = 0 THEN 1 ELSE 0 END), 0) AS first_pass,
+                COALESCE(SUM(CASE WHEN sh.human_outcome = 'reworked' OR sh.rework_commits_count > 0 THEN 1 ELSE 0 END), 0) AS reworked,
+                COALESCE(SUM(CASE WHEN sh.human_outcome = 'rolled_back' OR COALESCE(se.reverted, 0) = 1 THEN 1 ELSE 0 END), 0) AS rolled_back
+           FROM session_harvest sh
+           LEFT JOIN latest_session_eval se ON se.session_id = sh.session_id
+          WHERE sh.created_at >= ?`,
       )
       .get(since);
     harvestedSessions = Number(harvAgg?.total ?? 0);
+    confirmedSessions = Number(harvAgg?.confirmed ?? 0);
+    pendingSessions = Number(harvAgg?.pending ?? 0);
     firstPassReviewCount = Number(harvAgg?.first_pass ?? 0);
     reworkedCount = Number(harvAgg?.reworked ?? 0);
     rolledBackCount = Number(harvAgg?.rolled_back ?? 0);
@@ -327,12 +349,14 @@ export function computeEvolutionScorecard(
     },
     execution: {
       harvestedSessions,
+      confirmedSessions,
+      pendingSessions,
       firstPassReviewCount,
       reworkedCount,
       rolledBackCount,
       firstPassRate:
-        harvestedSessions > 0
-          ? Number((firstPassReviewCount / harvestedSessions).toFixed(3))
+        confirmedSessions > 0
+          ? Number((firstPassReviewCount / confirmedSessions).toFixed(3))
           : null,
     },
     knowledgeAndHeal: {

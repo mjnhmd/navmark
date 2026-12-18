@@ -610,18 +610,15 @@ export async function evaluateSessionRules(
         }
       }
     } else {
+      // Abolished default `helped` whitewashing in Zero-LLM mode:
+      // without causal evidence from blind judge or verified feedback, conservatively mark `confounded` / `no_effect`.
       for (const { evalRow } of needLlm) {
-        const cleanPass =
-          changedFiles.length > 0 &&
-          (reviewVerdict === 'pass' || reviewVerdict === null) &&
-          Number(harvest.rework_commits_count ?? 0) === 0 &&
-          humanOutcome !== 'reworked';
         const fallbackVerdict: RuleEvaluationVerdict =
-          needLlm.length > 1 ? 'confounded' : cleanPass ? 'helped' : 'confounded';
+          needLlm.length > 1 ? 'confounded' : 'no_effect';
         applyVerdict(
           evalRow,
           fallbackVerdict,
-          'Deterministic trajectory attribution (Zero-LLM mode)',
+          'Deterministic trajectory attribution (Zero-LLM mode: no unverified helped credit)',
           false,
         );
       }

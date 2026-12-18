@@ -23,6 +23,7 @@ import type {
 import { redactCredentials } from '../shared/redactor.js';
 import { claudeCodeHistoryAdapter } from './adapters/claudeCode.js';
 import { codexHistoryAdapter } from './adapters/codex.js';
+import { geminiAntigravityHistoryAdapter } from './adapters/geminiAntigravity.js';
 import { HistoryProjectResolver } from './projectResolver.js';
 
 const CHUNK_SIZE = 64 * 1024;
@@ -34,6 +35,7 @@ const MAX_STORED_MESSAGE_CHARS = 12_000;
 export const BUILTIN_HISTORY_ADAPTERS: readonly HistoryAdapter[] = [
   claudeCodeHistoryAdapter,
   codexHistoryAdapter,
+  geminiAntigravityHistoryAdapter,
 ];
 
 export interface DiscoveredTranscriptFile {
@@ -632,6 +634,149 @@ export function indexSingleSessionFile(
         )
         .run(filePath, adapter.harness, inode, sizeBytes, mtimeMs, newOffset, status, sessionId, now);
     });
+
+    // Idempotently register a lightweight `agent_session` row in main DB so pure JSONL sessions
+    // (Gemini / Antigravity / historical Claude & Codex) satisfy `session_eval -> agent_session` FK.
+    if (db) {
+      try {
+        let userTurns = 0;
+        let cmdCalls = 0;
+        let cmdFailures = 0;
+        const touchedFilesSet = new Set<string>();
+        for (const entry of rawEntries) {
+          if (entry.kind === 'message' && entry.role === 'user') userTurns += 1;
+          else if (entry.kind === 'command') cmdCalls += 1;
+          else if (entry.kind === 'error_fix') cmdFailures += 1;
+          for (const tf of entry.touchedFiles ?? []) {
+            if (tf) touchedFilesSet.add(tf);
+          }
+        }
+        const existingMain = db
+          .prepare<{
+            session_id: string;
+            model: string | null;
+            turn_count: number;
+            changed_files_json: string;
+            metadata_json: string;
+          }>(
+            'SELECT session_id, model, turn_count, changed_files_json, metadata_json FROM agent_session WHERE session_id = ? LIMIT 1',
+          )
+          .get(sessionId);
+
+        const historyMeta = {
+          source: 'history_backfill',
+          harness: adapter.harness,
+          filePath,
+          snapshotAvailability: 'unavailable',
+          historyWatermark: `hist:${newOffset}`,
+          historySignals: {
+            humanTurns: userTurns,
+            cmdCalls,
+            cmdFailures,
+            touchedFilesCount: touchedFilesSet.size,
+          },
+        };
+
+        if (!existingMain) {
+          db.prepare(
+            `INSERT OR IGNORE INTO agent_session (
+               session_id, session_role, runtime_plugin, origin, project_key, cwd, branch,
+               title, status, model, settled, turn_count, changed_files_json,
+               external_created_at, external_updated_at, last_synced_at, metadata_json,
+               created_at, updated_at
+             ) VALUES (?, 'main', ?, 'external', ?, ?, ?, ?, 'idle', ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).run(
+            sessionId,
+            adapter.harness,
+            resolved.projectKey,
+            meta.cwd ?? resolved.historyProject ?? 'unknown',
+            meta.gitBranch,
+            redactedTitle.slice(0, 300),
+            meta.model,
+            userTurns,
+            JSON.stringify([...touchedFilesSet].slice(0, 100)),
+            meta.startedAt ?? mtimeIso,
+            meta.updatedAt ?? mtimeIso,
+            now,
+            JSON.stringify(historyMeta),
+            now,
+            now,
+          );
+        } else {
+          let prevMeta: Record<string, unknown> = {};
+          try {
+            const parsedMeta = JSON.parse(existingMain.metadata_json || '{}') as unknown;
+            if (parsedMeta && typeof parsedMeta === 'object' && !Array.isArray(parsedMeta)) {
+              prevMeta = parsedMeta as Record<string, unknown>;
+            }
+          } catch {
+            prevMeta = {};
+          }
+          let prevFiles: string[] = [];
+          try {
+            const parsedFiles = JSON.parse(existingMain.changed_files_json || '[]') as unknown;
+            if (Array.isArray(parsedFiles)) prevFiles = parsedFiles.map((f) => String(f));
+          } catch {
+            prevFiles = [];
+          }
+          const freshFiles = [...touchedFilesSet].slice(0, 100);
+          const mergedFiles = canAppend
+            ? [...new Set([...prevFiles, ...touchedFilesSet])].slice(0, 100)
+            : freshFiles;
+          const prevHistSig =
+            prevMeta.historySignals &&
+            typeof prevMeta.historySignals === 'object' &&
+            !Array.isArray(prevMeta.historySignals)
+              ? (prevMeta.historySignals as Record<string, unknown>)
+              : {};
+          // Only accumulate onto prior counts on true incremental append (`canAppend === true`).
+          // On file truncation, replacement, or full re-index from offset 0, replace counts cleanly
+          // so turns/commands/failures never double-count.
+          const nextHumanTurns = canAppend
+            ? Number(prevHistSig.humanTurns ?? 0) + userTurns
+            : userTurns;
+          const nextCmdCalls = canAppend
+            ? Number(prevHistSig.cmdCalls ?? 0) + cmdCalls
+            : cmdCalls;
+          const nextCmdFailures = canAppend
+            ? Number(prevHistSig.cmdFailures ?? 0) + cmdFailures
+            : cmdFailures;
+          const nextMeta = {
+            ...prevMeta,
+            historyWatermark: `hist:${newOffset}`,
+            historyFilePath: filePath,
+            historySignals: {
+              humanTurns: nextHumanTurns,
+              cmdCalls: nextCmdCalls,
+              cmdFailures: nextCmdFailures,
+              touchedFilesCount: mergedFiles.length,
+            },
+          };
+          db.prepare(
+            `UPDATE agent_session
+                SET model = COALESCE(agent_session.model, ?),
+                    turn_count = CASE WHEN ? = 1 THEN MAX(agent_session.turn_count, ?) ELSE ? END,
+                    changed_files_json = ?,
+                    external_updated_at = COALESCE(?, agent_session.external_updated_at),
+                    metadata_json = ?,
+                    updated_at = ?
+              WHERE session_id = ?`,
+          ).run(
+            meta.model,
+            canAppend ? 1 : 0,
+            nextHumanTurns,
+            nextHumanTurns,
+            JSON.stringify(mergedFiles),
+            meta.updatedAt ?? mtimeIso,
+            JSON.stringify(nextMeta),
+            now,
+            sessionId,
+          );
+        }
+      } catch {
+        // mainDb may be opened readonly or minimal test fixture without agent_session
+      }
+    }
 
     writeHistoryObservedAt(historyDb, now);
     return { updated: true, sessionId };

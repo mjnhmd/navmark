@@ -96,7 +96,7 @@ describe('src/server HTTP API, plugin boundary fault-isolation & SPA serving', (
       expect(healthRes.status).toBe(200);
       const healthJson = (await healthRes.json()) as { ok: boolean; schemaVersion: number };
       expect(healthJson.ok).toBe(true);
-      expect(healthJson.schemaVersion).toBe(1);
+      expect(healthJson.schemaVersion).toBe(2);
 
       const bootRes = await fetch(`${base}/api/bootstrap`);
       expect(bootRes.status).toBe(200);

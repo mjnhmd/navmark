@@ -38,6 +38,7 @@ import type {
   PluginSecurityPolicy,
   ProjectClassifierAdapter,
   RerankerAdapter,
+  SessionEvaluatorAdapter,
   TrackerCommentHistoryEntry,
   TrackerCommentPreview,
 } from '../shared/pluginSdk.js';
@@ -286,6 +287,16 @@ export class PluginRegistry {
     for (const plugin of this.plugins.values()) {
       for (const ha of plugin.historyAdapters ?? []) {
         list.push({ pluginId: plugin.id, adapter: ha });
+      }
+    }
+    return list;
+  }
+
+  getSessionEvaluators(): Array<RegisteredAdapter<SessionEvaluatorAdapter>> {
+    const list: Array<RegisteredAdapter<SessionEvaluatorAdapter>> = [];
+    for (const plugin of this.plugins.values()) {
+      for (const evaluator of plugin.sessionEvaluators ?? []) {
+        list.push({ pluginId: plugin.id, adapter: evaluator });
       }
     }
     return list;

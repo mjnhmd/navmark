@@ -51,8 +51,13 @@ export interface ActiveMcpWindowState {
   lastActivityAtMs: number;
   toolCallCount: number;
   onDemandReadRuleIds: number[];
+  deliveredTopicIds: number[];
+  deliveredSourceIds: number[];
+  deliveredRootCauseIds: number[];
+  deliveredHandoffSessionIds: string[];
   commandsRan: HarvestedCommandRun[];
   detours: TrajectoryDetour[];
+  adoptedHookSession?: boolean;
 }
 
 function safeRealpath(p: string): string {
@@ -252,9 +257,78 @@ export class McpObservationWindowManager {
     }
 
     if (!this.active) {
+      // Reuse an active hook_passive session on the same workspace to avoid duplicate sessions
+      const coReal = safeRealpath(ws.checkoutRoot);
+      const repoReal = safeRealpath(proj.repoPath);
+      const activeHookRows = this.db
+        .prepare<{
+          session_id: string;
+          cwd: string;
+          worktree_path: string | null;
+          branch: string | null;
+          item_id: string | null;
+          updated_at: string;
+        }>(
+          `SELECT session_id, cwd, worktree_path, branch, item_id, updated_at
+             FROM agent_session
+            WHERE origin = 'hook_passive'
+              AND settled = 0
+              AND status = 'running'
+              AND ephemeral_readonly = 0
+            ORDER BY updated_at DESC
+            LIMIT 10`,
+        )
+        .all();
+
+      const adoptedHook = activeHookRows.find((row) => {
+        const updatedMs = Date.parse(row.updated_at);
+        if (Number.isFinite(updatedMs) && nowMs - updatedMs > Math.max(this.idleLeaseMs, 20 * 60_000)) {
+          return false;
+        }
+        const rowDir = safeRealpath(row.worktree_path ?? row.cwd);
+        const dirMatch = rowDir === coReal || rowDir === repoReal;
+        const branchMatch = !ws.branch || !row.branch || row.branch === ws.branch;
+        return dirMatch && branchMatch;
+      });
+
+      const preRunmark = this.baselineRunmark ?? captureWorkspaceRunmark(ws.checkoutRoot);
+      if (adoptedHook) {
+        const adoptedSession = getAgentSession(this.db, adoptedHook.session_id);
+        this.active = {
+          sessionId: adoptedHook.session_id,
+          windowSeq: this.windowSeq,
+          projectKey: proj.projectKey,
+          checkoutRoot: ws.checkoutRoot,
+          repoPath: proj.repoPath,
+          branch: ws.branch ?? adoptedHook.branch,
+          itemId: params.itemIdHint ?? adoptedHook.item_id ?? null,
+          preRunmark: adoptedSession?.preRunmark ?? preRunmark,
+          openedAtMs: nowMs,
+          lastActivityAtMs: nowMs,
+          toolCallCount: 1,
+          onDemandReadRuleIds: [],
+          deliveredTopicIds: [],
+          deliveredSourceIds: [],
+          deliveredRootCauseIds: [],
+          deliveredHandoffSessionIds: [],
+          commandsRan: [],
+          detours: [],
+          adoptedHookSession: true,
+        };
+        if (params.itemIdHint && !adoptedHook.item_id) {
+          upsertAgentSession(this.db, {
+            sessionId: adoptedHook.session_id,
+            cwd: adoptedHook.cwd,
+            itemId: params.itemIdHint,
+            status: 'running',
+            settled: false,
+          });
+        }
+        return { ...this.active };
+      }
+
       this.windowSeq += 1;
       const sessionId = `mcp:${this.pidTag}:${this.windowSeq}`;
-      const preRunmark = this.baselineRunmark ?? captureWorkspaceRunmark(ws.checkoutRoot);
       this.active = {
         sessionId,
         windowSeq: this.windowSeq,
@@ -268,8 +342,13 @@ export class McpObservationWindowManager {
         lastActivityAtMs: nowMs,
         toolCallCount: 1,
         onDemandReadRuleIds: [],
+        deliveredTopicIds: [],
+        deliveredSourceIds: [],
+        deliveredRootCauseIds: [],
+        deliveredHandoffSessionIds: [],
         commandsRan: [],
         detours: [],
+        adoptedHookSession: false,
       };
 
       upsertAgentSession(this.db, {
@@ -297,15 +376,25 @@ export class McpObservationWindowManager {
       this.active.itemId = params.itemIdHint;
     }
 
-    upsertAgentSession(this.db, {
-      sessionId: this.active.sessionId,
-      cwd: this.active.repoPath,
-      branch: ws.branch,
-      itemId: this.active.itemId,
-      status: 'running',
-      settled: false,
-      turnCount: this.active.toolCallCount,
-    });
+    if (!this.active.adoptedHookSession) {
+      upsertAgentSession(this.db, {
+        sessionId: this.active.sessionId,
+        cwd: this.active.repoPath,
+        branch: ws.branch,
+        itemId: this.active.itemId,
+        status: 'running',
+        settled: false,
+        turnCount: this.active.toolCallCount,
+      });
+    } else if (params.itemIdHint) {
+      upsertAgentSession(this.db, {
+        sessionId: this.active.sessionId,
+        cwd: this.active.repoPath,
+        itemId: this.active.itemId,
+        status: 'running',
+        settled: false,
+      });
+    }
     return { ...this.active };
   }
 
@@ -347,6 +436,73 @@ export class McpObservationWindowManager {
     }
   }
 
+  recordKnowledgeDelivered(params: {
+    topicIds?: readonly number[];
+    sourceIds?: readonly number[];
+    rootCauseIds?: readonly number[];
+    handoffSessionIds?: readonly string[];
+  }): void {
+    if (!this.active) return;
+    for (const id of params.topicIds ?? []) {
+      if (Number.isInteger(id) && id > 0 && !this.active.deliveredTopicIds.includes(id)) {
+        this.active.deliveredTopicIds.push(id);
+      }
+    }
+    for (const id of params.sourceIds ?? []) {
+      if (Number.isInteger(id) && id > 0 && !this.active.deliveredSourceIds.includes(id)) {
+        this.active.deliveredSourceIds.push(id);
+      }
+    }
+    for (const id of params.rootCauseIds ?? []) {
+      if (Number.isInteger(id) && id > 0 && !this.active.deliveredRootCauseIds.includes(id)) {
+        this.active.deliveredRootCauseIds.push(id);
+      }
+    }
+    for (const sid of params.handoffSessionIds ?? []) {
+      const clean = sid.trim();
+      if (clean && !this.active.deliveredHandoffSessionIds.includes(clean)) {
+        this.active.deliveredHandoffSessionIds.push(clean);
+      }
+    }
+    const existing = getAgentSession(this.db, this.active.sessionId);
+    if (existing) {
+      const prevMeta = existing.metadata;
+      const prevTopics = Array.isArray(prevMeta.deliveredTopicIds)
+        ? (prevMeta.deliveredTopicIds as number[])
+        : [];
+      const prevSources = Array.isArray(prevMeta.deliveredSourceIds)
+        ? (prevMeta.deliveredSourceIds as number[])
+        : [];
+      const prevRootCauses = Array.isArray(prevMeta.deliveredRootCauseIds)
+        ? (prevMeta.deliveredRootCauseIds as number[])
+        : [];
+      const prevHandoffs = Array.isArray(prevMeta.deliveredHandoffSessionIds)
+        ? (prevMeta.deliveredHandoffSessionIds as string[])
+        : [];
+      const mergedTopics = [...new Set([...prevTopics, ...this.active.deliveredTopicIds])];
+      const mergedSources = [...new Set([...prevSources, ...this.active.deliveredSourceIds])];
+      const mergedRootCauses = [
+        ...new Set([...prevRootCauses, ...this.active.deliveredRootCauseIds]),
+      ];
+      const mergedHandoffs = [
+        ...new Set([...prevHandoffs, ...this.active.deliveredHandoffSessionIds]),
+      ];
+      this.db
+        .prepare('UPDATE agent_session SET metadata_json = ?, updated_at = ? WHERE session_id = ?')
+        .run(
+          JSON.stringify({
+            ...prevMeta,
+            deliveredTopicIds: mergedTopics,
+            deliveredSourceIds: mergedSources,
+            deliveredRootCauseIds: mergedRootCauses,
+            deliveredHandoffSessionIds: mergedHandoffs,
+          }),
+          nowIso(),
+          this.active.sessionId,
+        );
+    }
+  }
+
   recordCommandRun(run: HarvestedCommandRun, detour?: TrajectoryDetour): void {
     if (!this.active) return;
     this.active.commandsRan.push(run);
@@ -364,13 +520,24 @@ export class McpObservationWindowManager {
       return { settledSessionId: null, ephemeral: false };
     }
 
+    if (win.adoptedHookSession) {
+      // Do not overwrite lifecycle or mark ephemeral on an active hook_passive session
+      this.baselineRunmark = captureWorkspaceRunmark(win.checkoutRoot);
+      return { settledSessionId: win.sessionId, ephemeral: false };
+    }
+
     const existing = getAgentSession(this.db, win.sessionId);
     const wsDiff = diffWorkspaceRunmark(win.checkoutRoot, win.preRunmark);
     this.baselineRunmark = wsDiff.postRunmark;
 
     const itemId = existing?.itemId ?? win.itemId;
+    const isInvestigation =
+      win.toolCallCount >= 2 ||
+      win.deliveredTopicIds.length > 0 ||
+      win.deliveredSourceIds.length > 0 ||
+      Boolean(itemId);
     const isEphemeralReadonly =
-      !itemId &&
+      !isInvestigation &&
       wsDiff.allChangedFiles.length === 0 &&
       wsDiff.commitShas.length === 0 &&
       win.commandsRan.length === 0;
@@ -402,9 +569,14 @@ export class McpObservationWindowManager {
         commandsRan: win.commandsRan,
         detours: win.detours,
         onDemandReadRuleIds: win.onDemandReadRuleIds,
+        injectedTopicIds: win.deliveredTopicIds,
         harvestSource: 'mcp_callback',
       },
-      { triggerEvolution: true },
+      {
+        injectedTopicIds: win.deliveredTopicIds,
+        triggerEvolution: true,
+        finalizeEndReason: 'window_cutover',
+      },
     );
 
     return { settledSessionId: win.sessionId, ephemeral: false };

@@ -9,8 +9,8 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { resolve, sep } from 'node:path';
 
 import { nowIso } from './ids.js';
 import type {
@@ -33,13 +33,25 @@ function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string } {
 }
 
 function hashFileOrMissing(root: string, relPath: string): string {
-  const full = resolve(root, relPath);
-  if (!full.startsWith(root) || !existsSync(full)) return 'DELETED';
+  const cleanRel = relPath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!cleanRel || cleanRel.split('/').includes('..')) return 'OUT_OF_ROOT';
   try {
-    const st = statSync(full);
-    if (!st.isFile()) return 'DIR';
-    if (st.size > 5 * 1024 * 1024) return `LARGE:${st.size}:${Math.trunc(st.mtimeMs)}`;
-    return createHash('sha256').update(readFileSync(full)).digest('hex').slice(0, 24);
+    const canonicalRoot = realpathSync(resolve(root));
+    const full = resolve(canonicalRoot, cleanRel);
+    if (!full.startsWith(`${canonicalRoot}${sep}`) && full !== canonicalRoot) {
+      return 'OUT_OF_ROOT';
+    }
+    if (!existsSync(full)) return 'DELETED';
+    // Never follow symlinks (prevents escaping repo root via symlinked dirty files)
+    const lst = lstatSync(full);
+    if (lst.isSymbolicLink()) return 'SYMLINK';
+    if (!lst.isFile()) return 'DIR';
+    const canonicalFile = realpathSync(full);
+    if (!canonicalFile.startsWith(`${canonicalRoot}${sep}`) && canonicalFile !== canonicalRoot) {
+      return 'OUT_OF_ROOT';
+    }
+    if (lst.size > 5 * 1024 * 1024) return `LARGE:${lst.size}:${Math.trunc(lst.mtimeMs)}`;
+    return createHash('sha256').update(readFileSync(canonicalFile)).digest('hex').slice(0, 24);
   } catch {
     return 'UNREADABLE';
   }
@@ -174,17 +186,45 @@ export interface WorkspaceRunmarkDiff {
   sessionDirtyFiles: string[];
   untrackedSessionFiles: string[];
   preDirtyViolations: string[];
+  unattributableFiles: string[];
   allChangedFiles: string[];
 }
 
 export function diffWorkspaceRunmark(
   workspaceDir: string,
   preRunmark: WorkspaceRunmark | null,
-  options: { inputsFingerprint?: string | null } = {},
+  options: {
+    inputsFingerprint?: string | null;
+    earlyEditedFiles?: readonly string[];
+    sessionStartHeadSha?: string | null;
+    preExistingDirtyFiles?: readonly string[];
+  } = {},
 ): WorkspaceRunmarkDiff {
   const root = resolve(workspaceDir);
   const postRunmark = captureWorkspaceRunmark(root, options);
   const preDirty = preRunmark?.dirtyFileHashes ?? {};
+  const normRel = (p: string): string => {
+    const normRoot = root.replace(/\\/g, '/').replace(/\/+$/, '');
+    let s = p.replace(/\\/g, '/').trim();
+    if (normRoot && s.startsWith(`${normRoot}/`)) {
+      s = s.slice(normRoot.length + 1);
+    }
+    return s.replace(/^\.\//, '');
+  };
+  // Only allow early-edit attribution when `sessionStartHeadSha` is explicitly recorded and still
+  // matches `preRunmark.headSha` (otherwise we cannot prove the edit happened on the same baseline).
+  const canClaimEarly =
+    Boolean(options.earlyEditedFiles?.length) &&
+    Boolean(options.sessionStartHeadSha) &&
+    Boolean(preRunmark?.headSha) &&
+    options.sessionStartHeadSha === preRunmark!.headSha;
+  const earlyEditedSet = new Set(
+    canClaimEarly ? (options.earlyEditedFiles ?? []).map(normRel).filter(Boolean) : [],
+  );
+  const hasExplicitPreDirtyList = options.preExistingDirtyFiles !== undefined;
+  const preExistingDirtySet = new Set(
+    (options.preExistingDirtyFiles ?? []).map(normRel).filter(Boolean),
+  );
 
   const commitShas: string[] = [];
   const committedFilesSet = new Set<string>();
@@ -235,12 +275,27 @@ export function diffWorkspaceRunmark(
   const sessionDirtyFiles: string[] = [];
   const untrackedSessionFiles: string[] = [];
   const preDirtyViolations: string[] = [];
+  const unattributableFiles: string[] = [];
 
   for (const [file, postHash] of Object.entries(postRunmark.dirtyFileHashes)) {
     const preHash = preDirty[file];
     if (preHash === undefined) {
       sessionDirtyFiles.push(file);
       if (untrackedSet.has(file)) untrackedSessionFiles.push(file);
+    } else if (earlyEditedSet.has(file)) {
+      // Early file_edit arrived before 5s-delayed preRunmark capture:
+      // - When the caller provides an authoritative `preExistingDirtyFiles` list and the file was
+      //   NOT pre-existing dirty (`preHash === postHash`), claim it cleanly.
+      // - Otherwise (normal <50ms hook zero-disk-scan without pre-session `git status`), mark it
+      //   `unattributable` so it is neither blamed as a `preDirtyViolation` nor silently claimed as
+      //   clean session work / T+7d survival denominator.
+      if (hasExplicitPreDirtyList && !preExistingDirtySet.has(file) && preHash === postHash) {
+        sessionDirtyFiles.push(file);
+        if (untrackedSet.has(file)) untrackedSessionFiles.push(file);
+      } else {
+        unattributableFiles.push(file);
+        sessionDirtyFiles.push(file);
+      }
     } else if (preHash !== postHash) {
       preDirtyViolations.push(file);
       sessionDirtyFiles.push(file);
@@ -249,8 +304,17 @@ export function diffWorkspaceRunmark(
 
   // Also check if a pre-dirty file was committed during the session
   for (const file of committedFilesSet) {
-    if (preDirty[file] !== undefined && !preDirtyViolations.includes(file)) {
-      preDirtyViolations.push(file);
+    if (preDirty[file] !== undefined) {
+      if (earlyEditedSet.has(file)) {
+        if (
+          (!hasExplicitPreDirtyList || preExistingDirtySet.has(file)) &&
+          !unattributableFiles.includes(file)
+        ) {
+          unattributableFiles.push(file);
+        }
+      } else if (!preDirtyViolations.includes(file)) {
+        preDirtyViolations.push(file);
+      }
     }
   }
 
@@ -265,6 +329,7 @@ export function diffWorkspaceRunmark(
     sessionDirtyFiles: sessionDirtyFiles.sort(),
     untrackedSessionFiles: untrackedSessionFiles.sort(),
     preDirtyViolations: preDirtyViolations.sort(),
+    unattributableFiles: unattributableFiles.sort(),
     allChangedFiles,
   };
 }

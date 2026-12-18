@@ -303,11 +303,11 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
           command: buildHookCommand(nodeExec, hookScriptPath, 'UserPromptSubmit', navHome),
         },
         PostToolUse: {
-          matcher: 'Bash|Edit|Write|MultiEdit',
+          matcher: 'Bash|Edit|Write|MultiEdit|Read|Grep|Glob|LS',
           command: buildHookCommand(nodeExec, hookScriptPath, 'PostToolUse', navHome),
         },
         PostToolUseFailure: {
-          matcher: 'Bash',
+          matcher: 'Bash|Edit|Write|MultiEdit',
           command: buildHookCommand(nodeExec, hookScriptPath, 'PostToolUseFailure', navHome),
         },
         Stop: {
@@ -377,9 +377,16 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
           matcher: 'startup|resume|clear',
           command: buildHookCommand(nodeExec, hookScriptPath, 'SessionStart', navHome),
         },
+        UserPromptSubmit: {
+          command: buildHookCommand(nodeExec, hookScriptPath, 'UserPromptSubmit', navHome),
+        },
         PostToolUse: {
-          matcher: 'Bash|Edit|Write|apply_patch|exec_command',
+          matcher: 'Bash|Edit|Write|apply_patch|exec_command|Read|Grep|Glob|LS',
           command: buildHookCommand(nodeExec, hookScriptPath, 'PostToolUse', navHome),
+        },
+        PostToolUseFailure: {
+          matcher: 'Bash|Edit|Write|apply_patch|exec_command',
+          command: buildHookCommand(nodeExec, hookScriptPath, 'PostToolUseFailure', navHome),
         },
         Stop: {
           command: buildHookCommand(nodeExec, hookScriptPath, 'Stop', navHome),

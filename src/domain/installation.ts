@@ -22,9 +22,22 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 
-import { DEFAULT_HOST, DEFAULT_PORT, type LocaleCode } from './types.js';
+import { findAiPreset } from '../shared/aiPresets.js';
+import {
+  DEFAULT_HOST,
+  DEFAULT_PORT,
+  EVAL_DIFFICULTY_TIERS,
+  EVAL_MODEL_FAMILIES,
+  type EvalDifficultyTier,
+  type EvalJudgeConfig,
+  type EvalModelFamily,
+  type InstallationEvalConfig,
+  type LocaleCode,
+} from './types.js';
 
 export const INSTALLATION_VERSION = 1;
+export const DEFAULT_EVAL_DAILY_TOKEN_LIMIT = 1_500_000;
+export const DEFAULT_EVAL_IDLE_MINUTES = 20;
 
 export const DEFAULT_CANDIDATE_ROOTS = [
   '~/code',
@@ -83,6 +96,7 @@ export interface InstallationConfig {
   defaultRuntime?: string;
   plugins: InstallationPluginEntry[];
   ai: InstallationAi;
+  eval?: InstallationEvalConfig;
   schedule: InstallationSchedule;
   server: InstallationServer;
   localDeviceId?: string;
@@ -176,6 +190,110 @@ export function detectSystemLocale(): LocaleCode {
   return 'en';
 }
 
+export function defaultEvalConfig(): InstallationEvalConfig {
+  return {
+    enabled: true,
+    idleMinutes: DEFAULT_EVAL_IDLE_MINUTES,
+    minDifficultyForJudges: 'L2',
+    dailyTokenLimit: DEFAULT_EVAL_DAILY_TOKEN_LIMIT,
+    cliCrossJudge: false,
+    judges: [],
+  };
+}
+
+export function normalizeEvalConfig(
+  raw: unknown,
+  userHome: string = homedir(),
+): InstallationEvalConfig {
+  const base = defaultEvalConfig();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+  const obj = raw as Record<string, unknown>;
+  const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : base.enabled;
+  const idleMinutes =
+    typeof obj.idleMinutes === 'number' &&
+    Number.isFinite(obj.idleMinutes) &&
+    obj.idleMinutes >= 1 &&
+    obj.idleMinutes <= 240
+      ? Math.round(obj.idleMinutes)
+      : base.idleMinutes;
+  const minDifficultyForJudges: EvalDifficultyTier =
+    typeof obj.minDifficultyForJudges === 'string' &&
+    (EVAL_DIFFICULTY_TIERS as readonly string[]).includes(obj.minDifficultyForJudges)
+      ? (obj.minDifficultyForJudges as EvalDifficultyTier)
+      : base.minDifficultyForJudges;
+  const dailyTokenLimit =
+    typeof obj.dailyTokenLimit === 'number' &&
+    Number.isSafeInteger(obj.dailyTokenLimit) &&
+    obj.dailyTokenLimit >= 0
+      ? obj.dailyTokenLimit
+      : base.dailyTokenLimit;
+  const cliCrossJudge = obj.cliCrossJudge === true;
+
+  const judges: EvalJudgeConfig[] = [];
+  if (Array.isArray(obj.judges)) {
+    const seenIds = new Set<string>();
+    for (const item of obj.judges.slice(0, 16)) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const kind =
+        rec.kind === 'openai-compatible' ||
+        rec.kind === 'claude-cli' ||
+        rec.kind === 'codex-cli'
+          ? rec.kind
+          : 'openai-compatible';
+      const model = typeof rec.model === 'string' ? rec.model.trim() : '';
+      if (!model) continue;
+      const id =
+        typeof rec.id === 'string' && rec.id.trim()
+          ? rec.id.trim().slice(0, 80)
+          : `${kind}:${model}`.slice(0, 80);
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+
+      const presetId =
+        typeof rec.preset === 'string' && rec.preset.trim() ? rec.preset.trim() : undefined;
+      const preset = findAiPreset(presetId);
+      const baseUrl =
+        typeof rec.baseUrl === 'string' && rec.baseUrl.trim()
+          ? rec.baseUrl.trim()
+          : preset?.baseUrl || undefined;
+      const envVar =
+        typeof rec.envVar === 'string' && rec.envVar.trim()
+          ? rec.envVar.trim()
+          : preset?.envVar || undefined;
+      const tokenFile =
+        typeof rec.tokenFile === 'string' && rec.tokenFile.trim()
+          ? expandTilde(rec.tokenFile.trim(), userHome)
+          : undefined;
+      const family =
+        typeof rec.family === 'string' &&
+        (EVAL_MODEL_FAMILIES as readonly string[]).includes(rec.family)
+          ? (rec.family as EvalModelFamily)
+          : undefined;
+
+      judges.push({
+        id,
+        kind,
+        model,
+        ...(presetId ? { preset: presetId } : {}),
+        ...(baseUrl ? { baseUrl } : {}),
+        ...(envVar ? { envVar } : {}),
+        ...(tokenFile ? { tokenFile } : {}),
+        ...(family ? { family } : {}),
+      });
+    }
+  }
+
+  return {
+    enabled,
+    idleMinutes,
+    minDifficultyForJudges,
+    dailyTokenLimit,
+    cliCrossJudge,
+    judges,
+  };
+}
+
 export function defaultInstallationConfig(userHome: string = homedir()): InstallationConfig {
   const navHome = installationHome(userHome);
   const dataDir = join(navHome, 'data');
@@ -197,6 +315,7 @@ export function defaultInstallationConfig(userHome: string = homedir()): Install
     agents: [],
     plugins: [],
     ai: { mode: 'disabled' },
+    eval: defaultEvalConfig(),
     schedule: {
       enabled: false,
       time: '03:30',
@@ -311,6 +430,8 @@ function normalizeConfig(raw: Record<string, unknown>, userHome: string): Instal
       : {}),
   };
 
+  const evalCfg = normalizeEvalConfig(raw.eval, userHome);
+
   return {
     version: INSTALLATION_VERSION,
     locale,
@@ -326,6 +447,7 @@ function normalizeConfig(raw: Record<string, unknown>, userHome: string): Instal
       : {}),
     plugins,
     ai,
+    eval: evalCfg,
     schedule,
     server,
     ...(typeof raw.localDeviceId === 'string' && raw.localDeviceId.trim()

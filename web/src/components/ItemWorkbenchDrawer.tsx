@@ -9,6 +9,7 @@ import {
   describeError,
   getAgentSessionDiffApi,
   getItemWorkbenchApi,
+  getSessionEvalApi,
   listRuntimesApi,
   newIdempotencyKey,
   openRuntimeAppApi,
@@ -18,9 +19,14 @@ import {
   refreshItemPlainBriefApi,
   retireRuleApi,
   rollbackAgentSessionApi,
+  runSessionEvalApi,
   startAgentSessionApi,
   stopAgentSessionApi,
+  submitEvalFindingVerdictApi,
+  updateSessionHumanOutcomeApi,
   type AgentSessionDiffResult,
+  type EvalDimensionKey,
+  type HumanOutcome,
   type ItemStatus,
   type ItemWorkbenchDetail,
   type LaunchTarget,
@@ -28,6 +34,8 @@ import {
   type ReviewVerdict,
   type RuleEvaluation,
   type RuntimeDescriptorView,
+  type SessionEvalDetail,
+  type SessionEvalResponse,
   type TrackerCommentSyncResult,
   type WorktreeMode,
 } from '../api';
@@ -114,6 +122,9 @@ export function ItemWorkbenchDrawer({
   const [trackerSyncOpen, setTrackerSyncOpen] = useState(false);
   const [trackerPreview, setTrackerPreview] = useState<TrackerCommentSyncResult | null>(null);
   const [trackerCustomBody, setTrackerCustomBody] = useState('');
+
+  const [sessionEvalRes, setSessionEvalRes] = useState<SessionEvalResponse | null>(null);
+  const [evalBusy, setEvalBusy] = useState<string | null>(null);
 
   const triggerFocusRef = useRef<HTMLElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -284,6 +295,87 @@ export function ItemWorkbenchDrawer({
   const staleness = data?.staleness ?? null;
   const triggeredRules = data?.triggeredRules ?? [];
   const checkouts = data?.checkouts ?? [];
+
+  useEffect(() => {
+    if (!open || !activeSession?.sessionId) {
+      setSessionEvalRes(null);
+      return;
+    }
+    let cancelled = false;
+    getSessionEvalApi(activeSession.sessionId)
+      .then((res) => {
+        if (!cancelled) setSessionEvalRes(res);
+      })
+      .catch(() => {
+        if (!cancelled) setSessionEvalRes(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, activeSession?.sessionId]);
+
+  const handleRunSessionEval = async () => {
+    if (!activeSession) return;
+    setEvalBusy('run');
+    try {
+      const res = await runSessionEvalApi(activeSession.sessionId, { forceJudges: true });
+      setSessionEvalRes({ status: 'evaluated', evalDetail: res.evalDetail, stagedCandidate: null });
+      onNotice?.(pick('Session evaluation updated.', '会话体检卡已生成。'));
+    } catch (err) {
+      onNotice?.(describeError(err).text);
+    } finally {
+      setEvalBusy(null);
+    }
+  };
+
+  const handleFindingVerdict = async (
+    reviewId: number,
+    findingId: string,
+    verdict: 'confirmed' | 'false_positive',
+  ) => {
+    if (!activeSession) return;
+    setEvalBusy(`finding:${reviewId}:${findingId}`);
+    try {
+      const res = await submitEvalFindingVerdictApi(
+        activeSession.sessionId,
+        reviewId,
+        findingId,
+        verdict,
+      );
+      setSessionEvalRes({ status: 'evaluated', evalDetail: res.evalDetail, stagedCandidate: null });
+      onNotice?.(
+        verdict === 'false_positive'
+          ? pick(
+              'Marked false positive — dimension stars restored immediately (0 LLM calls).',
+              '已标记为瞎挑刺，对应维度星级已无损恢复（零 LLM 调用）。',
+            )
+          : pick('Marked finding as accurate.', '已确认该条指摘抓得准。'),
+      );
+    } catch (err) {
+      onNotice?.(describeError(err).text);
+    } finally {
+      setEvalBusy(null);
+    }
+  };
+
+  const handleUpdateOutcome = async (outcome: HumanOutcome) => {
+    if (!activeSession) return;
+    setEvalBusy(`outcome:${outcome}`);
+    try {
+      await updateSessionHumanOutcomeApi(activeSession.sessionId, outcome);
+      const refreshed = await getSessionEvalApi(activeSession.sessionId).catch(() => null);
+      if (refreshed) setSessionEvalRes(refreshed);
+      if (item) await loadDetail(item.id, true);
+      onChanged?.();
+      onNotice?.(pick(`Session outcome set to ${outcome}.`, `会话结果已标记为 ${outcome}。`));
+    } catch (err) {
+      onNotice?.(describeError(err).text);
+    } finally {
+      setEvalBusy(null);
+    }
+  };
+
+  const evalDetail: SessionEvalDetail | null = sessionEvalRes?.evalDetail ?? null;
 
   const subSessions = useMemo(() => {
     if (!data) return [];
@@ -1488,6 +1580,228 @@ export function ItemWorkbenchDrawer({
                   </div>
                 ) : null}
               </section>
+
+              {activeSession ? (
+                <section className="wb-section eval-card" aria-label={t('eval.title')}>
+                  <div className="wb-section-head">
+                    <h3>{t('eval.title')}</h3>
+                    <div className="eval-card-head-actions">
+                      {evalDetail?.eval.difficultyTier ? (
+                        <span className="badge mono">{evalDetail.eval.difficultyTier}</span>
+                      ) : null}
+                      {evalDetail?.eval.modelId ? (
+                        <span className="badge mono">{evalDetail.eval.modelId}</span>
+                      ) : null}
+                      {localLaunchEnabled ? (
+                        <button
+                          type="button"
+                          className="btn btn-quiet"
+                          disabled={evalBusy === 'run'}
+                          onClick={() => void handleRunSessionEval()}
+                        >
+                          {evalBusy === 'run'
+                            ? pick('Evaluating…', '体检中…')
+                            : evalDetail
+                              ? t('eval.reEvaluate')
+                              : t('eval.generateCard')}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {!evalDetail ? (
+                    <p className="muted" style={{ margin: '6px 0 0', fontSize: 12.5 }}>
+                      {sessionEvalRes?.status === 'staged'
+                        ? pick(
+                            'Session snapshot staged — waiting for 20m idle gate, or click "Generate Eval Card" now.',
+                            '已暂存本次净改动快照，静默收工门禁后自动体检，或点击「立即生成体检卡」。',
+                          )
+                        : pick(
+                            'No capability card yet. Click "Generate Eval Card" to inspect L0 probes & optional blind review.',
+                            '暂无能力体检卡，点击「立即生成体检卡」即可计算确定性指标与盲审结果。',
+                          )}
+                    </p>
+                  ) : (
+                    <>
+                      <div className="eval-l0-strip mono">
+                        <span>
+                          {pick('Verify', '验证')}: {evalDetail.eval.verificationTier}
+                        </span>
+                        <span>
+                          {pick('Snapshot', '快照')}: {evalDetail.eval.snapshotMode}
+                        </span>
+                        <span>
+                          +{evalDetail.eval.linesAdded}/-{evalDetail.eval.linesRemoved}
+                        </span>
+                        {evalDetail.eval.readsBeforeFirstEdit !== null ? (
+                          <span>
+                            {pick('Pre-edit reads', '落刀前探查')}:{' '}
+                            {evalDetail.eval.readsBeforeFirstEdit}
+                          </span>
+                        ) : null}
+                        {evalDetail.eval.retryLoops !== null ? (
+                          <span>
+                            {pick('Retries', '重试循环')}: {evalDetail.eval.retryLoops}
+                          </span>
+                        ) : null}
+                        {evalDetail.eval.survivalRate7d !== null ? (
+                          <span>
+                            7d: {Math.round(evalDetail.eval.survivalRate7d * 100)}%
+                          </span>
+                        ) : null}
+                      </div>
+
+                      {localLaunchEnabled ? (
+                        <div className="eval-outcome-bar">
+                          <span className="muted">{pick('Outcome', '人工验收')}:</span>
+                          {(
+                            [
+                              { id: 'accepted' as const, label: pick('Accepted', '一次通过') },
+                              { id: 'reworked' as const, label: pick('Reworked', '打回返工') },
+                              { id: 'rolled_back' as const, label: pick('Rolled Back', '已回滚') },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              className={`eval-chip-btn${evalDetail.humanOutcome === opt.id ? ' is-active' : ''}`}
+                              disabled={Boolean(evalBusy)}
+                              onClick={() => void handleUpdateOutcome(opt.id)}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+
+                      <div className="eval-dim-grid">
+                        {(
+                          [
+                            'understanding',
+                            'tool_use',
+                            'reasoning',
+                            'problem_solving',
+                          ] as EvalDimensionKey[]
+                        ).map((dimKey) => {
+                          const agg = evalDetail.aggregatedDimensions[dimKey];
+                          const stars =
+                            agg.score === 5
+                              ? '★★★★★'
+                              : agg.score === 3
+                                ? '★★★☆☆'
+                                : agg.score === 1
+                                  ? '★☆☆☆☆'
+                                  : agg.status === 'na'
+                                    ? 'N/A'
+                                    : pick('L0 Only', '纯 L0');
+                          return (
+                            <div key={dimKey} className="eval-dim-cell">
+                              <div className="eval-dim-name">{t(`eval.dim.${dimKey}`)}</div>
+                              <div
+                                className={`eval-dim-stars mono${
+                                  agg.score === 5
+                                    ? ' is-hi'
+                                    : agg.score === 1
+                                      ? ' is-lo'
+                                      : ''
+                                }`}
+                              >
+                                {stars}
+                              </div>
+                              {agg.notes.length > 0 ? (
+                                <small className="muted eval-dim-note">{agg.notes[0]}</small>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {evalDetail.reviews.some((r) => r.findings.length > 0) ? (
+                        <div className="eval-findings-block">
+                          <h4>{pick('Blind Review Findings', '盲审证据指摘')}</h4>
+                          <ul className="eval-findings-list">
+                            {evalDetail.reviews.flatMap((rev) =>
+                              rev.findings.map((f) => (
+                                <li
+                                  key={`${rev.id}:${f.findingId}`}
+                                  className={`eval-finding-item${
+                                    f.userVerdict === 'false_positive' ? ' is-dismissed' : ''
+                                  }`}
+                                >
+                                  <div className="eval-finding-top">
+                                    <span className={`wb-finding-sev wb-finding-${f.severity}`}>
+                                      {f.severity}
+                                    </span>
+                                    <code className="mono">
+                                      {f.filePath}:{f.lineStart}
+                                    </code>
+                                    <span className="muted mono">{rev.judgeModel}</span>
+                                  </div>
+                                  <p className="eval-finding-body">
+                                    <strong>{pick('Trigger', '触发')}:</strong> {f.trigger} →{' '}
+                                    <strong>{pick('Impact', '后果')}:</strong> {f.consequence}
+                                  </p>
+                                  {localLaunchEnabled ? (
+                                    <div className="eval-finding-actions">
+                                      <button
+                                        type="button"
+                                        className={`eval-chip-btn${
+                                          f.userVerdict === 'confirmed' ? ' is-ok' : ''
+                                        }`}
+                                        disabled={Boolean(evalBusy)}
+                                        onClick={() =>
+                                          void handleFindingVerdict(rev.id, f.findingId, 'confirmed')
+                                        }
+                                      >
+                                        ✓ {t('eval.finding.confirm')}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className={`eval-chip-btn${
+                                          f.userVerdict === 'false_positive' ? ' is-warn' : ''
+                                        }`}
+                                        disabled={Boolean(evalBusy)}
+                                        onClick={() =>
+                                          void handleFindingVerdict(
+                                            rev.id,
+                                            f.findingId,
+                                            'false_positive',
+                                          )
+                                        }
+                                      >
+                                        ✕ {t('eval.finding.falsePositive')}
+                                      </button>
+                                    </div>
+                                  ) : null}
+                                </li>
+                              )),
+                            )}
+                          </ul>
+                        </div>
+                      ) : null}
+
+                      {evalDetail.memories.length > 0 ? (
+                        <div className="eval-memory-escort">
+                          <h4>{t('eval.memoryEscort')}</h4>
+                          <ul className="eval-memory-list">
+                            {evalDetail.memories.map((m) => (
+                              <li key={m.id} className="eval-memory-row">
+                                <span className={`eval-verdict-tag is-${m.verdict}`}>
+                                  {m.verdict}
+                                </span>
+                                <code className="mono">
+                                  {m.assetKind}#{m.assetId}
+                                </code>
+                                <span className="muted">{m.evidence ?? m.mountMode}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ) : null}
+                    </>
+                  )}
+                </section>
+              ) : null}
 
               <details
                 className="wb-section wb-tech-drawer-details"

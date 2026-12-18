@@ -12,9 +12,11 @@ import {
   getLaunchTargets,
   getMaintenance,
   getPluginsApi,
+  getSystemEvalApi,
   getSystemStatus,
   probeLocalAiApi,
   runMaintenance,
+  saveSystemEvalApi,
   saveSystemSetupApi,
   syncWorkspacesApi,
   testSystemAiDraftApi,
@@ -22,7 +24,9 @@ import {
   updateSystemLocaleApi,
   type AiTestDraftResult,
   type DirectoryBrowserResponse,
+  type EvalDifficultyTier,
   type InstallationConfig,
+  type InstallationEvalConfig,
   type LaunchTarget,
   type LocalAiProbeResult,
   type LocaleCode,
@@ -31,6 +35,7 @@ import {
   type PluginLaunchTargetOption,
   type PluginSummaryView,
   type RuntimeDescriptorView,
+  type SystemEvalResponse,
   type SystemStatusResponse,
 } from '../api';
 import {
@@ -157,6 +162,15 @@ export function SystemPage({
   const [savingAi, setSavingAi] = useState(false);
   const aiFormDirtyRef = useRef(false);
 
+  // Tab 3: Session Eval & Cross-Model Blind Judge state
+  const [evalInfo, setEvalInfo] = useState<SystemEvalResponse | null>(null);
+  const [evalEnabled, setEvalEnabled] = useState(true);
+  const [evalCliCrossJudge, setEvalCliCrossJudge] = useState(false);
+  const [evalIdleMinutes, setEvalIdleMinutes] = useState(20);
+  const [evalMinDifficulty, setEvalMinDifficulty] = useState<EvalDifficultyTier>('L2');
+  const [evalDailyTokenLimit, setEvalDailyTokenLimit] = useState(1_500_000);
+  const [savingEval, setSavingEval] = useState(false);
+
   // Tab 4: Plugins, AI Plugin Builder & Schedule state
   const [newPluginInput, setNewPluginInput] = useState('');
   const [savingPlugins, setSavingPlugins] = useState(false);
@@ -232,6 +246,16 @@ export function SystemPage({
     void load();
     probeLocalAiApi()
       .then((probe) => setLocalProbe(probe))
+      .catch(() => {});
+    getSystemEvalApi(true)
+      .then((res) => {
+        setEvalInfo(res);
+        setEvalEnabled(res.eval.enabled);
+        setEvalCliCrossJudge(res.eval.cliCrossJudge);
+        setEvalIdleMinutes(res.eval.idleMinutes);
+        setEvalMinDifficulty(res.eval.minDifficultyForJudges);
+        setEvalDailyTokenLimit(res.eval.dailyTokenLimit);
+      })
       .catch(() => {});
   }, [load]);
 
@@ -653,6 +677,47 @@ export function SystemPage({
       showToast(describeError(err).text, 'err');
     } finally {
       setSavingAi(false);
+    }
+  };
+
+  const handleSaveEvalSettings = async (override?: Partial<InstallationEvalConfig>) => {
+    setSavingEval(true);
+    try {
+      const payload: Partial<InstallationEvalConfig> = {
+        enabled: evalEnabled,
+        cliCrossJudge: evalCliCrossJudge,
+        idleMinutes: Math.max(1, Math.min(240, Math.round(evalIdleMinutes || 20))),
+        minDifficultyForJudges: evalMinDifficulty,
+        dailyTokenLimit: Math.max(0, Math.round(evalDailyTokenLimit || 0)),
+        ...override,
+      };
+      const res = await saveSystemEvalApi(payload);
+      setEvalEnabled(res.eval.enabled);
+      setEvalCliCrossJudge(res.eval.cliCrossJudge);
+      setEvalIdleMinutes(res.eval.idleMinutes);
+      setEvalMinDifficulty(res.eval.minDifficultyForJudges);
+      setEvalDailyTokenLimit(res.eval.dailyTokenLimit);
+      setEvalInfo((prev) =>
+        prev
+          ? { ...prev, eval: res.eval, tokenBudget: res.tokenBudget }
+          : { eval: res.eval, tokenBudget: res.tokenBudget, cliAvailability: null },
+      );
+      showToast(
+        res.eval.cliCrossJudge
+          ? pick(
+              'Session eval saved (Cross-Family CLI Blind Review ENABLED).',
+              '会话评测配置已保存（双 CLI 跨阵营盲审已开启）。',
+            )
+          : pick(
+              'Session eval saved (Pure-Local Tier A deterministic mode).',
+              '会话评测配置已保存（纯本地确定性档位 A）。',
+            ),
+        'ok',
+      );
+    } catch (err) {
+      showToast(describeError(err).text, 'err');
+    } finally {
+      setSavingEval(false);
     }
   };
 
@@ -1801,6 +1866,154 @@ export function SystemPage({
                     : pick('Save AI Settings', '保存 AI 大脑设置')}
               </button>
             </div>
+          </section>
+
+          {/* Session Capability Eval & Opt-In Cross-Model Blind Review */}
+          <section className="system-panel eval-sys-panel" aria-label={t('eval.title')}>
+            <div className="system-panel-head">
+              <div>
+                <h2>{t('eval.title')}</h2>
+                <p className="muted" style={{ margin: '4px 0 0' }}>
+                  {t('eval.subtitle')}
+                </p>
+              </div>
+              <span className="sys-mini-badge mono is-ok">
+                {(evalInfo?.eval.judges.length ?? 0) > 0
+                  ? pick('Tier C · Multi-Model Jury', '档位 C · 多模型陪审团')
+                  : evalCliCrossJudge
+                    ? pick('Tier B · CLI Cross-Judge', '档位 B · 双 CLI 互评')
+                    : pick('Tier A · Pure Local (0-Token)', '档位 A · 纯本地零外发')}
+              </span>
+            </div>
+
+            <div className="eval-sys-cli-strip">
+              <div className="eval-sys-cli-badges">
+                <span
+                  className={`sys-mini-badge mono ${
+                    evalInfo?.cliAvailability?.claudeCli.available ? 'is-ok' : 'is-warn'
+                  }`}
+                >
+                  Claude CLI:{' '}
+                  {evalInfo?.cliAvailability?.claudeCli.available
+                    ? pick('Ready', '就绪')
+                    : pick('Not detected', '未检测到')}
+                </span>
+                <span
+                  className={`sys-mini-badge mono ${
+                    evalInfo?.cliAvailability?.codexCli.available ? 'is-ok' : 'is-warn'
+                  }`}
+                >
+                  Codex CLI:{' '}
+                  {evalInfo?.cliAvailability?.codexCli.available
+                    ? pick('Ready', '就绪')
+                    : pick('Not detected', '未检测到')}
+                </span>
+                {evalInfo?.tokenBudget ? (
+                  <span className="sys-mini-badge mono">
+                    {pick('Today Eval Tokens', '今日评测消耗')}:{' '}
+                    {evalInfo.tokenBudget.todayUsed.toLocaleString('en-US')} /{' '}
+                    {evalInfo.tokenBudget.dailyLimit.toLocaleString('en-US')}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+
+            {!remoteReadOnly ? (
+              <div className="eval-sys-form">
+                <label className="sys-check-toggle">
+                  <input
+                    type="checkbox"
+                    checked={evalEnabled}
+                    onChange={(e) => setEvalEnabled(e.target.checked)}
+                  />
+                  <span>
+                    {pick(
+                      'Enable automatic session evaluation on session-end gate',
+                      '启用收工门禁自动会话能力体检（默认档位 A 零 Token）',
+                    )}
+                  </span>
+                </label>
+
+                <label className="sys-check-toggle eval-optin-toggle">
+                  <input
+                    type="checkbox"
+                    checked={evalCliCrossJudge}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setEvalCliCrossJudge(next);
+                      void handleSaveEvalSettings({ cliCrossJudge: next });
+                    }}
+                  />
+                  <span>
+                    <strong>{t('eval.cliCrossJudge')}</strong>
+                    <small className="muted" style={{ display: 'block', marginTop: 2 }}>
+                      {t('eval.cliCrossJudgeHint')}
+                    </small>
+                  </span>
+                </label>
+
+                <div className="sys-ai-row-2">
+                  <div className="field">
+                    <label htmlFor="eval-idle-min">
+                      {pick('Session-End Idle Gate (minutes)', '静默收工门禁（分钟）')}
+                    </label>
+                    <input
+                      id="eval-idle-min"
+                      type="number"
+                      min={1}
+                      max={240}
+                      className="input mono"
+                      value={evalIdleMinutes}
+                      onChange={(e) => setEvalIdleMinutes(Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="eval-min-diff">
+                      {pick('Min Difficulty for Blind Judges', '盲审最低客观难度')}
+                    </label>
+                    <select
+                      id="eval-min-diff"
+                      className="select mono"
+                      value={evalMinDifficulty}
+                      onChange={(e) =>
+                        setEvalMinDifficulty(e.target.value as EvalDifficultyTier)
+                      }
+                    >
+                      <option value="L1">L1+</option>
+                      <option value="L2">L2+ (Recommended)</option>
+                      <option value="L3">L3+</option>
+                      <option value="L4">L4 Only</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label htmlFor="eval-daily-limit">{t('eval.budgetIsolated')}</label>
+                  <input
+                    id="eval-daily-limit"
+                    type="number"
+                    min={0}
+                    step={100000}
+                    className="input mono"
+                    value={evalDailyTokenLimit}
+                    onChange={(e) => setEvalDailyTokenLimit(Number(e.target.value))}
+                  />
+                </div>
+
+                <div className="sys-action-bar">
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={savingEval}
+                    onClick={() => void handleSaveEvalSettings()}
+                  >
+                    {savingEval
+                      ? pick('Saving…', '保存中…')
+                      : pick('Save Eval Settings', '保存评测设置')}
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </section>
         </div>
       ) : null}

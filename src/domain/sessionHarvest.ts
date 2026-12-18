@@ -21,20 +21,35 @@ import { recordAgentRuntimeUsage } from './automationAudit.js';
 import { recordImplicitNegativeSample } from './correctionLoop.js';
 import { redactCredentialsPreserveSignedMedia } from './credentialTripwire.js';
 import { NotFoundError, ValidationError } from './errors.js';
+import {
+  captureEvalDiffSnapshot,
+  computeObjectiveDifficultyTier,
+  inferModelFamily,
+} from './evalSnapshot.js';
 import { distillBugRootCause } from './experienceDistill.js';
 import { nowIso } from './ids.js';
 import { redactText } from './projectKey.js';
-import { evaluateSessionRules, recordRuleInjections } from './ruleAttribution.js';
+import { recordRuleInjections } from './ruleAttribution.js';
+import {
+  backfillMemoryVerdictsOnRollback,
+  evaluateSessionMemoriesDeterministic,
+} from './sessionMemoryEval.js';
 import {
   HARVEST_SOURCES,
   HUMAN_OUTCOMES,
+  type EvalCandidateSnapshot,
+  type EvalEndReason,
+  type EvalTaskKind,
+  type EvalVerificationTier,
   type ForensicBriefPayload,
   type HarvestedCommandRun,
   type HarvestSource,
   type HumanOutcome,
   type ReviewFindingEntry,
   type ReviewVerdict,
+  type SessionEvalRecord,
   type SessionHarvest,
+  type SignalCoverageState,
   type TrajectoryDetour,
 } from './types.js';
 import { diffWorkspaceRunmark, parseStoredRunmark } from './workspaceRunmark.js';
@@ -170,6 +185,566 @@ export function listSessionHarvests(
   return rows.map(mapHarvestRow);
 }
 
+function resolveSessionVerificationTier(
+  db: Db,
+  itemId: string | null,
+  commandsRan: readonly HarvestedCommandRun[],
+  staleAfterPass: boolean,
+): EvalVerificationTier {
+  if (staleAfterPass) return 'stale';
+  if (itemId) {
+    const checks = db
+      .prepare<{ result: string; attestation_tier: string }>(
+        'SELECT result, attestation_tier FROM item_verification WHERE item_id = ?',
+      )
+      .all(itemId);
+    if (checks.some((c) => c.result === 'passed' && c.attestation_tier === 'host_attested')) {
+      return 'host_attested';
+    }
+    if (checks.some((c) => c.result === 'passed' && c.attestation_tier === 'hook_attested')) {
+      return 'hook_attested';
+    }
+    if (checks.some((c) => c.result === 'passed' && c.attestation_tier === 'human')) {
+      return 'human';
+    }
+    if (checks.some((c) => c.result === 'stale')) {
+      return 'stale';
+    }
+    if (checks.some((c) => c.result === 'passed' && c.attestation_tier === 'unattested')) {
+      return 'unattested';
+    }
+  }
+  const hasCorroboratedPass = commandsRan.some(
+    (c) => (c.matchedContract === 'test' || c.matchedContract === 'check') && c.corroborated && c.passed === true,
+  );
+  if (hasCorroboratedPass) return 'hook_attested';
+  const hasAnyPass = commandsRan.some((c) => c.passed === true);
+  if (hasAnyPass) return 'unattested';
+  return 'none';
+}
+
+export function computeEvalEpoch(
+  lastEventWatermark: string,
+  postCodeFingerprint: string | null | undefined,
+): string {
+  return createHash('sha256')
+    .update(`${lastEventWatermark}:${postCodeFingerprint ?? 'readonly'}`)
+    .digest('hex')
+    .slice(0, 16);
+}
+
+/**
+ * Commit a staged `evalCandidate` from `session_harvest.metadata_json` into the official `session_eval`
+ * ledger once a True Session-End Gate condition holds (`idle_lease`, `committed_quiet`,
+ * `item_advanced`, `archived`, `window_cutover`, `manual`).
+ */
+export function commitStagedSessionEval(
+  db: Db,
+  sessionId: string,
+  endReason: EvalEndReason,
+  options: { now?: string; runId?: string | null } = {},
+): SessionEvalRecord | null {
+  const session = getAgentSession(db, sessionId);
+  if (!session) return null;
+  const harvest = getSessionHarvest(db, sessionId);
+  const candidate = (harvest?.metadata?.evalCandidate as EvalCandidateSnapshot | undefined) ?? null;
+
+  const now = options.now ?? nowIso();
+  const historyMeta =
+    session.metadata && typeof session.metadata === 'object'
+      ? (session.metadata as Record<string, unknown>)
+      : {};
+  const snapshotUnavailable = historyMeta.snapshotAvailability === 'unavailable';
+
+  // Support committing pure history backfill / external sessions without a prior harvest row
+  const watermark =
+    candidate?.lastEventWatermark ??
+    (typeof historyMeta.historyWatermark === 'string'
+      ? historyMeta.historyWatermark
+      : `turns:${session.turnCount}:${session.externalUpdatedAt ?? session.updatedAt}`);
+  const postFp = candidate?.postCodeFingerprint ?? null;
+  const evalEpoch = candidate?.evalEpoch ?? computeEvalEpoch(watermark, postFp);
+
+  const existingEval = db
+    .prepare<{ id: number }>(
+      'SELECT id FROM session_eval WHERE session_id = ? AND eval_epoch = ? LIMIT 1',
+    )
+    .get(sessionId, evalEpoch);
+
+  const taskKind: EvalTaskKind =
+    candidate?.taskKind ??
+    (harvest && (harvest.finalChangedFiles.length > 0 || harvest.commitShas.length > 0)
+      ? 'coding'
+      : 'investigation');
+
+  const changedFiles = harvest?.finalChangedFiles ?? session.changedFiles ?? [];
+  const priorFailedSessionsOnItem = session.itemId
+    ? Number(
+        db
+          .prepare<{ n: number }>(
+            `SELECT COUNT(*) AS n FROM session_harvest
+              WHERE item_id = ? AND session_id <> ?
+                AND (human_outcome IN ('rolled_back','reworked') OR review_verdict = 'block')`,
+          )
+          .get(session.itemId, sessionId)?.n ?? 0,
+      )
+    : 0;
+
+  const promptHasExplicitFileLine = session.lastUserMessage
+    ? /\b[\w./-]+\.(?:ts|tsx|js|mjs|py|go|rs|java|kt|swift|c|cpp):\d+\b/.test(session.lastUserMessage)
+    : undefined;
+
+  const diffObj = computeObjectiveDifficultyTier({
+    changedFiles,
+    linesAdded: candidate?.linesAdded ?? 0,
+    linesRemoved: candidate?.linesRemoved ?? 0,
+    priorFailedSessionsOnItem,
+    promptHasExplicitFileLine,
+  });
+
+  const sig = candidate?.signals ?? {};
+  const histSig =
+    historyMeta.historySignals && typeof historyMeta.historySignals === 'object'
+      ? (historyMeta.historySignals as Record<string, unknown>)
+      : {};
+  const cov: Record<string, SignalCoverageState> = {
+    ...(candidate?.signalCoverage ?? {}),
+  };
+  if (snapshotUnavailable) {
+    cov.workspaceSnapshot = 'unavailable';
+  }
+
+  const modelId = sig.modelId ?? session.model ?? null;
+  const modelFamily = inferModelFamily(modelId, session.runtimePlugin);
+  const effort = sig.effort ?? (typeof historyMeta.effort === 'string' ? historyMeta.effort : null);
+  const reasoningVisibility = sig.reasoningVisibility ?? 'unknown';
+
+  const humanTurns =
+    typeof sig.humanTurns === 'number'
+      ? sig.humanTurns
+      : typeof histSig.humanTurns === 'number'
+        ? histSig.humanTurns
+        : session.turnCount > 0
+          ? session.turnCount
+          : null;
+  const humanInterrupts = typeof sig.humanInterrupts === 'number' ? sig.humanInterrupts : null;
+  const correctionTurns = typeof sig.correctionTurns === 'number' ? sig.correctionTurns : null;
+  const readCalls = typeof sig.readCalls === 'number' ? sig.readCalls : null;
+  const searchCalls = typeof sig.searchCalls === 'number' ? sig.searchCalls : null;
+  const editCalls = typeof sig.editCalls === 'number' ? sig.editCalls : null;
+  const editFailures = typeof sig.editFailures === 'number' ? sig.editFailures : null;
+  const cmdCalls =
+    typeof sig.cmdCalls === 'number'
+      ? sig.cmdCalls
+      : typeof histSig.cmdCalls === 'number'
+        ? histSig.cmdCalls
+        : null;
+  const cmdFailures =
+    typeof sig.cmdFailures === 'number'
+      ? sig.cmdFailures
+      : typeof histSig.cmdFailures === 'number'
+        ? histSig.cmdFailures
+        : null;
+  const retryLoops = typeof sig.retryLoops === 'number' ? sig.retryLoops : null;
+  const readsBeforeFirstEdit =
+    typeof sig.readsBeforeFirstEdit === 'number' ? sig.readsBeforeFirstEdit : null;
+  const f2pObserved =
+    typeof sig.f2pObserved === 'boolean' ? (sig.f2pObserved ? 1 : 0) : null;
+
+  const verificationTier: EvalVerificationTier = candidate?.verificationTier ?? 'none';
+  const staleAfterPass = candidate?.staleAfterPass ? 1 : 0;
+  const snapshotMode = snapshotUnavailable ? 'diff_only_snapshot' : 'live_workspace';
+
+  // Detect prior failed/rolled-back session whose failure occurred BEFORE this session started
+  let rescuePrevSessionId: string | null = null;
+  if (session.itemId && taskKind === 'coding') {
+    const currentModelKey = (modelId ?? '').trim().toLowerCase() || session.runtimePlugin.toLowerCase();
+    const currentStartTs = session.createdAt;
+    const currentRefTs = harvest?.createdAt ?? session.createdAt;
+    const prevFailed = db
+      .prepare<{ session_id: string; prev_model_key: string }>(
+        `SELECT sh.session_id,
+                lower(COALESCE(NULLIF(trim(prev_s.model), ''), prev_s.runtime_plugin)) AS prev_model_key
+           FROM session_harvest sh
+           JOIN agent_session prev_s ON prev_s.session_id = sh.session_id
+           LEFT JOIN latest_session_eval se ON se.session_id = sh.session_id
+          WHERE sh.item_id = ?
+            AND sh.session_id <> ?
+            AND (
+              sh.created_at < ?
+              OR (
+                sh.created_at = ?
+                AND sh.rowid < COALESCE(
+                  (SELECT cur.rowid FROM session_harvest cur WHERE cur.session_id = ?),
+                  9223372036854775807
+                )
+              )
+            )
+            AND (
+              (
+                (sh.human_outcome IN ('rolled_back','reworked') OR sh.review_verdict = 'block')
+                AND COALESCE(sh.updated_at, sh.created_at) <= ?
+              )
+              OR (
+                COALESCE(se.reverted, 0) = 1
+                AND COALESCE(se.survival_checked_at, se.evaluated_at) <= ?
+              )
+            )
+          ORDER BY sh.updated_at DESC LIMIT 10`,
+      )
+      .all(
+        session.itemId,
+        sessionId,
+        currentRefTs,
+        currentRefTs,
+        sessionId,
+        currentStartTs,
+        currentStartTs,
+      );
+    const diffModelPrev = prevFailed.find((r) => r.prev_model_key !== currentModelKey);
+    rescuePrevSessionId = diffModelPrev?.session_id ?? null;
+  }
+
+  let evalId: number;
+  if (existingEval) {
+    evalId = existingEval.id;
+  } else {
+    const res = db
+      .prepare(
+        `INSERT INTO session_eval (
+           session_id, eval_epoch, item_id, project_key, harness, model_id, model_family,
+           effort, reasoning_visibility, task_kind, end_reason, difficulty_tier, difficulty_basis_json,
+           human_turns, human_interrupts, correction_turns, read_calls, search_calls,
+           edit_calls, edit_failures, cmd_calls, cmd_failures, retry_loops, reads_before_first_edit,
+           verification_tier, f2p_observed, stale_after_pass, diff_files_count, lines_added, lines_removed,
+           pre_dirty_violations, unattributable_files, reward_hack_flags_json, rescue_prev_session_id,
+           signal_coverage_json, post_head_sha, post_code_fingerprint, commit_count, uncommitted_dirty_count,
+           frozen_diff_text, snapshot_mode, patch_ids_json, line_fingerprints_json, lines_attributed,
+           evaluated_at
+         ) VALUES (
+           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+         )`,
+      )
+      .run(
+        sessionId,
+        evalEpoch,
+        session.itemId,
+        session.projectKey,
+        session.runtimePlugin,
+        modelId,
+        modelFamily,
+        effort,
+        reasoningVisibility,
+        taskKind,
+        endReason,
+        diffObj.tier,
+        JSON.stringify(diffObj.basis),
+        humanTurns,
+        humanInterrupts,
+        correctionTurns,
+        readCalls,
+        searchCalls,
+        editCalls,
+        editFailures,
+        cmdCalls,
+        cmdFailures,
+        retryLoops,
+        readsBeforeFirstEdit,
+        verificationTier,
+        f2pObserved,
+        staleAfterPass,
+        candidate?.diffFilesCount ?? changedFiles.length,
+        candidate?.linesAdded ?? 0,
+        candidate?.linesRemoved ?? 0,
+        candidate?.preDirtyViolations ?? 0,
+        candidate?.unattributableFiles ?? 0,
+        JSON.stringify(candidate?.rewardHackFlags ?? []),
+        rescuePrevSessionId,
+        JSON.stringify(cov),
+        candidate?.postHeadSha ?? null,
+        postFp,
+        candidate?.commitCount ?? (harvest?.commitShas.length ?? 0),
+        candidate?.uncommittedDirtyCount ?? 0,
+        candidate?.frozenDiffText ?? '',
+        snapshotMode,
+        JSON.stringify(candidate?.patchIds ?? []),
+        JSON.stringify(candidate?.lineFingerprints ?? {}),
+        candidate?.linesAttributed ?? 0,
+        now,
+      );
+    evalId = Number(res.lastInsertRowid);
+
+    // Run Tier-A 0-Token deterministic memory attribution via single `session_memory_eval` entry
+    const deliveredTopics = [
+      ...new Set([
+        ...(harvest?.injectedTopicIds ?? []),
+        ...(candidate?.deliveredTopicIds ?? []),
+      ]),
+    ];
+    const deliveredSources = candidate?.deliveredSourceIds ?? [];
+    const traceText = [
+      session.lastUserMessage ?? '',
+      session.lastAssistantMessage ?? '',
+      JSON.stringify(harvest?.detours ?? []),
+      JSON.stringify(harvest?.reviewFindings ?? []),
+    ].join(' ');
+
+    const deliveredRootCauseIds = Array.isArray(session.metadata?.deliveredRootCauseIds)
+      ? (session.metadata.deliveredRootCauseIds as number[]).filter((n) => Number.isInteger(n))
+      : [];
+    const deliveredHandoffSessionIds = Array.isArray(session.metadata?.deliveredHandoffSessionIds)
+      ? (session.metadata.deliveredHandoffSessionIds as string[]).filter((s) => typeof s === 'string')
+      : [];
+
+    evaluateSessionMemoriesDeterministic(db, {
+      evalId,
+      sessionId,
+      projectKey: session.projectKey,
+      itemId: session.itemId,
+      changedFiles,
+      preHeadSha: session.preRunmark?.headSha ?? null,
+      deliveredTopicIds: deliveredTopics,
+      deliveredSourceIds: deliveredSources,
+      deliveredRootCauseIds,
+      deliveredHandoffSessionIds,
+      traceText,
+      runId: options.runId,
+    });
+  }
+
+  return getSessionEvalById(db, evalId);
+}
+
+export function getSessionEvalById(db: Db, evalId: number): SessionEvalRecord | null {
+  const row = db
+    .prepare<Record<string, unknown>>(
+      `SELECT se.*, sh.human_outcome AS sh_human_outcome
+         FROM session_eval se
+         LEFT JOIN session_harvest sh ON sh.session_id = se.session_id
+        WHERE se.id = ?`,
+    )
+    .get(evalId);
+  return row ? mapSessionEvalRow(row) : null;
+}
+
+export function getLatestSessionEval(db: Db, sessionId: string): SessionEvalRecord | null {
+  const row = db
+    .prepare<Record<string, unknown>>(
+      `SELECT se.*, sh.human_outcome AS sh_human_outcome
+         FROM latest_session_eval se
+         LEFT JOIN session_harvest sh ON sh.session_id = se.session_id
+        WHERE se.session_id = ?`,
+    )
+    .get(sessionId);
+  return row ? mapSessionEvalRow(row) : null;
+}
+
+export function mapSessionEvalRow(row: Record<string, unknown>): SessionEvalRecord {
+  const parseObj = <T>(raw: unknown, fallback: T): T => {
+    if (typeof raw !== 'string' || !raw) return fallback;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  };
+  return {
+    id: Number(row.id),
+    sessionId: String(row.session_id),
+    evalEpoch: String(row.eval_epoch),
+    itemId: row.item_id === null || row.item_id === undefined ? null : String(row.item_id),
+    projectKey: row.project_key === null || row.project_key === undefined ? null : String(row.project_key),
+    harness: String(row.harness),
+    modelId: row.model_id === null || row.model_id === undefined ? null : String(row.model_id),
+    modelFamily: (row.model_family as SessionEvalRecord['modelFamily']) ?? 'unknown',
+    effort: row.effort === null || row.effort === undefined ? null : String(row.effort),
+    reasoningVisibility:
+      (row.reasoning_visibility as SessionEvalRecord['reasoningVisibility']) ?? 'unknown',
+    taskKind: (row.task_kind as EvalTaskKind) ?? 'coding',
+    endReason: (row.end_reason as EvalEndReason) ?? 'manual',
+    difficultyTier:
+      row.difficulty_tier === null || row.difficulty_tier === undefined
+        ? null
+        : (String(row.difficulty_tier) as SessionEvalRecord['difficultyTier']),
+    difficultyBasis: parseObj<Record<string, unknown>>(row.difficulty_basis_json, {}),
+    humanTurns: row.human_turns === null ? null : Number(row.human_turns),
+    humanInterrupts: row.human_interrupts === null ? null : Number(row.human_interrupts),
+    correctionTurns: row.correction_turns === null ? null : Number(row.correction_turns),
+    readCalls: row.read_calls === null ? null : Number(row.read_calls),
+    searchCalls: row.search_calls === null ? null : Number(row.search_calls),
+    editCalls: row.edit_calls === null ? null : Number(row.edit_calls),
+    editFailures: row.edit_failures === null ? null : Number(row.edit_failures),
+    cmdCalls: row.cmd_calls === null ? null : Number(row.cmd_calls),
+    cmdFailures: row.cmd_failures === null ? null : Number(row.cmd_failures),
+    retryLoops: row.retry_loops === null ? null : Number(row.retry_loops),
+    readsBeforeFirstEdit:
+      row.reads_before_first_edit === null ? null : Number(row.reads_before_first_edit),
+    verificationTier: (row.verification_tier as EvalVerificationTier) ?? 'none',
+    f2pObserved: row.f2p_observed === null ? null : Number(row.f2p_observed) === 1,
+    staleAfterPass: Number(row.stale_after_pass ?? 0) === 1,
+    diffFilesCount: Number(row.diff_files_count ?? 0),
+    linesAdded: Number(row.lines_added ?? 0),
+    linesRemoved: Number(row.lines_removed ?? 0),
+    preDirtyViolations: Number(row.pre_dirty_violations ?? 0),
+    unattributableFiles: Number(row.unattributable_files ?? 0),
+    rewardHackFlags: parseObj<string[]>(row.reward_hack_flags_json, []),
+    rescuePrevSessionId:
+      row.rescue_prev_session_id === null || row.rescue_prev_session_id === undefined
+        ? null
+        : String(row.rescue_prev_session_id),
+    signalCoverage: parseObj<Record<string, SignalCoverageState>>(row.signal_coverage_json, {}),
+    postHeadSha: row.post_head_sha === null ? null : String(row.post_head_sha),
+    postCodeFingerprint:
+      row.post_code_fingerprint === null ? null : String(row.post_code_fingerprint),
+    commitCount: Number(row.commit_count ?? 0),
+    uncommittedDirtyCount: Number(row.uncommitted_dirty_count ?? 0),
+    frozenDiffText: String(row.frozen_diff_text ?? ''),
+    snapshotMode: (row.snapshot_mode as SessionEvalRecord['snapshotMode']) ?? 'live_workspace',
+    patchIds: parseObj<string[]>(row.patch_ids_json, []),
+    lineFingerprints: parseObj(row.line_fingerprints_json, {}),
+    linesAttributed: Number(row.lines_attributed ?? 0),
+    survivalRate7d: row.survival_rate_7d === null ? null : Number(row.survival_rate_7d),
+    survivalRate14d: row.survival_rate_14d === null ? null : Number(row.survival_rate_14d),
+    survivalMethod:
+      row.survival_method === null || row.survival_method === undefined
+        ? null
+        : (String(row.survival_method) as SessionEvalRecord['survivalMethod']),
+    reverted: Number(row.reverted ?? 0) === 1,
+    followupFixCommits: Number(row.followup_fix_commits ?? 0),
+    survivalCheckedAt: row.survival_checked_at === null ? null : String(row.survival_checked_at),
+    evaluatedAt: String(row.evaluated_at),
+    ...(row.sh_human_outcome ? { humanOutcome: row.sh_human_outcome as HumanOutcome } : {}),
+  };
+}
+
+const ITEM_ADVANCED_STATUSES = new Set([
+  'pending_test',
+  'testing',
+  'pending_release',
+  'released',
+]);
+
+/**
+ * Evaluate the True Session-End Gate across all staged `session_harvest` candidates and
+ * formally commit eligible sessions into `session_eval`.
+ */
+export function flushReadySessionEvalGates(
+  db: Db,
+  options: { idleMinutes?: number; nowMs?: number; runId?: string | null } = {},
+): SessionEvalRecord[] {
+  const idleMs = Math.max(options.idleMinutes ?? 20, 1) * 60_000;
+  const committedQuietMs = 3 * 60_000;
+  const nowMs = options.nowMs ?? Date.now();
+  const nowStr = new Date(nowMs).toISOString();
+  const committedCutoffIso = new Date(nowMs - committedQuietMs).toISOString();
+  const idleCutoffIso = new Date(nowMs - idleMs).toISOString();
+
+  // Filter gate-eligible candidates directly in SQL BEFORE `LIMIT 200` so a backlog of fresh
+  // unready candidates can NEVER starve older ready candidates.
+  const rows = db
+    .prepare<{
+      session_id: string;
+      status: string;
+      settled: number;
+      item_id: string | null;
+      item_status: string | null;
+      external_updated_at: string | null;
+      harvest_metadata_json: string;
+    }>(
+      `SELECT sh.session_id,
+              s.status,
+              s.settled,
+              sh.item_id,
+              i.status AS item_status,
+              s.external_updated_at,
+              sh.metadata_json AS harvest_metadata_json
+         FROM session_harvest sh
+         JOIN agent_session s ON s.session_id = sh.session_id
+         LEFT JOIN item i ON i.id = sh.item_id
+        WHERE s.ephemeral_readonly = 0
+          AND json_extract(sh.metadata_json, '$.evalCandidate.evalEpoch') IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1
+              FROM session_eval se
+             WHERE se.session_id = sh.session_id
+               AND se.eval_epoch = json_extract(sh.metadata_json, '$.evalCandidate.evalEpoch')
+          )
+          AND (
+            s.status = 'archived'
+            OR i.status IN ('pending_test', 'testing', 'pending_release', 'released')
+            OR (
+              s.settled = 1
+              AND (
+                (
+                  COALESCE(json_extract(sh.metadata_json, '$.evalCandidate.commitCount'), 0) > 0
+                  AND COALESCE(json_extract(sh.metadata_json, '$.evalCandidate.uncommittedDirtyCount'), 0) = 0
+                  AND COALESCE(json_extract(sh.metadata_json, '$.evalCandidate.capturedAt'), '') <= ?
+                  AND COALESCE(s.external_updated_at, '') <= ?
+                )
+                OR (
+                  COALESCE(json_extract(sh.metadata_json, '$.evalCandidate.capturedAt'), '') <= ?
+                  AND COALESCE(s.external_updated_at, '') <= ?
+                )
+              )
+            )
+          )
+        ORDER BY COALESCE(json_extract(sh.metadata_json, '$.evalCandidate.capturedAt'), sh.updated_at) ASC
+        LIMIT 200`,
+    )
+    .all(committedCutoffIso, committedCutoffIso, idleCutoffIso, idleCutoffIso);
+
+  const committed: SessionEvalRecord[] = [];
+  for (const row of rows) {
+    let candidate: EvalCandidateSnapshot | null = null;
+    try {
+      const parsed = JSON.parse(row.harvest_metadata_json || '{}') as Record<string, unknown>;
+      if (parsed.evalCandidate && typeof parsed.evalCandidate === 'object') {
+        candidate = parsed.evalCandidate as EvalCandidateSnapshot;
+      }
+    } catch {
+      candidate = null;
+    }
+    if (!candidate) continue;
+
+    // Measure quiet duration strictly from real trajectory activity (`candidate.capturedAt` /
+    // `external_updated_at`), NEVER from background sync `updated_at` timestamps.
+    const lastActivityMs = Math.max(
+      Date.parse(candidate.capturedAt) || 0,
+      row.external_updated_at ? Date.parse(row.external_updated_at) || 0 : 0,
+    );
+    const quietMs = Math.max(0, nowMs - lastActivityMs);
+
+    let endReason: EvalEndReason | null = null;
+    if (row.status === 'archived') {
+      endReason = 'archived';
+    } else if (row.item_status && ITEM_ADVANCED_STATUSES.has(row.item_status)) {
+      endReason = 'item_advanced';
+    } else if (
+      row.settled === 1 &&
+      candidate.commitCount > 0 &&
+      candidate.uncommittedDirtyCount === 0 &&
+      quietMs >= committedQuietMs
+    ) {
+      endReason = 'committed_quiet';
+    } else if (row.settled === 1 && quietMs >= idleMs) {
+      endReason = 'idle_lease';
+    }
+
+    if (endReason) {
+      const rec = commitStagedSessionEval(db, row.session_id, endReason, {
+        now: nowStr,
+        runId: options.runId,
+      });
+      if (rec) committed.push(rec);
+    }
+  }
+
+  return committed;
+}
+
 export async function ingestSettledSessionTree(
   db: Db,
   submission: ExternalHarvestSubmission,
@@ -177,6 +752,12 @@ export async function ingestSettledSessionTree(
     injectedTopicIds?: readonly number[];
     triggerEvolution?: boolean;
     runId?: string | null;
+    earlyEditedFiles?: readonly string[];
+    sessionStartHeadSha?: string | null;
+    lastEventWatermark?: string | null;
+    staleAfterPass?: boolean;
+    taskKind?: EvalTaskKind;
+    finalizeEndReason?: EvalEndReason | null;
   } = {},
 ): Promise<SessionHarvest> {
   const session = getAgentSession(db, submission.mainSessionId);
@@ -200,11 +781,33 @@ export async function ingestSettledSessionTree(
     });
   }
 
-  // 2. Compute clean WorkspaceRunmark diff against PreRunmark
+  // 2. Compute clean WorkspaceRunmark diff against PreRunmark (with early-edit claiming & unattributable guard).
+  //    CRITICAL: When `snapshotAvailability === 'unavailable'` (e.g. historical archived session),
+  //    NEVER scan current workspace disk so unrelated dirty edits do not contaminate the historical session!
   const workspaceDir = session.worktreePath ?? session.cwd;
-  const wsDiff = diffWorkspaceRunmark(workspaceDir, session.preRunmark, {
-    inputsFingerprint: session.preRunmark?.inputsFingerprint ?? null,
-  });
+  const snapshotUnavailable = session.metadata?.snapshotAvailability === 'unavailable';
+  const wsDiff = snapshotUnavailable
+    ? {
+        postRunmark: {
+          headSha: null,
+          branch: session.branch,
+          dirtyFileHashes: {},
+          codeFingerprint: null,
+          capturedAt: nowIso(),
+        },
+        commitShas: [] as string[],
+        committedFiles: [] as string[],
+        sessionDirtyFiles: [] as string[],
+        untrackedSessionFiles: [] as string[],
+        preDirtyViolations: [] as string[],
+        unattributableFiles: [] as string[],
+        allChangedFiles: [...(session.changedFiles ?? [])],
+      }
+    : diffWorkspaceRunmark(workspaceDir, session.preRunmark, {
+        inputsFingerprint: session.preRunmark?.inputsFingerprint ?? null,
+        earlyEditedFiles: options.earlyEditedFiles,
+        sessionStartHeadSha: options.sessionStartHeadSha,
+      });
 
   const detours: TrajectoryDetour[] = [...(submission.detours ?? [])];
   for (const violatedFile of wsDiff.preDirtyViolations) {
@@ -253,7 +856,7 @@ export async function ingestSettledSessionTree(
     }
   }
 
-  // 3. Record on-demand rule reads before attribution
+  // 3. Record on-demand rule reads (keep rule_evaluation strictly as fact log)
   if (submission.onDemandReadRuleIds && submission.onDemandReadRuleIds.length > 0) {
     recordRuleInjections(db, {
       sessionId: session.sessionId,
@@ -273,9 +876,20 @@ export async function ingestSettledSessionTree(
     submission.reviewSessionId && wsDiff.commitShas.length > 1
       ? wsDiff.commitShas.length - 1
       : 0;
-  const topicIds = options.injectedTopicIds
-    ? [...options.injectedTopicIds]
-    : (existing?.injectedTopicIds ?? []);
+  const topicIds = [
+    ...new Set([
+      ...(existing?.injectedTopicIds ?? []),
+      ...(options.injectedTopicIds ?? []),
+      ...(submission.injectedTopicIds ?? []),
+      ...(Array.isArray(session.metadata?.deliveredTopicIds)
+        ? (session.metadata.deliveredTopicIds as number[])
+        : []),
+    ]),
+  ];
+  const deliveredSourceIds = Array.isArray(session.metadata?.deliveredSourceIds)
+    ? (session.metadata.deliveredSourceIds as number[])
+    : [];
+
   const distilledDigest = computeDistilledDigest({
     commitShas: wsDiff.commitShas,
     reviewVerdict,
@@ -306,7 +920,104 @@ export async function ingestSettledSessionTree(
     exitCode: c.exitCode ?? null,
   }));
 
+  // 4. Extract pre-truncation Context-3 shingles, patch-ids, reward-hack flags & 64KB frozen diff
+  //    and stage as `session_harvest.metadata_json.evalCandidate` (decoupled from `session_eval`)
   const now = nowIso();
+  const capturedSnapshot = snapshotUnavailable
+    ? {
+        frozenDiffText: '',
+        linesAdded: 0,
+        linesRemoved: 0,
+        rewardHackFlags: [],
+        patchIds: [],
+        lineFingerprints: {},
+        linesAttributed: 0,
+      }
+    : captureEvalDiffSnapshot(workspaceDir, session.preRunmark, wsDiff);
+
+  const effectiveTaskKind: EvalTaskKind =
+    options.taskKind ??
+    (wsDiff.allChangedFiles.length > 0 || wsDiff.commitShas.length > 0 ? 'coding' : 'investigation');
+
+  const stableWatermark =
+    options.lastEventWatermark ??
+    (typeof session.metadata?.hookSpool === 'object' &&
+    session.metadata.hookSpool !== null &&
+    typeof (session.metadata.hookSpool as { lastEventWatermark?: unknown }).lastEventWatermark === 'string'
+      ? (session.metadata.hookSpool as { lastEventWatermark: string }).lastEventWatermark
+      : `turns:${session.turnCount}:${submission.externalUpdatedAt ?? session.externalUpdatedAt ?? distilledDigest}`);
+
+  const evalEpoch = computeEvalEpoch(
+    stableWatermark,
+    snapshotUnavailable ? null : (wsDiff.postRunmark.codeFingerprint ?? null),
+  );
+
+  const verificationTier = resolveSessionVerificationTier(
+    db,
+    session.itemId,
+    commandsRan,
+    Boolean(options.staleAfterPass),
+  );
+
+  const signalCoverage: Record<string, SignalCoverageState> = {};
+  for (const [k, v] of Object.entries(submission.signalCoverage ?? {})) {
+    if (v === 'measured' || v === 'unavailable') {
+      signalCoverage[k] = v;
+    }
+  }
+  if (snapshotUnavailable) {
+    signalCoverage.workspaceSnapshot = 'unavailable';
+  }
+
+  // Preserve `capturedAt` when re-harvesting an unchanged trajectory (`same evalEpoch`) so
+  // background re-harvests never push back the 20-minute idle gate indefinitely.
+  const prevCandidate =
+    existing?.metadata?.evalCandidate &&
+    typeof existing.metadata.evalCandidate === 'object' &&
+    !Array.isArray(existing.metadata.evalCandidate)
+      ? (existing.metadata.evalCandidate as Partial<EvalCandidateSnapshot>)
+      : null;
+  const stableCapturedAt =
+    prevCandidate?.evalEpoch === evalEpoch && typeof prevCandidate.capturedAt === 'string'
+      ? prevCandidate.capturedAt
+      : now;
+
+  const evalCandidate: EvalCandidateSnapshot = {
+    evalEpoch,
+    lastEventWatermark: stableWatermark,
+    taskKind: effectiveTaskKind,
+    capturedAt: stableCapturedAt,
+    postHeadSha: snapshotUnavailable ? null : wsDiff.postRunmark.headSha,
+    postCodeFingerprint: snapshotUnavailable ? null : (wsDiff.postRunmark.codeFingerprint ?? null),
+    commitCount: snapshotUnavailable ? 0 : wsDiff.commitShas.length,
+    uncommittedDirtyCount: snapshotUnavailable ? 0 : wsDiff.sessionDirtyFiles.length,
+    frozenDiffText: capturedSnapshot.frozenDiffText,
+    diffFilesCount: snapshotUnavailable ? 0 : wsDiff.allChangedFiles.length,
+    linesAdded: capturedSnapshot.linesAdded,
+    linesRemoved: capturedSnapshot.linesRemoved,
+    preDirtyViolations: snapshotUnavailable ? 0 : wsDiff.preDirtyViolations.length,
+    unattributableFiles: snapshotUnavailable ? 0 : wsDiff.unattributableFiles.length,
+    rewardHackFlags: capturedSnapshot.rewardHackFlags,
+    patchIds: capturedSnapshot.patchIds,
+    lineFingerprints: capturedSnapshot.lineFingerprints,
+    linesAttributed: capturedSnapshot.linesAttributed,
+    verificationTier,
+    staleAfterPass: Boolean(options.staleAfterPass),
+    signals: {
+      ...(submission.signals ?? {}),
+      modelId: submission.signals?.modelId ?? session.model ?? null,
+    },
+    signalCoverage,
+    deliveredTopicIds: topicIds,
+    deliveredSourceIds,
+    branch: wsDiff.postRunmark.branch ?? session.branch,
+  };
+
+  const mergedHarvestMetadata: Record<string, unknown> = {
+    ...(existing?.metadata ?? {}),
+    evalCandidate,
+  };
+
   db.prepare(
     `INSERT INTO session_harvest (
        session_id, item_id, project_key, run_context_dir, injected_topic_ids_json,
@@ -314,7 +1025,7 @@ export async function ingestSettledSessionTree(
        rework_commits_count, commands_ran_json, detours_json, commit_shas_json,
        final_changed_files_json, post_runmark_json, human_outcome, harvest_source,
        distilled_digest, distilled_at, external_updated_at, metadata_json, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?)
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(session_id) DO UPDATE SET
        item_id = COALESCE(excluded.item_id, session_harvest.item_id),
        project_key = COALESCE(excluded.project_key, session_harvest.project_key),
@@ -334,6 +1045,7 @@ export async function ingestSettledSessionTree(
        harvest_source = excluded.harvest_source,
        distilled_digest = excluded.distilled_digest,
        external_updated_at = excluded.external_updated_at,
+       metadata_json = excluded.metadata_json,
        updated_at = excluded.updated_at`,
   ).run(
     session.sessionId,
@@ -351,12 +1063,13 @@ export async function ingestSettledSessionTree(
     JSON.stringify(detours),
     JSON.stringify(wsDiff.commitShas),
     JSON.stringify(wsDiff.allChangedFiles),
-    JSON.stringify(wsDiff.postRunmark),
+    snapshotUnavailable ? null : JSON.stringify(wsDiff.postRunmark),
     humanOutcome,
     harvestSource,
     distilledDigest,
     existing?.distilledDigest === distilledDigest ? existing.distilledAt : null,
     submission.externalUpdatedAt ?? session.externalUpdatedAt ?? now,
+    JSON.stringify(mergedHarvestMetadata),
     now,
     now,
   );
@@ -388,13 +1101,21 @@ export async function ingestSettledSessionTree(
     ).run(now, canClearArchiveBlocked, now, ...submission.childSessionIds);
   }
 
+  // Only finalize into `session_eval` immediately when an explicit terminal gate reason holds
+  // (`window_cutover`, `archived`, `manual`). Regular `Stop` turns stay staged until True Session-End Gate.
+  const immediateEndReason: EvalEndReason | null =
+    options.finalizeEndReason ?? (session.status === 'archived' ? 'archived' : null);
+  if (immediateEndReason) {
+    commitStagedSessionEval(db, session.sessionId, immediateEndReason, {
+      now,
+      runId: options.runId,
+    });
+  }
+
+  // NOTE: Direct `evaluateSessionRules()` call is intentionally severed here to prevent
+  // per-turn false-kill of valid rules; all rule/memory Darwinism settles solely via `session_memory_eval`.
   const digestChanged = !existing || existing.distilledDigest !== distilledDigest;
   if (session.settled && digestChanged && options.triggerEvolution !== false) {
-    try {
-      await evaluateSessionRules(db, session.sessionId, { runId: options.runId });
-    } catch {
-      // deferred to next background patrol if LLM offline
-    }
     if (
       session.itemId &&
       (wsDiff.allChangedFiles.length > 0 || reviewVerdict === 'block')
@@ -449,11 +1170,11 @@ export async function updateSessionHumanOutcome(
   }
 
   if (options.reevaluateRules !== false && (outcome === 'rolled_back' || outcome === 'reworked')) {
-    try {
-      await evaluateSessionRules(db, sessionId, { forceReevaluate: true });
-    } catch {
-      // ignore offline LLM
-    }
+    backfillMemoryVerdictsOnRollback(db, {
+      sessionId,
+      evalSource: 'user_feedback',
+      reason: options.reason?.trim() || `Human marked session outcome as ${outcome}`,
+    });
   }
 
   return getSessionHarvest(db, sessionId)!;

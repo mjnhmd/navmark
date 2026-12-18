@@ -32,6 +32,10 @@ import {
   validateAiBaseUrl,
 } from '../../domain/aiProvider.js';
 import {
+  getDualTokenSummary,
+  setEvalDailyTokenLimit,
+} from '../../domain/automationAudit.js';
+import {
   evolveBoardIntelligence,
   listLifecycleProposals,
   listWorkstreams,
@@ -77,9 +81,11 @@ import {
   clearManagedAiKey,
   configuredProjectRoots,
   DEFAULT_LAUNCH_TARGETS,
+  defaultEvalConfig,
   defaultInstallationConfig,
   expandTilde,
   initializeInstallation,
+  normalizeEvalConfig,
   readInstallation,
   resolveServerLocalDeviceId,
   writeInstallation,
@@ -159,6 +165,7 @@ import {
 } from '../../domain/rules.js';
 import { ingestScanSnapshot } from '../../domain/scanIngestion.js';
 import { searchAll } from '../../domain/search.js';
+import { probeCliCrossJudges } from '../../domain/sessionEval.js';
 import { getStatusReport, publicStatusReport } from '../../domain/status.js';
 import { getSystemStatus, publicSystemStatus } from '../../domain/systemStatus.js';
 import {
@@ -900,6 +907,11 @@ export function createApiRoutes(db: Db): Hono {
     const currentDb = db.name && db.name !== ':memory:' ? resolve(db.name) : null;
     const currentRuntime = !existing && currentDb ? { dbPath: currentDb } : {};
 
+    const nextEval =
+      'eval' in body && body.eval !== undefined
+        ? normalizeEvalConfig({ ...(base.eval ?? defaultEvalConfig()), ...(body.eval as Record<string, unknown>) })
+        : undefined;
+
     const config = initializeInstallation({
       projectRoots,
       ...(Array.isArray(agents) ? { agents: agents as string[] } : {}),
@@ -907,10 +919,14 @@ export function createApiRoutes(db: Db): Hono {
       ...(defaultRuntime ? { defaultRuntime } : {}),
       ...(plugins ? { plugins } : {}),
       ...(scanMode ? { scanMode: scanMode as 'local' | 'upload-only' } : {}),
+      ...(nextEval ? { eval: nextEval } : {}),
       schedule: nextSchedule,
       ai: cleanAi,
       ...currentRuntime,
     });
+    if (nextEval) {
+      setEvalDailyTokenLimit(db, nextEval.dailyTokenLimit);
+    }
 
     const surface = await getActivePluginSurface(true);
     const updatedStatus = getSystemStatus(db);
@@ -924,6 +940,40 @@ export function createApiRoutes(db: Db): Hono {
 
   api.post('/system/setup', handleSystemSetup);
   api.put('/system/setup', handleSystemSetup);
+
+  api.get('/system/eval', async (c) => {
+    if (!isLocalRequest(c)) return localOnlyError(c);
+    const evalCfg = readInstallation().config?.eval ?? defaultEvalConfig();
+    const probe = c.req.query('probe') !== '0' ? await probeCliCrossJudges() : null;
+    const tokens = getDualTokenSummary(db);
+    return c.json({
+      eval: evalCfg,
+      tokenBudget: tokens.sessionEval ?? null,
+      cliAvailability: probe,
+    });
+  });
+
+  const handleUpdateSystemEval = async (c: Context) => {
+    if (!isLocalRequest(c)) return localOnlyError(c);
+    const body = await readJson(c);
+    const existing = readInstallation().config?.eval ?? defaultEvalConfig();
+    const nextEval = normalizeEvalConfig({
+      ...existing,
+      ...(typeof body.eval === 'object' && body.eval && !Array.isArray(body.eval)
+        ? (body.eval as Record<string, unknown>)
+        : body),
+    });
+    const config = writeInstallation({ eval: nextEval });
+    setEvalDailyTokenLimit(db, nextEval.dailyTokenLimit);
+    const tokens = getDualTokenSummary(db);
+    return c.json({
+      eval: config.eval ?? nextEval,
+      tokenBudget: tokens.sessionEval ?? null,
+    });
+  };
+
+  api.put('/system/eval', handleUpdateSystemEval);
+  api.patch('/system/eval', handleUpdateSystemEval);
 
   api.get('/system/dirs', (c) => {
     if (!isLocalRequest(c)) return localOnlyError(c);

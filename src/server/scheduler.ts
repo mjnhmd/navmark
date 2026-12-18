@@ -5,9 +5,10 @@
  */
 
 import type { Db } from '../db/index.js';
+import { runCodeSurvivalPatrol } from '../domain/codeSurvival.js';
 import { distillExperienceBatch } from '../domain/experienceDistill.js';
 import { ensureInboxAutoDispatchCutoverMs } from '../domain/inbox.js';
-import { readInstallation } from '../domain/installation.js';
+import { defaultEvalConfig, readInstallation } from '../domain/installation.js';
 import {
   claimScheduledRun,
   defaultMaintenanceRunner,
@@ -16,9 +17,12 @@ import {
 } from '../domain/maintenance.js';
 import { pruneExpiredRunContexts } from '../domain/runContext.js';
 import { runSelfHealPatrol } from '../domain/selfHeal.js';
+import { drainPendingBlindEvaluations } from '../domain/sessionEval.js';
 import {
+  createPluginContext,
   drainHookSpoolSafe,
   evolveBoardWithPlugins,
+  getActivePluginSurface,
   pollPluginInboxSources,
   syncExternalRuntimeSessions,
   syncTrackerCommentsBatchViaPlugins,
@@ -172,6 +176,20 @@ export function startMaintenanceScheduler(
         await syncExternalRuntimeSessions(db);
       }
 
+      if (!stopped) {
+        const evalCfg = readInstallation().config?.eval ?? defaultEvalConfig();
+        if (evalCfg.enabled) {
+          const surface = await getActivePluginSurface().catch(() => null);
+          await drainPendingBlindEvaluations(db, {
+            batchLimit: 3,
+            pluginEvaluators: surface?.sessionEvaluators ?? [],
+            pluginContextFactory: (pid, sig) => createPluginContext(db, pid, sig),
+            securityPolicy: surface?.securityPolicy,
+            shouldStop: () => stopped,
+          });
+        }
+      }
+
       const aiEnabled = readInstallation().config?.ai.mode === 'openai-compatible';
 
       if (!stopped && Date.now() - lastBoardEvolveMs >= boardEvolveIntervalMs) {
@@ -198,6 +216,11 @@ export function startMaintenanceScheduler(
           trigger: 'schedule',
           allowEscalate: true,
         });
+        try {
+          runCodeSurvivalPatrol(db);
+        } catch {
+          // ignore survival patrol error on minimal fixtures
+        }
       }
 
       if (!stopped && aiEnabled && Date.now() - lastExperienceMs >= experienceIntervalMs) {

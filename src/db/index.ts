@@ -68,7 +68,11 @@ export function migrate(db: Db): void {
   const pending = MIGRATIONS.filter((migration) => migration.version > current).sort(
     (a, b) => a.version - b.version,
   );
-  for (const migration of pending) runMigration(db, migration);
+  for (let i = 0; i < pending.length; i += 1) {
+    const migration = pending[i]!;
+    const isLastOfVersion = pending[i + 1]?.version !== migration.version;
+    runMigration(db, migration, isLastOfVersion);
+  }
   if (pending.length > 0) writeMeta(db, 'schema_updated_at', new Date().toISOString());
   if (current !== SCHEMA_VERSION) writeMeta(db, 'schema_version', String(SCHEMA_VERSION));
 
@@ -150,20 +154,20 @@ function hasIndex(db: Db, name: string): boolean {
   return Boolean(row);
 }
 
-function runMigration(db: Db, migration: Migration): void {
+function runMigration(db: Db, migration: Migration, commitVersion = true): void {
   if (migration.guard) {
     const { table, column } = migration.guard;
     if (!tableExists(db, table) || hasColumn(db, table, column)) {
-      writeMeta(db, 'schema_version', String(migration.version));
+      if (commitVersion) writeMeta(db, 'schema_version', String(migration.version));
       return;
     }
   }
   if (migration.requiresTable && !tableExists(db, migration.requiresTable)) {
-    writeMeta(db, 'schema_version', String(migration.version));
+    if (commitVersion) writeMeta(db, 'schema_version', String(migration.version));
     return;
   }
   if (migration.guardIndex && hasIndex(db, migration.guardIndex)) {
-    writeMeta(db, 'schema_version', String(migration.version));
+    if (commitVersion) writeMeta(db, 'schema_version', String(migration.version));
     return;
   }
 
@@ -171,7 +175,7 @@ function runMigration(db: Db, migration: Migration): void {
     db.pragma('foreign_keys = OFF');
     try {
       db.exec(migration.sql);
-      writeMeta(db, 'schema_version', String(migration.version));
+      if (commitVersion) writeMeta(db, 'schema_version', String(migration.version));
     } finally {
       db.pragma('foreign_keys = ON');
     }
@@ -186,7 +190,7 @@ function runMigration(db: Db, migration: Migration): void {
 
   withTx(db, () => {
     db.exec(migration.sql);
-    writeMeta(db, 'schema_version', String(migration.version));
+    if (commitVersion) writeMeta(db, 'schema_version', String(migration.version));
   });
 }
 

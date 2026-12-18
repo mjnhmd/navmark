@@ -1105,6 +1105,21 @@ export async function distillExperienceBatch(
   if (!budgetExceeded) {
     try {
       for (const row of pendingEvalSessions) {
+        // Sessions already governed by `session_eval` / `session_memory_eval` (including the 20m staging
+        // candidate window before `session_eval` commits) settle exclusively through the new engine.
+        const hasModernEval = db
+          .prepare(
+            `SELECT 1 FROM session_memory_eval WHERE session_id = ?
+             UNION ALL
+             SELECT 1 FROM session_eval WHERE session_id = ?
+             UNION ALL
+             SELECT 1 FROM session_harvest
+               WHERE session_id = ?
+                 AND json_extract(metadata_json, '$.evalCandidate.evalEpoch') IS NOT NULL
+             LIMIT 1`,
+          )
+          .get(row.session_id, row.session_id, row.session_id);
+        if (hasModernEval) continue;
         const res = await evaluateSessionRules(db, row.session_id, {
           transport: options.transport,
           model: options.model,

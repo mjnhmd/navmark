@@ -23,6 +23,10 @@ import {
   type Db,
 } from '../db/index.js';
 import {
+  createUnifiedExternalSessionSync,
+  createWorkspaceScopeResolver,
+} from '../domain/externalSessionSync.js';
+import {
   getAgentSession,
   upsertAgentSession,
   type WorktreeMode,
@@ -84,6 +88,7 @@ import type {
   ProjectClassifierAdapter,
   RerankerAdapter,
   RuntimeSyncContext,
+  SessionEvaluatorAdapter,
   TrackerCommentHistoryEntry,
   TrackerCommentPreview,
 } from '../shared/pluginSdk.js';
@@ -115,6 +120,7 @@ export interface LoadedPluginSummary {
     issueTrackers: string[];
     agentRuntimes: string[];
     historyAdapters: string[];
+    sessionEvaluators?: string[];
     hasReranker: boolean;
     hasBriefExtractor: boolean;
     hasLifecyclePolicy: boolean;
@@ -131,6 +137,7 @@ export interface ActivePluginSurface {
   issueTrackers: Array<{ pluginId: string; adapter: IssueTrackerAdapter }>;
   agentRuntimes: Array<{ pluginId: string; adapter: AgentRuntimePlugin }>;
   historyAdapters: Array<{ pluginId: string; adapter: HistoryAdapter }>;
+  sessionEvaluators: Array<{ pluginId: string; adapter: SessionEvaluatorAdapter }>;
   docProviders: DocProviderDescriptor[];
   launchTargets: LaunchTargetDescriptor[];
   launchTargetEntries: Array<{ pluginId: string; adapter: LaunchTargetDescriptor }>;
@@ -443,6 +450,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
       issueTrackers: (instance.issueTrackers ?? []).map((a) => a.id),
       agentRuntimes: (instance.agentRuntimes ?? []).map((a) => a.id),
       historyAdapters: (instance.historyAdapters ?? []).map((a) => a.harness),
+      sessionEvaluators: (instance.sessionEvaluators ?? []).map((e) => e.id),
       hasReranker: Boolean(instance.reranker),
       hasBriefExtractor: Boolean(instance.briefExtractor),
       hasLifecyclePolicy: Boolean(instance.lifecyclePolicy),
@@ -493,6 +501,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
           issueTrackers: (instance.issueTrackers ?? []).map((a) => a.id),
           agentRuntimes: (instance.agentRuntimes ?? []).map((a) => a.id),
           historyAdapters: (instance.historyAdapters ?? []).map((a) => a.harness),
+          sessionEvaluators: (instance.sessionEvaluators ?? []).map((e) => e.id),
           hasReranker: Boolean(instance.reranker),
           hasBriefExtractor: Boolean(instance.briefExtractor),
           hasLifecyclePolicy: Boolean(instance.lifecyclePolicy),
@@ -514,6 +523,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
           issueTrackers: [],
           agentRuntimes: [],
           historyAdapters: [],
+          sessionEvaluators: [],
           hasReranker: false,
           hasBriefExtractor: false,
           hasLifecyclePolicy: false,
@@ -592,6 +602,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
   });
 
   const historyAdapters: Array<{ pluginId: string; adapter: HistoryAdapter }> = [];
+  const sessionEvaluators: Array<{ pluginId: string; adapter: SessionEvaluatorAdapter }> = [];
   const docProviders: DocProviderDescriptor[] = [];
   const launchTargets: LaunchTargetDescriptor[] = [];
   const launchTargetEntries: Array<{ pluginId: string; adapter: LaunchTargetDescriptor }> = [];
@@ -607,6 +618,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
     for (const t of p.issueTrackers ?? []) issueTrackers.push({ pluginId: p.id, adapter: t });
     for (const r of p.agentRuntimes ?? []) agentRuntimes.push({ pluginId: p.id, adapter: r });
     for (const h of p.historyAdapters ?? []) historyAdapters.push({ pluginId: p.id, adapter: h });
+    for (const se of p.sessionEvaluators ?? []) sessionEvaluators.push({ pluginId: p.id, adapter: se });
     for (const d of p.docProviders ?? []) docProviders.push(d);
     for (const l of p.launchTargets ?? []) {
       launchTargets.push(l);
@@ -671,6 +683,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
     issueTrackers,
     agentRuntimes,
     historyAdapters,
+    sessionEvaluators,
     docProviders,
     launchTargets,
     launchTargetEntries,
@@ -1138,157 +1151,10 @@ export async function syncExternalRuntimeSessions(
   let harvestedCount = 0;
   const warnings: string[] = [];
 
-  const checkoutEntries = (() => {
-    try {
-      return db
-        .prepare<{ project_key: string; path: string }>(
-          `SELECT p.project_key, COALESCE(c.local_path, c.path) AS path
-             FROM checkout c
-             JOIN project p ON p.id = c.project_id
-            WHERE c.project_id IS NOT NULL AND c.path NOT LIKE 'navmark-device://%'`,
-        )
-        .all()
-        .filter((r) => Boolean(r.path))
-        .map((r) => ({
-          projectKey: r.project_key,
-          absPath: resolve(r.path),
-          realPath: safeRealpathBridge(r.path),
-        }))
-        .sort((a, b) => b.realPath.length - a.realPath.length);
-    } catch {
-      return [];
-    }
-  })();
-
-  const managedWtEntries = (() => {
-    try {
-      return db
-        .prepare<{ project_key: string; worktree_path: string; branch: string | null }>(
-          'SELECT project_key, worktree_path, branch FROM managed_worktree',
-        )
-        .all()
-        .filter((r) => Boolean(r.worktree_path))
-        .map((r) => ({
-          projectKey: r.project_key,
-          absPath: resolve(r.worktree_path),
-          realPath: safeRealpathBridge(r.worktree_path),
-          branch: r.branch,
-        }))
-        .sort((a, b) => b.realPath.length - a.realPath.length);
-    } catch {
-      return [];
-    }
-  })();
-
-  const configuredRoots = (readInstallation().config?.projectRoots ?? []).map((r) => {
-    const abs = expandTilde(r);
-    return { absPath: abs, realPath: safeRealpathBridge(abs) };
-  });
-
-  const scopeCache = new Map<
-    string,
-    {
-      inScope: boolean;
-      projectKey: string | null;
-      worktreePath: string | null;
-      branch: string | null;
-    }
-  >();
-
-  const isInsidePath = (targetAbs: string, targetReal: string, baseAbs: string, baseReal: string) =>
-    targetAbs === baseAbs ||
-    targetAbs.startsWith(`${baseAbs}${sep}`) ||
-    targetReal === baseReal ||
-    targetReal.startsWith(`${baseReal}${sep}`);
-
-  const resolveCwdScope = (rawCwd: string, rawWorktreePath?: string | null) => {
-    const key = `${rawCwd}::${rawWorktreePath ?? ''}`;
-    const cached = scopeCache.get(key);
-    if (cached) return cached;
-
-    const probeDir = (rawWorktreePath?.trim() || rawCwd || '').trim();
-    if (!probeDir) {
-      const empty = { inScope: false, projectKey: null, worktreePath: null, branch: null };
-      scopeCache.set(key, empty);
-      return empty;
-    }
-
-    const abs = resolve(probeDir);
-    const real = safeRealpathBridge(probeDir);
-    const cwdAbs = rawCwd ? resolve(rawCwd) : abs;
-    const cwdReal = rawCwd ? safeRealpathBridge(rawCwd) : real;
-
-    for (const wt of managedWtEntries) {
-      if (
-        isInsidePath(abs, real, wt.absPath, wt.realPath) ||
-        isInsidePath(cwdAbs, cwdReal, wt.absPath, wt.realPath)
-      ) {
-        const hit = {
-          inScope: true,
-          projectKey: wt.projectKey,
-          worktreePath: wt.absPath,
-          branch: wt.branch,
-        };
-        scopeCache.set(key, hit);
-        return hit;
-      }
-    }
-
-    const gitWs = resolveGitWorkspaceFast(probeDir) ?? (rawCwd ? resolveGitWorkspaceFast(rawCwd) : null);
-    const isLinkedGitWorktree = Boolean(gitWs && gitWs.checkoutRoot !== gitWs.mainRepoRoot);
-
-    for (const co of checkoutEntries) {
-      if (
-        isInsidePath(abs, real, co.absPath, co.realPath) ||
-        isInsidePath(cwdAbs, cwdReal, co.absPath, co.realPath) ||
-        (gitWs &&
-          (isInsidePath(
-            gitWs.logicalMainRepoRoot,
-            gitWs.mainRepoRoot,
-            co.absPath,
-            co.realPath,
-          ) ||
-            isInsidePath(gitWs.checkoutRoot, gitWs.checkoutRoot, co.absPath, co.realPath)))
-      ) {
-        const hit = {
-          inScope: true,
-          projectKey: co.projectKey,
-          worktreePath: isLinkedGitWorktree ? gitWs!.checkoutRoot : null,
-          branch: gitWs?.branch ?? null,
-        };
-        scopeCache.set(key, hit);
-        return hit;
-      }
-    }
-
-    const insideConfiguredRoot = configuredRoots.some(
-      (root) =>
-        isInsidePath(abs, real, root.absPath, root.realPath) ||
-        isInsidePath(cwdAbs, cwdReal, root.absPath, root.realPath) ||
-        Boolean(
-          gitWs &&
-            isInsidePath(
-              gitWs.logicalMainRepoRoot,
-              gitWs.mainRepoRoot,
-              root.absPath,
-              root.realPath,
-            ),
-        ),
-    );
-
-    const out = {
-      inScope: insideConfiguredRoot,
-      projectKey: null,
-      worktreePath: isLinkedGitWorktree ? gitWs!.checkoutRoot : null,
-      branch: gitWs?.branch ?? null,
-    };
-    scopeCache.set(key, out);
-    return out;
-  };
+  const scopeResolver = createWorkspaceScopeResolver(db);
 
   for (const { pluginId, adapter } of surface.agentRuntimes) {
     if (!adapter.syncExternalSessions) continue;
-    const ignoredOutOfScopeIds = new Set<string>();
     let skippedInAdapter = 0;
 
     const res = await withPluginBoundary(
@@ -1302,50 +1168,17 @@ export async function syncExternalRuntimeSessions(
       },
       (signal) => {
         const baseCtx = createPluginContext(db, pluginId, signal);
-        const syncCtx: RuntimeSyncContext = {
-          ...baseCtx,
-          upsertExternalSession(extInput) {
-            if (
-              extInput.parentSessionId &&
-              ignoredOutOfScopeIds.has(extInput.parentSessionId)
-            ) {
-              ignoredOutOfScopeIds.add(extInput.sessionId);
-              skippedInAdapter += 1;
-              return;
-            }
-            const existing = getAgentSession(db, extInput.sessionId);
-            const effectiveOrigin = extInput.origin ?? existing?.origin ?? 'external';
-            const scope = resolveCwdScope(extInput.cwd, extInput.worktreePath);
-
-            if (effectiveOrigin === 'external' && !scope.inScope && !existing) {
-              ignoredOutOfScopeIds.add(extInput.sessionId);
-              skippedInAdapter += 1;
-              return;
-            }
-
-            upsertAgentSession(db, {
-              ...extInput,
-              projectKey: extInput.projectKey ?? scope.projectKey ?? null,
-              worktreePath: extInput.worktreePath ?? scope.worktreePath ?? null,
-              branch: extInput.branch ?? scope.branch ?? null,
-              runtimePlugin: adapter.id,
-              origin: effectiveOrigin,
-            });
-          },
-          async ingestSettledSessionTree(submission) {
-            if (ignoredOutOfScopeIds.has(submission.mainSessionId)) {
-              return;
-            }
-            if (!getAgentSession(db, submission.mainSessionId)) {
-              return;
-            }
-            await ingestSettledSessionTree(db, {
-              ...submission,
-              runtimePlugin: submission.runtimePlugin || adapter.id,
-            });
+        const syncCtx = createUnifiedExternalSessionSync(db, baseCtx, {
+          runtimeId: adapter.id,
+          enforceWorkspaceScope: true,
+          scopeResolver,
+          onHarvested: () => {
             harvestedCount += 1;
           },
-        };
+          onSkippedOutOfScope: () => {
+            skippedInAdapter += 1;
+          },
+        });
         return adapter.syncExternalSessions!(syncCtx);
       },
     );

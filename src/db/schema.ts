@@ -9,7 +9,7 @@
  * IMPORTANT (`SQLITE_DQS=0` compliance): All string literals in SQL MUST use single quotes `'...'`.
  */
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 export const HISTORY_SCHEMA_VERSION = 1;
 
 export interface Migration {
@@ -272,6 +272,7 @@ CREATE TABLE IF NOT EXISTS knowledge_query (
   id            INTEGER PRIMARY KEY,
   query         TEXT NOT NULL,
   project_key   TEXT,
+  session_id    TEXT,
   hit_count     INTEGER NOT NULL,
   empty         INTEGER NOT NULL,
   top_source_id INTEGER,
@@ -283,6 +284,8 @@ CREATE TABLE IF NOT EXISTS knowledge_query (
 );
 CREATE INDEX IF NOT EXISTS knowledge_query_created_idx ON knowledge_query(created_at);
 CREATE INDEX IF NOT EXISTS knowledge_query_empty_idx ON knowledge_query(empty, created_at);
+CREATE INDEX IF NOT EXISTS knowledge_query_session_idx
+  ON knowledge_query(session_id) WHERE session_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS knowledge_compile_attempt (
   id           INTEGER PRIMARY KEY,
@@ -310,10 +313,13 @@ CREATE TABLE IF NOT EXISTS knowledge_read (
   id         INTEGER PRIMARY KEY,
   kind       TEXT NOT NULL CHECK (kind IN ('source', 'topic')),
   subject_id INTEGER NOT NULL,
+  session_id TEXT,
   actor      TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS knowledge_read_created_idx ON knowledge_read(created_at, kind);
+CREATE INDEX IF NOT EXISTS knowledge_read_session_idx
+  ON knowledge_read(session_id) WHERE session_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS knowledge_run (
   id          TEXT PRIMARY KEY,
@@ -1004,9 +1010,298 @@ CREATE TABLE IF NOT EXISTS maintenance_run (
   counts        TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS maintenance_run_started_idx ON maintenance_run(started_at DESC);
+
+-- ---------------------------------------------------------------- Session Deep Capability Evaluation (Schema v2)
+
+CREATE TABLE IF NOT EXISTS session_eval (
+  id                       INTEGER PRIMARY KEY,
+  session_id               TEXT NOT NULL REFERENCES agent_session(session_id) ON DELETE CASCADE,
+  eval_epoch               TEXT NOT NULL,
+  item_id                  TEXT REFERENCES item(id) ON DELETE SET NULL,
+  project_key              TEXT,
+  harness                  TEXT NOT NULL,
+  model_id                 TEXT,
+  model_family             TEXT NOT NULL DEFAULT 'unknown'
+                           CHECK (model_family IN ('anthropic','openai','google','deepseek','qwen','meta','other','unknown')),
+  effort                   TEXT,
+  reasoning_visibility     TEXT NOT NULL DEFAULT 'unknown'
+                           CHECK (reasoning_visibility IN ('plaintext','summary','encrypted','absent','unknown')),
+  task_kind                TEXT NOT NULL DEFAULT 'coding'
+                           CHECK (task_kind IN ('coding','investigation')),
+  end_reason               TEXT NOT NULL
+                           CHECK (end_reason IN ('idle_lease','committed_quiet','item_advanced','archived','window_cutover','manual')),
+  difficulty_tier          TEXT CHECK (difficulty_tier IS NULL OR difficulty_tier IN ('L1','L2','L3','L4')),
+  difficulty_basis_json    TEXT NOT NULL DEFAULT '{}',
+  human_turns              INTEGER,
+  human_interrupts         INTEGER,
+  correction_turns         INTEGER,
+  read_calls               INTEGER,
+  search_calls             INTEGER,
+  edit_calls               INTEGER,
+  edit_failures            INTEGER,
+  cmd_calls                INTEGER,
+  cmd_failures             INTEGER,
+  retry_loops              INTEGER,
+  reads_before_first_edit  INTEGER,
+  verification_tier        TEXT NOT NULL DEFAULT 'none'
+                           CHECK (verification_tier IN ('host_attested','hook_attested','human','unattested','stale','none')),
+  f2p_observed             INTEGER,
+  stale_after_pass         INTEGER NOT NULL DEFAULT 0,
+  diff_files_count         INTEGER NOT NULL DEFAULT 0,
+  lines_added              INTEGER NOT NULL DEFAULT 0,
+  lines_removed            INTEGER NOT NULL DEFAULT 0,
+  pre_dirty_violations     INTEGER NOT NULL DEFAULT 0,
+  unattributable_files     INTEGER NOT NULL DEFAULT 0,
+  reward_hack_flags_json   TEXT NOT NULL DEFAULT '[]',
+  rescue_prev_session_id   TEXT,
+  signal_coverage_json     TEXT NOT NULL DEFAULT '{}',
+  post_head_sha            TEXT,
+  post_code_fingerprint    TEXT,
+  commit_count             INTEGER NOT NULL DEFAULT 0,
+  uncommitted_dirty_count  INTEGER NOT NULL DEFAULT 0,
+  frozen_diff_text         TEXT NOT NULL DEFAULT '',
+  snapshot_mode            TEXT NOT NULL DEFAULT 'live_workspace'
+                           CHECK (snapshot_mode IN ('live_workspace','git_commit_snapshot','diff_only_snapshot')),
+  patch_ids_json           TEXT NOT NULL DEFAULT '[]',
+  line_fingerprints_json   TEXT NOT NULL DEFAULT '{}',
+  lines_attributed         INTEGER NOT NULL DEFAULT 0,
+  survival_rate_7d         REAL,
+  survival_rate_14d        REAL,
+  survival_method          TEXT
+                           CHECK (survival_method IS NULL OR survival_method IN ('commit_ancestry','patch_or_line_match','unmerged_pending')),
+  reverted                 INTEGER NOT NULL DEFAULT 0,
+  followup_fix_commits     INTEGER NOT NULL DEFAULT 0,
+  survival_checked_at      TEXT,
+  evaluated_at             TEXT NOT NULL,
+  UNIQUE (session_id, eval_epoch)
+);
+CREATE INDEX IF NOT EXISTS session_eval_model_idx
+  ON session_eval(model_id, difficulty_tier, evaluated_at DESC);
+CREATE INDEX IF NOT EXISTS session_eval_project_idx
+  ON session_eval(project_key, evaluated_at DESC);
+CREATE INDEX IF NOT EXISTS session_eval_survival_due_idx
+  ON session_eval(task_kind, reverted, evaluated_at);
+
+CREATE VIEW IF NOT EXISTS latest_session_eval AS
+SELECT se.*
+  FROM session_eval se
+ WHERE se.id = (
+   SELECT MAX(se2.id)
+     FROM session_eval se2
+    WHERE se2.session_id = se.session_id
+ );
+
+CREATE TABLE IF NOT EXISTS session_eval_review (
+  id                        INTEGER PRIMARY KEY,
+  eval_id                   INTEGER NOT NULL REFERENCES session_eval(id) ON DELETE CASCADE,
+  session_id                TEXT NOT NULL REFERENCES agent_session(session_id) ON DELETE CASCADE,
+  judge_id                  TEXT NOT NULL,
+  judge_runtime             TEXT NOT NULL,
+  judge_model               TEXT NOT NULL,
+  judge_family              TEXT NOT NULL DEFAULT 'unknown',
+  same_family               INTEGER NOT NULL DEFAULT 0,
+  panel_size                INTEGER NOT NULL DEFAULT 1,
+  snapshot_mode             TEXT NOT NULL DEFAULT 'live_workspace'
+                            CHECK (snapshot_mode IN ('live_workspace','git_commit_snapshot','diff_only_snapshot')),
+  blind_packet_digest       TEXT NOT NULL,
+  proposed_difficulty       TEXT CHECK (proposed_difficulty IS NULL OR proposed_difficulty IN ('L1','L2','L3','L4')),
+  dimensions_json           TEXT NOT NULL DEFAULT '[]',
+  findings_json             TEXT NOT NULL DEFAULT '[]',
+  filtered_no_triple_count  INTEGER NOT NULL DEFAULT 0,
+  fn_penalized              INTEGER NOT NULL DEFAULT 0,
+  created_at                TEXT NOT NULL,
+  updated_at                TEXT NOT NULL,
+  UNIQUE (eval_id, judge_id)
+);
+CREATE INDEX IF NOT EXISTS session_eval_review_session_idx
+  ON session_eval_review(session_id, eval_id);
+CREATE INDEX IF NOT EXISTS session_eval_review_judge_idx
+  ON session_eval_review(judge_model, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS session_memory_eval (
+  id               INTEGER PRIMARY KEY,
+  eval_id          INTEGER NOT NULL REFERENCES session_eval(id) ON DELETE CASCADE,
+  session_id       TEXT NOT NULL REFERENCES agent_session(session_id) ON DELETE CASCADE,
+  project_key      TEXT,
+  asset_kind       TEXT NOT NULL
+                   CHECK (asset_kind IN ('rule','topic','doc_digest','root_cause','handoff')),
+  asset_id         TEXT NOT NULL,
+  mount_mode       TEXT NOT NULL DEFAULT 'on_demand'
+                   CHECK (mount_mode IN ('inline','context_bundle','on_demand','handoff_resume')),
+  code_ref_fresh   INTEGER,
+  scope_overlapped INTEGER NOT NULL DEFAULT 0,
+  model_complied   INTEGER,
+  verdict          TEXT NOT NULL DEFAULT 'pending'
+                   CHECK (verdict IN ('pending','helped','ignored_valid','misleading_stale','false_trigger','no_effect','confounded')),
+  eval_source      TEXT NOT NULL DEFAULT 'deterministic'
+                   CHECK (eval_source IN ('deterministic','blind_judge','survival_backfill','user_feedback')),
+  evidence         TEXT,
+  evaluated_at     TEXT NOT NULL,
+  UNIQUE (eval_id, asset_kind, asset_id)
+);
+CREATE INDEX IF NOT EXISTS session_memory_eval_asset_idx
+  ON session_memory_eval(asset_kind, asset_id, verdict, evaluated_at DESC);
+CREATE INDEX IF NOT EXISTS session_memory_eval_project_idx
+  ON session_memory_eval(project_key, verdict, evaluated_at DESC);
 `;
 
-export const MIGRATIONS: readonly Migration[] = [];
+const SESSION_EVAL_V2_TABLES_SQL = `
+CREATE INDEX IF NOT EXISTS knowledge_query_session_idx
+  ON knowledge_query(session_id) WHERE session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS knowledge_read_session_idx
+  ON knowledge_read(session_id) WHERE session_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS session_eval (
+  id                       INTEGER PRIMARY KEY,
+  session_id               TEXT NOT NULL REFERENCES agent_session(session_id) ON DELETE CASCADE,
+  eval_epoch               TEXT NOT NULL,
+  item_id                  TEXT REFERENCES item(id) ON DELETE SET NULL,
+  project_key              TEXT,
+  harness                  TEXT NOT NULL,
+  model_id                 TEXT,
+  model_family             TEXT NOT NULL DEFAULT 'unknown'
+                           CHECK (model_family IN ('anthropic','openai','google','deepseek','qwen','meta','other','unknown')),
+  effort                   TEXT,
+  reasoning_visibility     TEXT NOT NULL DEFAULT 'unknown'
+                           CHECK (reasoning_visibility IN ('plaintext','summary','encrypted','absent','unknown')),
+  task_kind                TEXT NOT NULL DEFAULT 'coding'
+                           CHECK (task_kind IN ('coding','investigation')),
+  end_reason               TEXT NOT NULL
+                           CHECK (end_reason IN ('idle_lease','committed_quiet','item_advanced','archived','window_cutover','manual')),
+  difficulty_tier          TEXT CHECK (difficulty_tier IS NULL OR difficulty_tier IN ('L1','L2','L3','L4')),
+  difficulty_basis_json    TEXT NOT NULL DEFAULT '{}',
+  human_turns              INTEGER,
+  human_interrupts         INTEGER,
+  correction_turns         INTEGER,
+  read_calls               INTEGER,
+  search_calls             INTEGER,
+  edit_calls               INTEGER,
+  edit_failures            INTEGER,
+  cmd_calls                INTEGER,
+  cmd_failures             INTEGER,
+  retry_loops              INTEGER,
+  reads_before_first_edit  INTEGER,
+  verification_tier        TEXT NOT NULL DEFAULT 'none'
+                           CHECK (verification_tier IN ('host_attested','hook_attested','human','unattested','stale','none')),
+  f2p_observed             INTEGER,
+  stale_after_pass         INTEGER NOT NULL DEFAULT 0,
+  diff_files_count         INTEGER NOT NULL DEFAULT 0,
+  lines_added              INTEGER NOT NULL DEFAULT 0,
+  lines_removed            INTEGER NOT NULL DEFAULT 0,
+  pre_dirty_violations     INTEGER NOT NULL DEFAULT 0,
+  unattributable_files     INTEGER NOT NULL DEFAULT 0,
+  reward_hack_flags_json   TEXT NOT NULL DEFAULT '[]',
+  rescue_prev_session_id   TEXT,
+  signal_coverage_json     TEXT NOT NULL DEFAULT '{}',
+  post_head_sha            TEXT,
+  post_code_fingerprint    TEXT,
+  commit_count             INTEGER NOT NULL DEFAULT 0,
+  uncommitted_dirty_count  INTEGER NOT NULL DEFAULT 0,
+  frozen_diff_text         TEXT NOT NULL DEFAULT '',
+  snapshot_mode            TEXT NOT NULL DEFAULT 'live_workspace'
+                           CHECK (snapshot_mode IN ('live_workspace','git_commit_snapshot','diff_only_snapshot')),
+  patch_ids_json           TEXT NOT NULL DEFAULT '[]',
+  line_fingerprints_json   TEXT NOT NULL DEFAULT '{}',
+  lines_attributed         INTEGER NOT NULL DEFAULT 0,
+  survival_rate_7d         REAL,
+  survival_rate_14d        REAL,
+  survival_method          TEXT
+                           CHECK (survival_method IS NULL OR survival_method IN ('commit_ancestry','patch_or_line_match','unmerged_pending')),
+  reverted                 INTEGER NOT NULL DEFAULT 0,
+  followup_fix_commits     INTEGER NOT NULL DEFAULT 0,
+  survival_checked_at      TEXT,
+  evaluated_at             TEXT NOT NULL,
+  UNIQUE (session_id, eval_epoch)
+);
+CREATE INDEX IF NOT EXISTS session_eval_model_idx
+  ON session_eval(model_id, difficulty_tier, evaluated_at DESC);
+CREATE INDEX IF NOT EXISTS session_eval_project_idx
+  ON session_eval(project_key, evaluated_at DESC);
+CREATE INDEX IF NOT EXISTS session_eval_survival_due_idx
+  ON session_eval(task_kind, reverted, evaluated_at);
+
+CREATE VIEW IF NOT EXISTS latest_session_eval AS
+SELECT se.*
+  FROM session_eval se
+ WHERE se.id = (
+   SELECT MAX(se2.id)
+     FROM session_eval se2
+    WHERE se2.session_id = se.session_id
+ );
+
+CREATE TABLE IF NOT EXISTS session_eval_review (
+  id                        INTEGER PRIMARY KEY,
+  eval_id                   INTEGER NOT NULL REFERENCES session_eval(id) ON DELETE CASCADE,
+  session_id                TEXT NOT NULL REFERENCES agent_session(session_id) ON DELETE CASCADE,
+  judge_id                  TEXT NOT NULL,
+  judge_runtime             TEXT NOT NULL,
+  judge_model               TEXT NOT NULL,
+  judge_family              TEXT NOT NULL DEFAULT 'unknown',
+  same_family               INTEGER NOT NULL DEFAULT 0,
+  panel_size                INTEGER NOT NULL DEFAULT 1,
+  snapshot_mode             TEXT NOT NULL DEFAULT 'live_workspace'
+                            CHECK (snapshot_mode IN ('live_workspace','git_commit_snapshot','diff_only_snapshot')),
+  blind_packet_digest       TEXT NOT NULL,
+  proposed_difficulty       TEXT CHECK (proposed_difficulty IS NULL OR proposed_difficulty IN ('L1','L2','L3','L4')),
+  dimensions_json           TEXT NOT NULL DEFAULT '[]',
+  findings_json             TEXT NOT NULL DEFAULT '[]',
+  filtered_no_triple_count  INTEGER NOT NULL DEFAULT 0,
+  fn_penalized              INTEGER NOT NULL DEFAULT 0,
+  created_at                TEXT NOT NULL,
+  updated_at                TEXT NOT NULL,
+  UNIQUE (eval_id, judge_id)
+);
+CREATE INDEX IF NOT EXISTS session_eval_review_session_idx
+  ON session_eval_review(session_id, eval_id);
+CREATE INDEX IF NOT EXISTS session_eval_review_judge_idx
+  ON session_eval_review(judge_model, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS session_memory_eval (
+  id               INTEGER PRIMARY KEY,
+  eval_id          INTEGER NOT NULL REFERENCES session_eval(id) ON DELETE CASCADE,
+  session_id       TEXT NOT NULL REFERENCES agent_session(session_id) ON DELETE CASCADE,
+  project_key      TEXT,
+  asset_kind       TEXT NOT NULL
+                   CHECK (asset_kind IN ('rule','topic','doc_digest','root_cause','handoff')),
+  asset_id         TEXT NOT NULL,
+  mount_mode       TEXT NOT NULL DEFAULT 'on_demand'
+                   CHECK (mount_mode IN ('inline','context_bundle','on_demand','handoff_resume')),
+  code_ref_fresh   INTEGER,
+  scope_overlapped INTEGER NOT NULL DEFAULT 0,
+  model_complied   INTEGER,
+  verdict          TEXT NOT NULL DEFAULT 'pending'
+                   CHECK (verdict IN ('pending','helped','ignored_valid','misleading_stale','false_trigger','no_effect','confounded')),
+  eval_source      TEXT NOT NULL DEFAULT 'deterministic'
+                   CHECK (eval_source IN ('deterministic','blind_judge','survival_backfill','user_feedback')),
+  evidence         TEXT,
+  evaluated_at     TEXT NOT NULL,
+  UNIQUE (eval_id, asset_kind, asset_id)
+);
+CREATE INDEX IF NOT EXISTS session_memory_eval_asset_idx
+  ON session_memory_eval(asset_kind, asset_id, verdict, evaluated_at DESC);
+CREATE INDEX IF NOT EXISTS session_memory_eval_project_idx
+  ON session_memory_eval(project_key, verdict, evaluated_at DESC);
+`;
+
+export const MIGRATIONS: readonly Migration[] = [
+  {
+    version: 2,
+    description: 'Add optional session_id column to knowledge_query',
+    guard: { table: 'knowledge_query', column: 'session_id' },
+    sql: `ALTER TABLE knowledge_query ADD COLUMN session_id TEXT;`,
+  },
+  {
+    version: 2,
+    description: 'Add optional session_id column to knowledge_read',
+    guard: { table: 'knowledge_read', column: 'session_id' },
+    sql: `ALTER TABLE knowledge_read ADD COLUMN session_id TEXT;`,
+  },
+  {
+    version: 2,
+    description: 'Create session_eval, latest_session_eval view, session_eval_review, and session_memory_eval',
+    sql: SESSION_EVAL_V2_TABLES_SQL,
+  },
+];
 
 /**
  * Isolated `history.db` schema for streaming local AI coding session transcripts & FTS5 search.

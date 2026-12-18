@@ -10,6 +10,7 @@ import type { AiBudgetCheck, AiTelemetryRecord, AiTelemetrySink, AiUsageSource }
 import { recordImplicitNegativeSample } from './correctionLoop.js';
 import { NotFoundError, ValidationError } from './errors.js';
 import { nowIso } from './ids.js';
+import { DEFAULT_EVAL_DAILY_TOKEN_LIMIT, readInstallation } from './installation.js';
 import { redactText } from './projectKey.js';
 import type { AutomationEvidence, DualTokenSummary, ItemStatus } from './types.js';
 
@@ -17,6 +18,8 @@ export const DEFAULT_DAILY_TOKEN_LIMIT = 2_000_000;
 export const DAILY_TOKEN_LIMIT_META_KEY = 'daily_token_limit';
 export const DEFAULT_DAILY_AGENT_TOKEN_LIMIT = 10_000_000;
 export const DAILY_AGENT_TOKEN_LIMIT_META_KEY = 'daily_agent_token_limit';
+export const EVAL_DAILY_TOKEN_LIMIT_META_KEY = 'eval_daily_token_limit';
+export const SESSION_EVAL_FEATURE = 'session_eval';
 
 export const AUTOMATION_STEP_STAGES = [
   'fetch',
@@ -155,7 +158,45 @@ export function todayBrainTokensUsed(db: Db, now = new Date()): number {
     .prepare<{ used: number }>(
       `SELECT COALESCE(SUM(total_tokens), 0) AS used
          FROM ai_usage_log
-        WHERE source IN ('navmark_brain', 'plugin') AND status = 'ok' AND created_at >= ?`,
+        WHERE source IN ('navmark_brain', 'plugin')
+          AND feature <> 'session_eval'
+          AND status = 'ok'
+          AND created_at >= ?`,
+    )
+    .get(since);
+  return Number(row?.used ?? 0);
+}
+
+export function getEvalDailyTokenLimit(db: Db): number {
+  const raw = readMeta(db, EVAL_DAILY_TOKEN_LIMIT_META_KEY);
+  if (raw !== null) {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed;
+  }
+  const fromConfig = readInstallation().config?.eval?.dailyTokenLimit;
+  if (typeof fromConfig === 'number' && Number.isSafeInteger(fromConfig) && fromConfig >= 0) {
+    return fromConfig;
+  }
+  return DEFAULT_EVAL_DAILY_TOKEN_LIMIT;
+}
+
+export function setEvalDailyTokenLimit(db: Db, limit: number): number {
+  if (!Number.isSafeInteger(limit) || limit < 0) {
+    throw new ValidationError('Daily session_eval token limit must be a non-negative integer');
+  }
+  writeMeta(db, EVAL_DAILY_TOKEN_LIMIT_META_KEY, String(limit));
+  return limit;
+}
+
+export function todayEvalTokensUsed(db: Db, now = new Date()): number {
+  const since = startOfLocalDayIso(now);
+  const row = db
+    .prepare<{ used: number }>(
+      `SELECT COALESCE(SUM(total_tokens), 0) AS used
+         FROM ai_usage_log
+        WHERE feature = 'session_eval'
+          AND status = 'ok'
+          AND created_at >= ?`,
     )
     .get(since);
   return Number(row?.used ?? 0);
@@ -212,6 +253,8 @@ export function getDualTokenSummary(db: Db, now = new Date()): DualTokenSummary 
   const brainUsed = todayBrainTokensUsed(db, now);
   const agentLimit = getDailyAgentTokenLimit(db);
   const agent = todayAgentTokensUsed(db, now);
+  const evalLimit = getEvalDailyTokenLimit(db);
+  const evalUsed = todayEvalTokensUsed(db, now);
   return {
     brain: {
       todayUsed: brainUsed,
@@ -225,6 +268,12 @@ export function getDualTokenSummary(db: Db, now = new Date()): DualTokenSummary 
       pct: agentLimit > 0 ? Number(((agent.used / agentLimit) * 100).toFixed(1)) : null,
       estimated: agent.estimated,
       autoCircuitBroken: agentLimit > 0 && agent.used >= agentLimit,
+    },
+    sessionEval: {
+      todayUsed: evalUsed,
+      dailyLimit: evalLimit,
+      pct: evalLimit > 0 ? Number(((evalUsed / evalLimit) * 100).toFixed(1)) : null,
+      circuitBroken: evalLimit > 0 && evalUsed >= evalLimit,
     },
   };
 }
@@ -310,6 +359,15 @@ const BULK_KNOWLEDGE_FEATURES = new Set([
 export function createDatabaseTelemetrySink(db: Db): AiTelemetrySink {
   return {
     checkBudget(feature: string, source: AiUsageSource): AiBudgetCheck {
+      // Physically isolated daily token budget bucket for blind session evaluation
+      if (feature === SESSION_EVAL_FEATURE) {
+        const evalLimit = getEvalDailyTokenLimit(db);
+        const evalUsed = todayEvalTokensUsed(db);
+        if (evalLimit === 0) {
+          return { allowed: true, used: evalUsed, limit: 0 };
+        }
+        return { allowed: evalUsed < evalLimit, used: evalUsed, limit: evalLimit };
+      }
       if (source !== 'navmark_brain' && source !== 'plugin') {
         return { allowed: true, used: 0, limit: 0 };
       }

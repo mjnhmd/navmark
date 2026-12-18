@@ -17,6 +17,7 @@ import {
   type HistoryReadOptions,
   type HistorySearchOptions,
 } from '../history/index.js';
+import { loadPluginRegistry } from '../plugins/registry.js';
 import type { HistoryAdapter } from '../shared/pluginSdk.js';
 import { NotFoundError } from './errors.js';
 import { navmarkAgentHome } from './installation.js';
@@ -84,11 +85,26 @@ async function withHistoryHandles<T>(
   }
 
   try {
+    let extraAdapters: readonly HistoryAdapter[] | undefined = opts?.extraAdapters;
+    if (!extraAdapters) {
+      try {
+        const registry = await loadPluginRegistry({
+          includeBuiltins: false,
+          userHome: opts?.homeDir,
+        });
+        const pluginAdapters = registry.getHistoryAdapters().map((entry) => entry.adapter);
+        if (pluginAdapters.length > 0) {
+          extraAdapters = pluginAdapters;
+        }
+      } catch {
+        // non-fatal plugin discovery failure
+      }
+    }
     return await fn({
       historyDb,
       mainDb,
       homeDir: opts?.homeDir ?? navmarkAgentHome(),
-      extraAdapters: opts?.extraAdapters,
+      extraAdapters,
     });
   } finally {
     if (ownsMain && mainDb) {

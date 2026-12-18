@@ -146,7 +146,7 @@ describe('Zero-Prompt Passive Lifecycle Hooks (<50ms Standalone Bundle & Anti-Ha
     expect(wtInfo?.branch).toBe('feat/fast-wt');
   });
 
-  it('executes dist/hook-entry.mjs in <50ms, short-circuits NAVMARK_ACTIVE_PIPELINE=1, ignores Read, and scrubs secrets before disk write', () => {
+  it('executes dist/hook-entry.mjs in <50ms, short-circuits NAVMARK_ACTIVE_PIPELINE=1, records lightweight Read probes, ignores noise tools, and scrubs secrets before disk write', () => {
     expect(existsSync(hookBundlePath)).toBe(true);
 
     const repoDir = join(tempDir, 'repos', 'hook-target');
@@ -189,6 +189,16 @@ describe('Zero-Prompt Passive Lifecycle Hooks (<50ms Standalone Bundle & Anti-Ha
     expect(existsSync(spoolEventsDir({ navmarkHome: navHome }))).toBe(false);
 
     // 2. Cold-start wall-clock latency <50ms (median of 5 real subprocess invocations)
+    // Noise tools (TodoWrite/WebSearch) produce ZERO spool files
+    const noiseRes = runHookProcess('PostToolUse', {
+      session_id: 'sess-bench',
+      cwd: repoDir,
+      tool_name: 'TodoWrite',
+      tool_input: { todos: [] },
+    });
+    expect(noiseRes.status).toBe(0);
+    expect(existsSync(spoolEventsDir({ navmarkHome: navHome }))).toBe(false);
+
     const timings: number[] = [];
     for (let i = 0; i < 5; i += 1) {
       const r = runHookProcess('PostToolUse', {
@@ -202,8 +212,17 @@ describe('Zero-Prompt Passive Lifecycle Hooks (<50ms Standalone Bundle & Anti-Ha
     }
     timings.sort((a, b) => a - b);
     expect(timings[2]).toBeLessThan(50);
-    // Read tool produces ZERO spool files
-    expect(existsSync(spoolEventsDir({ navmarkHome: navHome }))).toBe(false);
+    // Read tool writes ONLY tiny lightweight tool_probe counters + pathHashes (<512B, zero body text)
+    const probeFiles = readdirSync(spoolEventsDir({ navmarkHome: navHome })).filter((f) => f.endsWith('.json'));
+    expect(probeFiles.length).toBe(5);
+    for (const pf of probeFiles) {
+      const rawProbe = readFileSync(join(spoolEventsDir({ navmarkHome: navHome }), pf), 'utf8');
+      expect(Buffer.byteLength(rawProbe, 'utf8')).toBeLessThan(512);
+      const parsedProbe = JSON.parse(rawProbe) as { kind: string; toolCategory: string; pathHashes?: string[] };
+      expect(parsedProbe.kind).toBe('tool_probe');
+      expect(parsedProbe.toolCategory).toBe('read');
+      expect(parsedProbe.pathHashes?.length).toBe(1);
+    }
 
     // 3. SessionStart emits active item briefing; UserPromptSubmit injects narrow-cue inline rules
     const startHook = runHookProcess('SessionStart', {
@@ -245,7 +264,7 @@ describe('Zero-Prompt Passive Lifecycle Hooks (<50ms Standalone Bundle & Anti-Ha
 
     const spoolDir = spoolEventsDir({ navmarkHome: navHome });
     const files = readdirSync(spoolDir).filter((f) => f.endsWith('.json'));
-    expect(files.length).toBe(3); // session_start + prompt_submit + command_exec
+    expect(files.length).toBe(8); // 5 bench tool_probe + session_start + prompt_submit + command_exec
     for (const file of files) {
       const rawDisk = readFileSync(join(spoolDir, file), 'utf8');
       expect(Buffer.byteLength(rawDisk, 'utf8')).toBeLessThan(2048);

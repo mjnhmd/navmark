@@ -18,7 +18,9 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
+  statSync,
   unlinkSync,
   watch,
   writeSync,
@@ -59,6 +61,9 @@ import type { PluginSecurityPolicy } from '../shared/pluginSdk.js';
 import { redactCredentials, type SecretLiteralProbe } from '../shared/redactor.js';
 import type {
   HarvestedCommandRun,
+  ReasoningVisibility,
+  SessionEvalSignalCounters,
+  SignalCoverageState,
   TrajectoryDetour,
   TrustedCommandSpec,
 } from '../shared/types.js';
@@ -276,6 +281,29 @@ function matchStrictHookTrustedCommand(
 
 interface SessionSpoolAccumulator {
   editedFiles: string[];
+  earlyEditedFiles: string[];
+  sessionStartHeadSha: string | null;
+  transcriptPath: string | null;
+  effort: string | null;
+  reasoningVisibility: ReasoningVisibility;
+  readCalls: number;
+  searchCalls: number;
+  readPathHashes: string[];
+  editCalls: number;
+  editFailures: number;
+  cmdCalls: number;
+  cmdFailures: number;
+  retryLoops: number;
+  readsBeforeFirstEdit: number;
+  firstEditSeen: boolean;
+  sawFailedCheck: boolean;
+  f2pObserved: boolean;
+  staleAfterPass: boolean;
+  humanTurns: number;
+  eventSeq: number;
+  lastEventWatermark: string | null;
+  lastCmdSig: string | null;
+  consecutiveSameCmdFail: number;
   commandsRan: HarvestedCommandRun[];
   detours: TrajectoryDetour[];
   verifiedCommandLogs: Array<{
@@ -286,6 +314,7 @@ interface SessionSpoolAccumulator {
     exitCode: number;
     outputExcerpt: string;
     codeFingerprintAtRun: string | null;
+    stale?: boolean;
   }>;
 }
 
@@ -293,9 +322,187 @@ function loadSessionAccumulator(metadata: Record<string, unknown>): SessionSpool
   const acc = metadata.hookSpool as Partial<SessionSpoolAccumulator> | undefined;
   return {
     editedFiles: Array.isArray(acc?.editedFiles) ? [...acc.editedFiles] : [],
+    earlyEditedFiles: Array.isArray(acc?.earlyEditedFiles) ? [...acc.earlyEditedFiles] : [],
+    sessionStartHeadSha: typeof acc?.sessionStartHeadSha === 'string' ? acc.sessionStartHeadSha : null,
+    transcriptPath: typeof acc?.transcriptPath === 'string' ? acc.transcriptPath : null,
+    effort: typeof acc?.effort === 'string' ? acc.effort : null,
+    reasoningVisibility:
+      acc?.reasoningVisibility === 'plaintext' ||
+      acc?.reasoningVisibility === 'summary' ||
+      acc?.reasoningVisibility === 'encrypted' ||
+      acc?.reasoningVisibility === 'absent'
+        ? acc.reasoningVisibility
+        : 'unknown',
+    readCalls: typeof acc?.readCalls === 'number' ? acc.readCalls : 0,
+    searchCalls: typeof acc?.searchCalls === 'number' ? acc.searchCalls : 0,
+    readPathHashes: Array.isArray(acc?.readPathHashes) ? [...acc.readPathHashes] : [],
+    editCalls: typeof acc?.editCalls === 'number' ? acc.editCalls : 0,
+    editFailures: typeof acc?.editFailures === 'number' ? acc.editFailures : 0,
+    cmdCalls: typeof acc?.cmdCalls === 'number' ? acc.cmdCalls : 0,
+    cmdFailures: typeof acc?.cmdFailures === 'number' ? acc.cmdFailures : 0,
+    retryLoops: typeof acc?.retryLoops === 'number' ? acc.retryLoops : 0,
+    readsBeforeFirstEdit: typeof acc?.readsBeforeFirstEdit === 'number' ? acc.readsBeforeFirstEdit : 0,
+    firstEditSeen: Boolean(acc?.firstEditSeen),
+    sawFailedCheck: Boolean(acc?.sawFailedCheck),
+    f2pObserved: Boolean(acc?.f2pObserved),
+    staleAfterPass: Boolean(acc?.staleAfterPass),
+    humanTurns: typeof acc?.humanTurns === 'number' ? acc.humanTurns : 0,
+    eventSeq: typeof acc?.eventSeq === 'number' ? acc.eventSeq : 0,
+    lastEventWatermark: typeof acc?.lastEventWatermark === 'string' ? acc.lastEventWatermark : null,
+    lastCmdSig: typeof acc?.lastCmdSig === 'string' ? acc.lastCmdSig : null,
+    consecutiveSameCmdFail:
+      typeof acc?.consecutiveSameCmdFail === 'number' ? acc.consecutiveSameCmdFail : 0,
     commandsRan: Array.isArray(acc?.commandsRan) ? [...acc.commandsRan] : [],
     detours: Array.isArray(acc?.detours) ? [...acc.detours] : [],
-    verifiedCommandLogs: Array.isArray(acc?.verifiedCommandLogs) ? [...acc.verifiedCommandLogs] : [],
+    verifiedCommandLogs: Array.isArray(acc?.verifiedCommandLogs)
+      ? acc.verifiedCommandLogs.map((entry) => ({ ...entry }))
+      : [],
+  };
+}
+
+function probeTranscriptModelMeta(transcriptPath: string | null | undefined): {
+  model: string | null;
+  effort: string | null;
+  reasoningVisibility: ReasoningVisibility;
+} {
+  if (!transcriptPath || !existsSync(transcriptPath)) {
+    return { model: null, effort: null, reasoningVisibility: 'unknown' };
+  }
+  let fd: number | null = null;
+  try {
+    fd = openSync(transcriptPath, 'r');
+    const st = statSync(transcriptPath);
+    if (!st.isFile() || st.size === 0) {
+      return { model: null, effort: null, reasoningVisibility: 'unknown' };
+    }
+    const headLen = Math.min(st.size, 32 * 1024);
+    const buf = Buffer.allocUnsafe(headLen);
+    const bytesRead = readSync(fd, buf, 0, headLen, 0);
+    let rawText = buf.toString('utf8', 0, bytesRead);
+
+    if (st.size > 48 * 1024) {
+      const tailLen = Math.min(16 * 1024, st.size - headLen);
+      const tailBuf = Buffer.allocUnsafe(tailLen);
+      const tailRead = readSync(fd, tailBuf, 0, tailLen, st.size - tailLen);
+      rawText += `\n${tailBuf.toString('utf8', 0, tailRead)}`;
+    }
+
+    let model: string | null = null;
+    let effort: string | null = null;
+    let reasoningVisibility: ReasoningVisibility = 'unknown';
+
+    for (const line of rawText.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{')) continue;
+      let rec: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+        rec = parsed as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+
+      const msg =
+        rec.message && typeof rec.message === 'object' && !Array.isArray(rec.message)
+          ? (rec.message as Record<string, unknown>)
+          : null;
+      const payload =
+        rec.payload && typeof rec.payload === 'object' && !Array.isArray(rec.payload)
+          ? (rec.payload as Record<string, unknown>)
+          : null;
+
+      const candidateModel =
+        (typeof msg?.model === 'string' && msg.model.trim()) ||
+        (typeof payload?.model === 'string' && payload.model.trim()) ||
+        (typeof rec.model === 'string' && rec.model.trim()) ||
+        null;
+      if (candidateModel) model = candidateModel.slice(0, 120);
+
+      const candidateEffort =
+        (typeof payload?.effort === 'string' && payload.effort.trim()) ||
+        (typeof payload?.reasoning_effort === 'string' && payload.reasoning_effort.trim()) ||
+        (typeof rec.effort === 'string' && rec.effort.trim()) ||
+        null;
+      if (candidateEffort) effort = candidateEffort.slice(0, 40);
+
+      if (payload?.encrypted_content || rec.encrypted_content) {
+        reasoningVisibility = 'encrypted';
+      } else if (Array.isArray(msg?.content)) {
+        for (const block of msg.content) {
+          if (!block || typeof block !== 'object') continue;
+          const b = block as Record<string, unknown>;
+          if (b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) {
+            reasoningVisibility = 'plaintext';
+          } else if (b.type === 'redacted_thinking') {
+            reasoningVisibility = 'encrypted';
+          }
+        }
+      }
+    }
+
+    return { model, effort, reasoningVisibility };
+  } catch {
+    return { model: null, effort: null, reasoningVisibility: 'unknown' };
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
+}
+
+function normalizeRelToCheckout(rawPath: string, checkoutRoot: string): string {
+  const normRoot = checkoutRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normRealRoot = safeRealpath(checkoutRoot).replace(/\\/g, '/').replace(/\/+$/, '');
+  let p = rawPath.replace(/\\/g, '/').trim();
+  if (normRoot && p.startsWith(`${normRoot}/`)) {
+    p = p.slice(normRoot.length + 1);
+  } else if (normRealRoot && p.startsWith(`${normRealRoot}/`)) {
+    p = p.slice(normRealRoot.length + 1);
+  }
+  return p.replace(/^\.\//, '');
+}
+
+function buildSignalsFromAccumulator(
+  acc: SessionSpoolAccumulator,
+  modelId: string | null,
+): {
+  signals: SessionEvalSignalCounters;
+  signalCoverage: Partial<Record<keyof SessionEvalSignalCounters, SignalCoverageState>>;
+} {
+  return {
+    signals: {
+      modelId,
+      effort: acc.effort,
+      reasoningVisibility: acc.reasoningVisibility,
+      humanTurns: acc.humanTurns,
+      humanInterrupts: null,
+      correctionTurns: null,
+      readCalls: acc.readCalls,
+      searchCalls: acc.searchCalls,
+      editCalls: acc.editCalls,
+      editFailures: acc.editFailures,
+      cmdCalls: acc.cmdCalls,
+      cmdFailures: acc.cmdFailures,
+      retryLoops: acc.retryLoops,
+      readsBeforeFirstEdit: acc.readsBeforeFirstEdit,
+      f2pObserved: acc.f2pObserved,
+    },
+    signalCoverage: {
+      modelId: modelId ? 'measured' : 'unavailable',
+      effort: acc.effort ? 'measured' : 'unavailable',
+      reasoningVisibility: acc.reasoningVisibility !== 'unknown' ? 'measured' : 'unavailable',
+      humanTurns: 'measured',
+      humanInterrupts: 'unavailable',
+      correctionTurns: 'unavailable',
+      readCalls: 'measured',
+      searchCalls: 'measured',
+      editCalls: 'measured',
+      editFailures: 'measured',
+      cmdCalls: 'measured',
+      cmdFailures: 'measured',
+      retryLoops: 'measured',
+      readsBeforeFirstEdit: 'measured',
+      f2pObserved: 'measured',
+    },
   };
 }
 
@@ -407,9 +614,16 @@ export async function drainSpoolEvents(
       }
     }
 
+    // Strict chronological replay order within the batch (timestamp, then filename sequence)
+    parsedEvents.sort(
+      (a, b) =>
+        a.ev.timestamp.localeCompare(b.ev.timestamp) || a.filePath.localeCompare(b.filePath),
+    );
+
     const sessionsTouched = new Set<string>();
     const projectsToRefreshCache = new Set<string>();
     const sessionsToSettle: Array<{ sessionId: string; checkoutRoot: string; projectKey: string; checkoutId: number | null }> = [];
+    const passedChecksInBatchByWorkspace = new Map<string, Set<string>>();
     let verificationsRecorded = 0;
     let verificationsInvalidated = 0;
     let ephemeralPruned = 0;
@@ -424,7 +638,11 @@ export async function drainSpoolEvents(
 
     withTx(db, () => {
       for (const { ev } of parsedEvents) {
-        const proj = resolveRegisteredProject(db, ev.mainRepoRoot, ev.checkoutRoot);
+        const evMainRepoRoot = ev.mainRepoRoot ?? ev.checkoutRoot;
+        const evCwd = ev.cwd ?? ev.checkoutRoot;
+        const evBranch = ev.branch ?? null;
+        const evHeadSha = ev.headSha ?? null;
+        const proj = resolveRegisteredProject(db, evMainRepoRoot, ev.checkoutRoot);
         if (!proj) continue;
 
         if (ev.kind === 'git_commit') {
@@ -438,11 +656,11 @@ export async function drainSpoolEvents(
                 projectKey: proj.projectKey,
                 ...(proj.checkoutId ? { checkoutId: proj.checkoutId, checkoutPath: proj.repoPath } : {}),
                 kind: 'git_worktree',
-                branchName: ev.branch,
-                headSha: ev.headSha,
+                branchName: evBranch,
+                headSha: evHeadSha,
                 dirty: false,
                 source: 'hook:git-post-commit',
-                summary: `Local commit ${ev.headSha?.slice(0, 12) ?? ''} on ${ev.branch ?? 'detached HEAD'}`,
+                summary: `Local commit ${evHeadSha?.slice(0, 12) ?? ''} on ${evBranch ?? 'detached HEAD'}`,
               },
               { localDeviceId },
             );
@@ -458,10 +676,15 @@ export async function drainSpoolEvents(
           resolveAutoBoundItemId(
             db,
             proj.projectKey,
-            ev.branch,
+            evBranch,
             ev.mentionedItemId,
             ev.promptExcerpt,
           );
+
+        const transcriptMeta =
+          ev.transcriptPath && (!session || !session.model)
+            ? probeTranscriptModelMeta(ev.transcriptPath)
+            : null;
 
         if (!session) {
           const preRunmark = captureWorkspaceRunmark(ev.checkoutRoot);
@@ -481,19 +704,55 @@ export async function drainSpoolEvents(
               ? scrub(ev.promptExcerpt).slice(0, 120)
               : `${ev.harness} (${ev.branch ?? proj.projectKey})`,
             status: ev.kind === 'session_stop' ? 'idle' : 'running',
+            model: transcriptMeta?.model ?? null,
             settled: ev.kind === 'session_stop',
             turnCount: ev.kind === 'prompt_submit' ? 1 : 0,
             lastUserMessage: ev.promptExcerpt ? scrub(ev.promptExcerpt) : null,
             preRunmark,
           });
-        } else if (boundItemId && !session.itemId) {
-          session = linkAgentSessionToItem(db, session.sessionId, boundItemId);
+        } else {
+          if (boundItemId && !session.itemId) {
+            session = linkAgentSessionToItem(db, session.sessionId, boundItemId);
+          }
+          if (transcriptMeta?.model && !session.model) {
+            session = upsertAgentSession(db, {
+              sessionId: session.sessionId,
+              cwd: session.cwd,
+              model: transcriptMeta.model,
+              status: session.status,
+              settled: session.settled,
+            });
+          }
         }
 
         sessionsTouched.add(session.sessionId);
         const acc = loadSessionAccumulator(session.metadata);
-
-        if (ev.kind === 'prompt_submit') {
+        acc.eventSeq += 1;
+        acc.lastEventWatermark = `spool:${acc.eventSeq}:${ev.timestamp}`;
+        if (ev.transcriptPath && !acc.transcriptPath) {
+          acc.transcriptPath = ev.transcriptPath;
+        }
+        if (transcriptMeta?.effort && !acc.effort) {
+          acc.effort = transcriptMeta.effort;
+        }
+        if (transcriptMeta && transcriptMeta.reasoningVisibility !== 'unknown') {
+          acc.reasoningVisibility = transcriptMeta.reasoningVisibility;
+        }
+        if (ev.kind === 'session_start') {
+          if (ev.headSha && !acc.sessionStartHeadSha) {
+            acc.sessionStartHeadSha = ev.headSha;
+          }
+          upsertAgentSession(db, {
+            sessionId: session.sessionId,
+            cwd: session.cwd,
+            branch: ev.branch ?? session.branch,
+            itemId: boundItemId ?? session.itemId,
+            status: 'running',
+            settled: false,
+            metadata: { ...session.metadata, hookSpool: acc },
+          });
+        } else if (ev.kind === 'prompt_submit') {
+          acc.humanTurns += 1;
           session = upsertAgentSession(db, {
             sessionId: session.sessionId,
             cwd: session.cwd,
@@ -509,35 +768,201 @@ export async function drainSpoolEvents(
             lastUserMessage: ev.promptExcerpt ? scrub(ev.promptExcerpt) : session.lastUserMessage,
             metadata: { ...session.metadata, hookSpool: acc },
           });
-        } else if (ev.kind === 'file_edit') {
-          for (const fp of ev.filePaths ?? []) {
-            const cleanFp = scrub(fp);
-            if (cleanFp && !acc.editedFiles.includes(cleanFp)) {
-              acc.editedFiles.push(cleanFp);
+        } else if (ev.kind === 'tool_probe') {
+          if (ev.toolCategory === 'read') {
+            acc.readCalls += 1;
+          } else {
+            acc.searchCalls += 1;
+          }
+          if (!acc.firstEditSeen) {
+            acc.readsBeforeFirstEdit = acc.readCalls + acc.searchCalls;
+          }
+          for (const h of ev.pathHashes ?? []) {
+            if (h && !acc.readPathHashes.includes(h) && acc.readPathHashes.length < 500) {
+              acc.readPathHashes.push(h);
             }
           }
-          if (session.itemId) {
-            verificationsInvalidated += invalidateStaleVerificationsOnEdit(db, {
-              itemId: session.itemId,
-              workspaceDir: ev.checkoutRoot,
-            });
-          }
+          const nowInvestigation = acc.readCalls + acc.searchCalls >= 2 || Boolean(session.itemId);
           upsertAgentSession(db, {
             sessionId: session.sessionId,
             cwd: session.cwd,
             status: 'running',
             settled: false,
+            ...(nowInvestigation ? { ephemeralReadonly: false } : {}),
+            metadata: { ...session.metadata, hookSpool: acc },
+          });
+        } else if (ev.kind === 'edit_failure') {
+          acc.editCalls += 1;
+          acc.editFailures += 1;
+          upsertAgentSession(db, {
+            sessionId: session.sessionId,
+            cwd: session.cwd,
+            status: 'running',
+            settled: false,
+            ephemeralReadonly: false,
+            metadata: { ...session.metadata, hookSpool: acc },
+          });
+        } else if (ev.kind === 'file_edit') {
+          acc.editCalls += 1;
+          if (!acc.firstEditSeen) {
+            acc.firstEditSeen = true;
+          }
+          const preCapturedAt = session.preRunmark?.capturedAt ?? null;
+          for (const fp of ev.filePaths ?? []) {
+            const cleanFp = scrub(fp);
+            if (cleanFp && !acc.editedFiles.includes(cleanFp)) {
+              acc.editedFiles.push(cleanFp);
+            }
+            if (preCapturedAt && ev.timestamp <= preCapturedAt) {
+              const rel = normalizeRelToCheckout(fp, ev.checkoutRoot);
+              if (rel && !acc.earlyEditedFiles.includes(rel)) {
+                acc.earlyEditedFiles.push(rel);
+              }
+            }
+          }
+
+          // Strict chronological same-batch & cross-batch invalidation:
+          // any edit after a passing verification immediately marks it stale (`superseded_by_edit`)
+          const wsKey = safeRealpath(ev.checkoutRoot);
+          let invalidatedLog = false;
+          for (const log of acc.verifiedCommandLogs) {
+            if (log.exitCode === 0 && !log.stale && safeRealpath(log.checkoutRoot) === wsKey) {
+              log.stale = true;
+              invalidatedLog = true;
+            }
+          }
+          const hadInBatchPass = Boolean(passedChecksInBatchByWorkspace.get(wsKey)?.size);
+          if (invalidatedLog || hadInBatchPass) {
+            acc.staleAfterPass = true;
+          }
+
+          // Invalidate ALL items with passing checks in this workspace (including cross-item & cross-session)
+          const itemsToInvalidate = new Set<string>(
+            passedChecksInBatchByWorkspace.get(wsKey) ?? [],
+          );
+          if (session.itemId) {
+            itemsToInvalidate.add(session.itemId);
+          }
+
+          // Mark passing verifiedCommandLogs stale on any OTHER active session OR recently settled
+          // session still inside its uncommitted staging window sharing this workspace, downgrade
+          // its staged `evalCandidate`, AND add its bound item to `itemsToInvalidate`.
+          const peerSessions = db
+            .prepare<{
+              session_id: string;
+              item_id: string | null;
+              settled: number;
+              metadata_json: string;
+              harvest_metadata_json: string | null;
+            }>(
+              `SELECT s.session_id,
+                      s.item_id,
+                      s.settled,
+                      s.metadata_json,
+                      sh.metadata_json AS harvest_metadata_json
+                 FROM agent_session s
+                 LEFT JOIN session_harvest sh ON sh.session_id = s.session_id
+                WHERE s.session_id <> ?
+                  AND s.origin = 'hook_passive'
+                  AND (
+                    s.settled = 0
+                    OR (
+                      json_extract(sh.metadata_json, '$.evalCandidate.evalEpoch') IS NOT NULL
+                      AND NOT EXISTS (
+                        SELECT 1 FROM session_eval se
+                         WHERE se.session_id = s.session_id
+                           AND se.eval_epoch = json_extract(sh.metadata_json, '$.evalCandidate.evalEpoch')
+                      )
+                    )
+                  )`,
+            )
+            .all(session.sessionId);
+          const peerInvalidatedItems = new Set<string>();
+          for (const peer of peerSessions) {
+            let peerMeta: Record<string, unknown> = {};
+            try {
+              const parsed = JSON.parse(peer.metadata_json || '{}') as unknown;
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                peerMeta = parsed as Record<string, unknown>;
+              }
+            } catch {
+              continue;
+            }
+            const peerAcc = loadSessionAccumulator(peerMeta);
+            let peerChanged = false;
+            for (const log of peerAcc.verifiedCommandLogs) {
+              if (log.exitCode === 0 && !log.stale && safeRealpath(log.checkoutRoot) === wsKey) {
+                log.stale = true;
+                peerChanged = true;
+              }
+            }
+            if (peerChanged) {
+              const stamp = nowIso();
+              peerAcc.staleAfterPass = true;
+              db.prepare('UPDATE agent_session SET metadata_json = ?, updated_at = ? WHERE session_id = ?').run(
+                JSON.stringify({ ...peerMeta, hookSpool: peerAcc }),
+                stamp,
+                peer.session_id,
+              );
+              // Also downgrade staged `evalCandidate` if this peer session already settled into staging
+              if (peer.harvest_metadata_json) {
+                try {
+                  const hMeta = JSON.parse(peer.harvest_metadata_json) as Record<string, unknown>;
+                  if (hMeta.evalCandidate && typeof hMeta.evalCandidate === 'object') {
+                    const cand = hMeta.evalCandidate as Record<string, unknown>;
+                    cand.staleAfterPass = true;
+                    if (
+                      cand.verificationTier === 'hook_attested' ||
+                      cand.verificationTier === 'host_attested'
+                    ) {
+                      cand.verificationTier = 'stale';
+                    }
+                    db.prepare(
+                      'UPDATE session_harvest SET metadata_json = ?, updated_at = ? WHERE session_id = ?',
+                    ).run(JSON.stringify({ ...hMeta, evalCandidate: cand }), stamp, peer.session_id);
+                  }
+                } catch {
+                  // ignore malformed harvest metadata_json
+                }
+              }
+              if (peer.item_id) {
+                itemsToInvalidate.add(peer.item_id);
+                peerInvalidatedItems.add(peer.item_id);
+              }
+            }
+          }
+
+          for (const targetItemId of itemsToInvalidate) {
+            verificationsInvalidated += invalidateStaleVerificationsOnEdit(db, {
+              itemId: targetItemId,
+              workspaceDir: ev.checkoutRoot,
+              forceInvalidate:
+                invalidatedLog ||
+                hadInBatchPass ||
+                peerInvalidatedItems.has(targetItemId) ||
+                targetItemId !== session.itemId,
+            });
+          }
+          passedChecksInBatchByWorkspace.delete(wsKey);
+
+          upsertAgentSession(db, {
+            sessionId: session.sessionId,
+            cwd: session.cwd,
+            status: 'running',
+            settled: false,
+            ephemeralReadonly: false,
             changedFiles: acc.editedFiles,
             metadata: { ...session.metadata, hookSpool: acc },
           });
         } else if (ev.kind === 'command_exec' && ev.command) {
+          acc.cmdCalls += 1;
           const cleanCmd = scrub(ev.command);
           const cleanExcerpt = ev.outputExcerpt ? scrub(ev.outputExcerpt) : null;
           const strictMatch = matchStrictHookTrustedCommand(
             db,
             proj.projectKey,
             cleanCmd,
-            ev.cwd,
+            evCwd,
             ev.checkoutRoot,
             proj.repoPath,
           );
@@ -551,6 +976,23 @@ export async function drainSpoolEvents(
             ((typeof ev.exitCode === 'number' && ev.exitCode === 0) ||
               (ev.exitCode === null && ev.hasPassAssertion === true));
           const corroborated = isPassed || isFailed;
+
+          const cmdSig = cleanCmd.trim().toLowerCase();
+          if (isFailed) {
+            acc.cmdFailures += 1;
+            if (acc.lastCmdSig === cmdSig) {
+              acc.consecutiveSameCmdFail += 1;
+              if (acc.consecutiveSameCmdFail >= 2) {
+                acc.retryLoops += 1;
+              }
+            } else {
+              acc.lastCmdSig = cmdSig;
+              acc.consecutiveSameCmdFail = 1;
+            }
+          } else {
+            acc.lastCmdSig = null;
+            acc.consecutiveSameCmdFail = 0;
+          }
 
           acc.commandsRan.push({
             cmd: strictMatch ? formatTrustedCommandLine(strictMatch.spec) : cleanCmd,
@@ -569,6 +1011,15 @@ export async function drainSpoolEvents(
           }
 
           if (strictMatch && corroborated && (strictMatch.spec.kind === 'check' || strictMatch.spec.kind === 'test')) {
+            if (isFailed) {
+              acc.sawFailedCheck = true;
+            } else if (isPassed) {
+              if (acc.sawFailedCheck && acc.editCalls > 0) {
+                acc.f2pObserved = true;
+              }
+              acc.staleAfterPass = false;
+            }
+
             const effectiveExitCode = isPassed ? 0 : typeof ev.exitCode === 'number' && ev.exitCode !== 0 ? ev.exitCode : 1;
             const currentRm = captureWorkspaceRunmark(strictMatch.effectiveRoot);
             acc.verifiedCommandLogs.push({
@@ -581,6 +1032,7 @@ export async function drainSpoolEvents(
               exitCode: effectiveExitCode,
               outputExcerpt: cleanExcerpt ?? `exit=${effectiveExitCode}`,
               codeFingerprintAtRun: currentRm.codeFingerprint ?? null,
+              stale: false,
             });
 
             if (session.itemId) {
@@ -602,6 +1054,15 @@ export async function drainSpoolEvents(
                 allowedCheckoutRoots: [strictMatch.effectiveRoot, ev.checkoutRoot, proj.repoPath],
               });
               verificationsRecorded += 1;
+              if (isPassed) {
+                const wsKey = safeRealpath(strictMatch.effectiveRoot);
+                let set = passedChecksInBatchByWorkspace.get(wsKey);
+                if (!set) {
+                  set = new Set<string>();
+                  passedChecksInBatchByWorkspace.set(wsKey, set);
+                }
+                set.add(session.itemId);
+              }
             }
           }
 
@@ -610,9 +1071,26 @@ export async function drainSpoolEvents(
             cwd: session.cwd,
             status: 'running',
             settled: false,
+            ephemeralReadonly: false,
             metadata: { ...session.metadata, hookSpool: acc },
           });
         } else if (ev.kind === 'session_stop') {
+          if (!session.model && acc.transcriptPath) {
+            const stopMeta = probeTranscriptModelMeta(acc.transcriptPath);
+            if (stopMeta.model) {
+              session = upsertAgentSession(db, {
+                sessionId: session.sessionId,
+                cwd: session.cwd,
+                model: stopMeta.model,
+                status: 'idle',
+                settled: true,
+              });
+            }
+            if (stopMeta.effort && !acc.effort) acc.effort = stopMeta.effort;
+            if (stopMeta.reasoningVisibility !== 'unknown') {
+              acc.reasoningVisibility = stopMeta.reasoningVisibility;
+            }
+          }
           upsertAgentSession(db, {
             sessionId: session.sessionId,
             cwd: session.cwd,
@@ -642,12 +1120,15 @@ export async function drainSpoolEvents(
       ephemeralPruned = pruneRes.changes;
     });
 
-    // Settle completed sessions (WorkspaceRunmark diff + Zero-Spam classification)
+    // Settle completed sessions (WorkspaceRunmark diff + Zero-Spam classification + investigation retention)
     for (const target of sessionsToSettle) {
       const current = getAgentSession(db, target.sessionId);
       if (!current) continue;
       const acc = loadSessionAccumulator(current.metadata);
-      const wsDiff = diffWorkspaceRunmark(target.checkoutRoot, current.preRunmark);
+      const wsDiff = diffWorkspaceRunmark(target.checkoutRoot, current.preRunmark, {
+        earlyEditedFiles: acc.earlyEditedFiles,
+        sessionStartHeadSha: acc.sessionStartHeadSha,
+      });
 
       // Post-test edit check at Stop: if codeFingerprint drifted after any passing verification
       if (current.itemId) {
@@ -658,12 +1139,15 @@ export async function drainSpoolEvents(
         });
       }
 
-      const isPureCasualChat =
-        !current.itemId &&
-        wsDiff.allChangedFiles.length === 0 &&
-        wsDiff.commitShas.length === 0 &&
-        acc.commandsRan.length === 0 &&
-        acc.editedFiles.length === 0;
+      const probeCount = acc.readCalls + acc.searchCalls;
+      const isInvestigation = probeCount >= 2 || Boolean(current.itemId);
+      const hasCodeOrCmdWork =
+        wsDiff.allChangedFiles.length > 0 ||
+        wsDiff.commitShas.length > 0 ||
+        acc.commandsRan.length > 0 ||
+        acc.editedFiles.length > 0;
+
+      const isPureCasualChat = !isInvestigation && !hasCodeOrCmdWork;
 
       if (isPureCasualChat) {
         db.prepare(
@@ -672,6 +1156,17 @@ export async function drainSpoolEvents(
         continue;
       }
 
+      if (current.ephemeralReadonly) {
+        db.prepare(
+          'UPDATE agent_session SET ephemeral_readonly = 0, updated_at = ? WHERE session_id = ?',
+        ).run(nowIso(), current.sessionId);
+      }
+
+      const { signals, signalCoverage } = buildSignalsFromAccumulator(acc, current.model);
+      const deliveredTopicIds = Array.isArray(current.metadata.deliveredTopicIds)
+        ? (current.metadata.deliveredTopicIds as number[])
+        : [];
+
       await ingestSettledSessionTree(
         db,
         {
@@ -679,9 +1174,25 @@ export async function drainSpoolEvents(
           mainSessionId: current.sessionId,
           commandsRan: acc.commandsRan,
           detours: acc.detours,
+          injectedTopicIds: deliveredTopicIds,
           harvestSource: 'hook_events',
+          signals,
+          signalCoverage,
         },
-        { triggerEvolution: true },
+        {
+          injectedTopicIds: deliveredTopicIds,
+          triggerEvolution: true,
+          earlyEditedFiles: acc.earlyEditedFiles,
+          sessionStartHeadSha: acc.sessionStartHeadSha,
+          lastEventWatermark: acc.lastEventWatermark,
+          staleAfterPass: acc.staleAfterPass,
+          taskKind:
+            wsDiff.allChangedFiles.length === 0 &&
+            wsDiff.commitShas.length === 0 &&
+            acc.editedFiles.length === 0
+              ? 'investigation'
+              : 'coding',
+        },
       );
 
       if (!current.itemId && (wsDiff.allChangedFiles.length > 0 || wsDiff.commitShas.length > 0)) {
@@ -778,6 +1289,10 @@ export function attachPassiveSessionEvidenceToItem(
   let staleSkipped = 0;
 
   for (const log of acc.verifiedCommandLogs) {
+    if (log.stale === true) {
+      staleSkipped += 1;
+      continue;
+    }
     if (log.codeFingerprintAtRun && currentFp && log.codeFingerprintAtRun !== currentFp) {
       staleSkipped += 1;
       continue;

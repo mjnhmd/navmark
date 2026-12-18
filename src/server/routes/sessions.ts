@@ -13,11 +13,23 @@ import {
   updateAgentSessionStatus,
   type WorktreeMode,
 } from '../../domain/agentSessions.js';
+import { runCodeSurvivalPatrol } from '../../domain/codeSurvival.js';
 import { suggestedQuickTagsForModule } from '../../domain/correctionLoop.js';
 import { NotFoundError, ValidationError } from '../../domain/errors.js';
+import { computeEvalLeaderboard } from '../../domain/evalLeaderboard.js';
 import { nowIso } from '../../domain/ids.js';
 import { readInstallation } from '../../domain/installation.js';
-import type { LocaleCode, ManagedWorktreeStatus } from '../../domain/types.js';
+import {
+  getSessionEvalDetail,
+  listLatestSessionEvals,
+  runSessionEvaluation,
+  submitFindingFeedback,
+} from '../../domain/sessionEval.js';
+import {
+  getSessionHarvest,
+  updateSessionHumanOutcome,
+} from '../../domain/sessionHarvest.js';
+import type { HumanOutcome, LocaleCode, ManagedWorktreeStatus } from '../../domain/types.js';
 import {
   commitCleanSessionChanges,
   getCleanWorkspaceDiff,
@@ -318,6 +330,102 @@ export function createSessionRoutes(db: Db): Hono {
           : null;
     const session = linkAgentSessionToItem(db, id, itemId);
     return c.json({ session });
+  });
+
+  api.post('/sessions/:id/outcome', async (c) => {
+    if (!isOwnMachineRequest(c)) return localOnly(c);
+    const id = decodeURIComponent(c.req.param('id'));
+    const body = await readBody(c);
+    const outcome = typeof body.outcome === 'string' ? (body.outcome.trim() as HumanOutcome) : '';
+    const reason = typeof body.reason === 'string' ? body.reason : undefined;
+    const harvest = await updateSessionHumanOutcome(db, id, outcome as HumanOutcome, {
+      ...(reason ? { reason } : {}),
+    });
+    return c.json({ harvest });
+  });
+
+  api.get('/sessions/:id/harvest', (c) => {
+    const id = decodeURIComponent(c.req.param('id'));
+    const harvest = getSessionHarvest(db, id);
+    if (!harvest) throw new NotFoundError(`Session harvest not found: ${id}`);
+    return c.json({ harvest });
+  });
+
+  api.get('/sessions/:id/eval', (c) => {
+    const id = decodeURIComponent(c.req.param('id'));
+    const session = getAgentSession(db, id);
+    if (!session) throw new NotFoundError(`Agent session not found: ${id}`);
+    const evalDetail = getSessionEvalDetail(db, id);
+    const harvest = getSessionHarvest(db, id);
+    const stagedCandidate =
+      !evalDetail && harvest?.metadata?.evalCandidate ? harvest.metadata.evalCandidate : null;
+    return c.json({
+      status: evalDetail ? 'evaluated' : stagedCandidate ? 'staged' : 'none',
+      evalDetail,
+      stagedCandidate,
+    });
+  });
+
+  api.post('/sessions/:id/eval', async (c) => {
+    if (!isOwnMachineRequest(c)) return localOnly(c);
+    const id = decodeURIComponent(c.req.param('id'));
+    const body = await readBody(c).catch(() => ({} as Body));
+    const surface = await getActivePluginSurface();
+    const evalDetail = await runSessionEvaluation(db, id, {
+      endReason: 'manual',
+      runJudges: body.runJudges !== false,
+      forceJudges: body.forceJudges !== false,
+      pluginEvaluators: surface.sessionEvaluators,
+      pluginContextFactory: (pluginId, signal) => createPluginContext(db, pluginId, signal),
+      securityPolicy: surface.securityPolicy,
+    });
+    return c.json({ evalDetail });
+  });
+
+  api.post('/sessions/:id/eval/findings/:reviewId/:findingId/verdict', async (c) => {
+    if (!isOwnMachineRequest(c)) return localOnly(c);
+    const sessionId = decodeURIComponent(c.req.param('id'));
+    const reviewId = Number(c.req.param('reviewId'));
+    if (!Number.isInteger(reviewId) || reviewId <= 0) {
+      throw new ValidationError('reviewId must be a positive integer');
+    }
+    const findingId = decodeURIComponent(c.req.param('findingId'));
+    const body = await readBody(c);
+    const verdict = body.verdict === 'confirmed' || body.verdict === 'false_positive'
+      ? body.verdict
+      : null;
+    if (!verdict) {
+      throw new ValidationError("verdict must be 'confirmed' or 'false_positive'");
+    }
+    const evalDetail = submitFindingFeedback(db, { sessionId, reviewId, findingId, verdict });
+    return c.json({ evalDetail });
+  });
+
+  api.get('/eval/sessions', (c) => {
+    const projectKey = c.req.query('projectKey') || undefined;
+    const modelId = c.req.query('modelId') || undefined;
+    const limit = Math.min(Math.max(Number(c.req.query('limit') ?? 50) || 50, 1), 200);
+    const evals = listLatestSessionEvals(db, {
+      ...(projectKey ? { projectKey } : {}),
+      ...(modelId ? { modelId } : {}),
+      limit,
+    });
+    return c.json({ evals });
+  });
+
+  api.get('/eval/leaderboard', (c) => {
+    const windowDays = Math.min(Math.max(Number(c.req.query('windowDays') ?? 30) || 30, 1), 365);
+    const projectKey = c.req.query('projectKey') || undefined;
+    return c.json(computeEvalLeaderboard(db, { windowDays, ...(projectKey ? { projectKey } : {}) }));
+  });
+
+  api.post('/eval/survival/patrol', async (c) => {
+    if (!isOwnMachineRequest(c)) return localOnly(c);
+    const body = await readBody(c).catch(() => ({} as Body));
+    const res = runCodeSurvivalPatrol(db, {
+      ignoreAgeGate: body.ignoreAgeGate === true,
+    });
+    return c.json(res);
   });
 
   api.get('/sessions/:id/diff', async (c) => {
