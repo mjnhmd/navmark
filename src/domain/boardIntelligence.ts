@@ -90,6 +90,7 @@ export interface BoardIntelligenceOptions {
   distillReleasedBugs?: boolean;
   lifecyclePolicy?: LifecyclePolicyAdapter | null;
   pluginContext?: PluginContext | null;
+  extraPromptGuidance?: string | null;
 }
 
 const MAIN_BRANCHES = new Set(['main', 'master', 'develop', 'dev', 'HEAD', '']);
@@ -787,6 +788,7 @@ export async function evolveBoardIntelligence(
         options.lifecyclePolicy?.buildPromptRules && options.pluginContext
           ? options.lifecyclePolicy.buildPromptRules(options.pluginContext)
           : '';
+      const extraGuidance = options.extraPromptGuidance?.trim() ?? '';
       const negBlock = negativeSamplesPromptBlock(db, 'board_lifecycle');
       const tuningBlock = activeTuningPoliciesPromptBlock(db, 'board_lifecycle');
 
@@ -796,7 +798,9 @@ export async function evolveBoardIntelligence(
           messages: [
             {
               role: 'system',
-              content: [DEFAULT_OSS_LIFECYCLE_PROMPT, pluginRules].filter(Boolean).join('\n\n'),
+              content: [DEFAULT_OSS_LIFECYCLE_PROMPT, pluginRules, extraGuidance]
+                .filter(Boolean)
+                .join('\n\n'),
             },
             {
               role: 'user',

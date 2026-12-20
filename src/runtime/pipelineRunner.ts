@@ -30,12 +30,15 @@ import {
   startAutomationRun,
 } from '../domain/automationAudit.js';
 import {
+  consolidatePluginLearningRules,
+  persistPluginLearningDrafts,
   recordImplicitNegativeSample,
   recordWrongRepoCorrection,
+  type RegisteredConsolidationRule,
 } from '../domain/correctionLoop.js';
 import { NotFoundError, ValidationError } from '../domain/errors.js';
 import { pickCheckout } from '../domain/itemContext.js';
-import { getItem, reassignItemProject } from '../domain/items.js';
+import { getItem, reassignItemProject, updateItem } from '../domain/items.js';
 import {
   getInboxEvent,
   promoteInboxEventToItem,
@@ -79,10 +82,14 @@ import { createRuntimeContext, createRuntimeSyncContext } from '../plugins/conte
 import type { PluginRegistry } from '../plugins/registry.js';
 import type {
   AgentRuntimePlugin,
+  ExecutionLearningContext,
+  ExecutionLearningDecision,
   ExternalSessionTurnUsage,
+  LearningPolicyAdapter,
   PipelineStageRole,
   PluginSecurityPolicy,
   RuntimeStreamEvent,
+  SelfHealAction,
 } from '../shared/pluginSdk.js';
 import { installReadOnlyGitHooksGuard } from './gitGuard.js';
 import {
@@ -131,6 +138,8 @@ export interface RunAgentPipelineOptions {
   reviewPluginId?: string;
   registry?: PluginRegistry;
   securityPolicy?: PluginSecurityPolicy;
+  /** Optional plugin-defined self-healing & self-learning policy adapters (auto-loaded from `registry` if omitted). */
+  learningPolicies?: ReadonlyArray<{ pluginId: string; adapter: LearningPolicyAdapter }>;
   projectKey: string;
   repoRoot: string;
   baseBranch?: string | null;
@@ -634,6 +643,43 @@ export async function runAgentPipeline(
     });
     options.onWorkspaceAcquired?.(workspace);
 
+    const learningPolicies =
+      options.learningPolicies ?? options.registry?.getLearningPolicies() ?? [];
+    const registeredConsolidationRules: RegisteredConsolidationRule[] = learningPolicies.flatMap(
+      ({ pluginId, adapter }) =>
+        (adapter.consolidationRules ?? []).map((rule) => ({
+          pluginId,
+          adapterId: adapter.id,
+          rule,
+        })),
+    );
+
+    const execGuidanceParts: string[] = [];
+    for (const lp of learningPolicies) {
+      if (!lp.adapter.buildPromptGuidance) continue;
+      const lpCtx = createRuntimeContext(db, lp.pluginId, {
+        navmarkHome: options.navmarkHome,
+        userHome: options.homeDir,
+      });
+      const text = await withPluginBoundary<string | null>({
+        pluginId: lp.pluginId,
+        hookName: `learningPolicy.${lp.adapter.id}.buildPromptGuidance`,
+        timeoutMs: 2_000,
+        fallback: null,
+        db,
+        runId,
+        recordWarningStep: false,
+        fn: () =>
+          lp.adapter.buildPromptGuidance!(lpCtx, {
+            module: 'agent_execution',
+            projectKey: options.projectKey,
+          }),
+      });
+      if (typeof text === 'string' && text.trim()) {
+        execGuidanceParts.push(text.trim());
+      }
+    }
+
     const securityPolicy =
       options.securityPolicy ?? options.registry?.getCombinedSecurityPolicy({ db });
     const runCtx: BuiltRunContextTree = await buildRunContextTree(db, {
@@ -650,6 +696,7 @@ export async function runAgentPipeline(
       env: options.env,
       extraSecretsForTripwire: options.extraSecretsForTripwire,
       securityPolicy,
+      extraGuidance: execGuidanceParts.length > 0 ? execGuidanceParts.join('\n\n') : null,
       runId,
     });
 
@@ -687,11 +734,138 @@ export async function runAgentPipeline(
     let reworkRoundsUsed = 0;
     let editWrongRepo: WrongRepositoryReport | null = null;
 
+    const loadRegisteredProjectsSnapshot = (): ExecutionLearningContext['registeredProjects'] => {
+      try {
+        return db
+          .prepare<{
+            project_key: string;
+            repo: string;
+            display_name: string;
+            alias: string | null;
+            has_checkout: number;
+          }>(
+            `SELECT p.project_key, p.repo, p.display_name, p.alias,
+                    CASE WHEN EXISTS (SELECT 1 FROM checkout c WHERE c.project_id = p.id AND c.state = 'ok') THEN 1 ELSE 0 END AS has_checkout
+               FROM project p
+              WHERE p.archived = 0
+              ORDER BY has_checkout DESC, p.pinned DESC, p.updated_at DESC
+              LIMIT 120`,
+          )
+          .all()
+          .map((r) => ({
+            projectKey: r.project_key,
+            repo: r.repo,
+            displayName: r.display_name,
+            alias: r.alias,
+            hasLocalCheckout: Number(r.has_checkout) === 1,
+          }));
+      } catch {
+        return [];
+      }
+    };
+
+    const evaluateLearningPoliciesForStage = async (params: {
+      stage: 'forensic' | 'edit' | 'post_review';
+      sessionId: string;
+      summary: string;
+      rawLastMessage: string;
+      changedFiles: readonly string[];
+      wrongRepository: WrongRepositoryReport | null;
+      reviewVerdict: ReviewVerdict | null;
+      reviewFindings: readonly ReviewFindingEntry[];
+    }): Promise<SelfHealAction | null> => {
+      if (learningPolicies.length === 0) return null;
+      const execCtx: ExecutionLearningContext = {
+        runId,
+        stage: params.stage,
+        origin,
+        item,
+        inboxEventId: options.inboxEventId ?? null,
+        projectKey: options.projectKey,
+        repoRoot: workspace.repoRoot,
+        baseBranch: workspace.branch ?? options.baseBranch ?? null,
+        sessionId: params.sessionId,
+        summary: params.summary,
+        rawLastMessage: params.rawLastMessage,
+        changedFiles: params.changedFiles,
+        reviewVerdict: params.reviewVerdict,
+        reviewFindings: params.reviewFindings,
+        wrongRepository: params.wrongRepository,
+        rerouteDepth: options.rerouteDepth ?? 0,
+        registeredProjects: loadRegisteredProjectsSnapshot(),
+      };
+
+      let primaryHealAction: SelfHealAction | null = null;
+      for (const lp of learningPolicies) {
+        if (!lp.adapter.evaluateExecution) continue;
+        const lpCtx = createRuntimeContext(db, lp.pluginId, {
+          navmarkHome: options.navmarkHome,
+          userHome: options.homeDir,
+        });
+        const rawDecision = await withPluginBoundary<
+          ExecutionLearningDecision | ExecutionLearningDecision[] | null
+        >({
+          pluginId: lp.pluginId,
+          hookName: `learningPolicy.${lp.adapter.id}.evaluateExecution`,
+          timeoutMs: 5_000,
+          fallback: null,
+          db,
+          runId,
+          targetKind: item ? 'item' : 'agent_session',
+          targetId: item?.id ?? params.sessionId,
+          fn: () => lp.adapter.evaluateExecution!(lpCtx, execCtx),
+        });
+        if (!rawDecision) continue;
+        const decisions = Array.isArray(rawDecision) ? rawDecision : [rawDecision];
+        for (const dec of decisions) {
+          if (!dec || typeof dec !== 'object' || typeof dec.ruleId !== 'string') continue;
+          const saved = persistPluginLearningDrafts(db, {
+            pluginId: lp.pluginId,
+            adapterId: lp.adapter.id,
+            ruleId: dec.ruleId,
+            itemId: item?.id ?? null,
+            projectKey: options.projectKey,
+            sessionId: params.sessionId,
+            samples: dec.samples,
+            policies: dec.policies,
+            consolidationRules: registeredConsolidationRules,
+          });
+          recordAutomationStep(db, {
+            runId,
+            stage: 'decide',
+            module: 'learning_policy',
+            action: 'plugin_learning_decision',
+            targetKind: item ? 'item' : 'agent_session',
+            targetId: item?.id ?? params.sessionId,
+            title: `Plugin learning rule [${lp.adapter.id}/${dec.ruleId}] triggered (${dec.healAction?.kind ?? 'record_learning_only'})`,
+            reason: redactText(dec.reason || '').slice(0, 260),
+            outputJson: {
+              pluginId: lp.pluginId,
+              adapterId: lp.adapter.id,
+              ruleId: dec.ruleId,
+              stage: params.stage,
+              healAction: dec.healAction?.kind ?? null,
+              sampleIds: saved.sampleIds,
+              policyNoteIds: saved.policyNoteIds,
+              consolidatedCount: saved.consolidatedCount,
+            },
+            status: 'ok',
+          });
+          if (dec.healAction && dec.healAction.kind !== 'record_learning_only' && !primaryHealAction) {
+            primaryHealAction = dec.healAction;
+          }
+        }
+      }
+      return primaryHealAction;
+    };
+
     const handleWrongRepositoryExit = async (params: {
       report: WrongRepositoryReport;
       sessionId: string;
       fromStage: 'forensic' | 'edit';
       preRunmark?: BuiltRunContextTree['preRunmark'];
+      baseBranchOverride?: string | null;
+      autoRedispatchOverride?: boolean;
     }): Promise<PipelineRunResult> => {
       const resolvedTarget = resolveSuggestedTargetProject(
         db,
@@ -732,6 +906,9 @@ export async function runAgentPipeline(
         });
         correctionSampleId = corr.sample.id;
         consolidatedNoteId = corr.consolidatedNoteId;
+        if (registeredConsolidationRules.length > 0) {
+          consolidatePluginLearningRules(db, registeredConsolidationRules);
+        }
       } catch {
         // never fail pipeline recovery on correction loop logging
       }
@@ -814,7 +991,10 @@ export async function runAgentPipeline(
       });
 
       const rerouteDepth = options.rerouteDepth ?? 0;
-      const allowAutoReroute = options.allowAutoReroute ?? true;
+      const allowAutoReroute =
+        params.autoRedispatchOverride !== undefined
+          ? params.autoRedispatchOverride
+          : (options.allowAutoReroute ?? true);
       if (allowAutoReroute && rerouteDepth < MAX_WRONG_REPO_REROUTES && resolvedTarget?.repoRoot) {
         if (item) {
           try {
@@ -861,7 +1041,7 @@ export async function runAgentPipeline(
           ...options,
           projectKey: resolvedTarget.projectKey,
           repoRoot: resolvedTarget.repoRoot,
-          baseBranch: null,
+          baseBranch: params.baseBranchOverride ?? null,
           rerouteDepth: rerouteDepth + 1,
           allowAutoReroute: false,
         });
@@ -1162,6 +1342,45 @@ export async function runAgentPipeline(
         });
       }
 
+      if (learningPolicies.length > 0) {
+        const forensicHeal = await evaluateLearningPoliciesForStage({
+          stage: 'forensic',
+          sessionId: forensicSessionId,
+          summary: forensicBrief?.hypothesis ?? '',
+          rawLastMessage: forensicRes.rawLastMessage,
+          changedFiles: [],
+          wrongRepository: parsedForensic?.wrongRepository ?? null,
+          reviewVerdict: null,
+          reviewFindings: [],
+        });
+        if (forensicHeal?.kind === 'reroute_project') {
+          await maybeArchiveChildSession(runtime, effectivePluginId, runtimeCtx, forensicSessionId);
+          return handleWrongRepositoryExit({
+            report: {
+              detected: true,
+              suggestedProjectKey: forensicHeal.targetProjectKey,
+              reason: forensicHeal.reason,
+            },
+            sessionId: forensicSessionId,
+            fromStage: 'forensic',
+            baseBranchOverride: forensicHeal.baseBranch ?? null,
+            autoRedispatchOverride: forensicHeal.autoRedispatch,
+          });
+        }
+        if (forensicHeal?.kind === 'mark_item_blocked' && item) {
+          try {
+            updateItem(
+              db,
+              item.id,
+              { blockedReason: forensicHeal.blockedReason },
+              { actor: 'ai', source: 'learning_policy' },
+            );
+          } catch {
+            // non-fatal
+          }
+        }
+      }
+
       if (workspace.downgradedReadOnly) {
         // Read-only downgraded run ends cleanly after forensic diagnosis
         mainSessionId = forensicRes.externalSessionId;
@@ -1392,15 +1611,69 @@ export async function runAgentPipeline(
       });
     }
 
-    if (editWrongRepo) {
-      const preCheckDiff = getCleanWorkspaceDiff(db, mainSessionId, { securityPolicy });
-      if (preCheckDiff.changedFiles.length === 0) {
+    const preCheckDiff = getCleanWorkspaceDiff(db, mainSessionId, { securityPolicy });
+    if (editWrongRepo && preCheckDiff.changedFiles.length === 0) {
+      return handleWrongRepositoryExit({
+        report: editWrongRepo,
+        sessionId: mainSessionId,
+        fromStage: 'edit',
+        preRunmark: effectivePreRunmark,
+      });
+    }
+
+    if (learningPolicies.length > 0) {
+      const editHeal = await evaluateLearningPoliciesForStage({
+        stage: 'edit',
+        sessionId: mainSessionId,
+        summary: editSummary ?? '',
+        rawLastMessage: editRes.rawLastMessage,
+        changedFiles: preCheckDiff.changedFiles,
+        wrongRepository: editWrongRepo,
+        reviewVerdict: null,
+        reviewFindings: [],
+      });
+      if (editHeal?.kind === 'reroute_project' && preCheckDiff.changedFiles.length === 0) {
         return handleWrongRepositoryExit({
-          report: editWrongRepo,
+          report: {
+            detected: true,
+            suggestedProjectKey: editHeal.targetProjectKey,
+            reason: editHeal.reason,
+          },
           sessionId: mainSessionId,
           fromStage: 'edit',
           preRunmark: effectivePreRunmark,
+          baseBranchOverride: editHeal.baseBranch ?? null,
+          autoRedispatchOverride: editHeal.autoRedispatch,
         });
+      }
+      if (editHeal?.kind === 'retry_with_directive' && runtime.capabilities.supportsResume) {
+        const healRetryRes = await runSingleStage<EditStagePayload>({
+          stageRuntime: runtime,
+          stageCtx: runtimeCtx,
+          stage: 'edit',
+          readOnly: false,
+          schema: EDIT_STAGE_SCHEMA,
+          prompt: [
+            '## Plugin Self-Heal Directive — Resume & Adjust',
+            editHeal.directive,
+            '',
+            'Apply the required adjustment cleanly and return the updated structured JSON output.',
+          ].join('\n'),
+          resumeSessionId: mainSessionId,
+          modelOverride: options.model,
+        });
+        consumeEditOutput(healRetryRes.structured, healRetryRes.rawLastMessage);
+      } else if (editHeal?.kind === 'mark_item_blocked' && item) {
+        try {
+          updateItem(
+            db,
+            item.id,
+            { blockedReason: editHeal.blockedReason },
+            { actor: 'ai', source: 'learning_policy' },
+          );
+        } catch {
+          // non-fatal
+        }
       }
     }
 
@@ -1683,6 +1956,9 @@ export async function runAgentPipeline(
             signalDigest: mainSessionId,
             counterExample: `Review block (${item?.id ?? runTitle.slice(0, 36)}): ${blockSummary.slice(0, 140)}`,
           });
+          if (registeredConsolidationRules.length > 0) {
+            consolidatePluginLearningRules(db, registeredConsolidationRules);
+          }
         } catch {
           // ignore duplicate negative sample
         }
@@ -1771,6 +2047,32 @@ export async function runAgentPipeline(
           reason: currentReview.summary.slice(0, 240) || currentReview.verdict,
           status: forwarded ? 'ok' : 'warning',
         });
+      }
+
+      if (learningPolicies.length > 0) {
+        const postRevDiff = getCleanWorkspaceDiff(db, mainSessionId, { securityPolicy });
+        const postRevHeal = await evaluateLearningPoliciesForStage({
+          stage: 'post_review',
+          sessionId: mainSessionId,
+          summary: editSummary ?? '',
+          rawLastMessage: currentReview.summary,
+          changedFiles: postRevDiff.changedFiles,
+          wrongRepository: editWrongRepo,
+          reviewVerdict: finalReviewVerdict,
+          reviewFindings,
+        });
+        if (postRevHeal?.kind === 'mark_item_blocked' && item) {
+          try {
+            updateItem(
+              db,
+              item.id,
+              { blockedReason: postRevHeal.blockedReason },
+              { actor: 'ai', source: 'learning_policy' },
+            );
+          } catch {
+            // non-fatal
+          }
+        }
       }
     }
 
@@ -2211,6 +2513,7 @@ export interface StartManagedRuntimeSessionInput {
   reviewRuntime?: AgentRuntimePlugin;
   reviewPluginId?: string;
   securityPolicy?: PluginSecurityPolicy;
+  learningPolicies?: ReadonlyArray<{ pluginId: string; adapter: LearningPolicyAdapter }>;
   enableForensic?: boolean;
   enableReview?: boolean;
   itemId?: string | null;
@@ -2342,6 +2645,7 @@ export async function startManagedRuntimeSession(
     ...(opts.reviewRuntime ? { reviewRuntime: opts.reviewRuntime } : {}),
     ...(opts.reviewPluginId ? { reviewPluginId: opts.reviewPluginId } : {}),
     ...(opts.securityPolicy ? { securityPolicy: opts.securityPolicy } : {}),
+    ...(opts.learningPolicies ? { learningPolicies: opts.learningPolicies } : {}),
     projectKey,
     repoRoot: gitRoot,
     itemId,

@@ -30,6 +30,7 @@ import type {
   InboxSourceAdapter,
   IssueTrackerAdapter,
   LaunchTargetDescriptor,
+  LearningPolicyAdapter,
   LifecyclePolicyAdapter,
   NavMarkPlugin,
   NavMarkPluginFactory,
@@ -297,6 +298,16 @@ export class PluginRegistry {
     for (const plugin of this.plugins.values()) {
       for (const evaluator of plugin.sessionEvaluators ?? []) {
         list.push({ pluginId: plugin.id, adapter: evaluator });
+      }
+    }
+    return list;
+  }
+
+  getLearningPolicies(): Array<RegisteredAdapter<LearningPolicyAdapter>> {
+    const list: Array<RegisteredAdapter<LearningPolicyAdapter>> = [];
+    for (const plugin of this.plugins.values()) {
+      for (const lp of plugin.learningPolicies ?? []) {
+        list.push({ pluginId: plugin.id, adapter: lp });
       }
     }
     return list;

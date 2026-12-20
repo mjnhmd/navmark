@@ -16,6 +16,7 @@ import {
   buildInboxFeatureSignature,
   isBlockedByNegativeSample,
   listNegativeSamples,
+  recordImplicitNegativeSample,
   recordWrongRepoCorrection,
 } from '../../src/domain/correctionLoop.js';
 import { graphItemDetail } from '../../src/domain/graph.js';
@@ -24,9 +25,13 @@ import {
   ingestInboxBatch,
   triagePendingInboxEvents,
 } from '../../src/domain/inbox.js';
-import { createItem, reassignItemProject } from '../../src/domain/items.js';
+import { createItem, getItem, reassignItemProject } from '../../src/domain/items.js';
 import { addProjectByRemote } from '../../src/domain/projects.js';
+import { buildRunContextTree } from '../../src/domain/runContext.js';
+import { runSelfHealPatrol } from '../../src/domain/selfHeal.js';
 import { getAgentSession } from '../../src/domain/agentSessions.js';
+import { checkPluginTarget, scaffoldPlugin } from '../../src/plugins/scaffolder.js';
+import type { LearningPolicyAdapter, PluginContext } from '../../src/shared/pluginSdk.js';
 import {
   runAgentPipeline,
   type AgentRuntimePlugin,
@@ -514,5 +519,341 @@ describe('Wrong-Repository Detection, Auto-Reroute & Self-Learning Routing Loop'
     expect(res.sample.sourceKind).toBe('wrong_repo_reroute');
     expect(listNegativeSamples(reopened, { module: 'inbox' })).toHaveLength(2);
     reopened.close();
+  });
+
+  it('executes plugin LearningPolicyAdapter rules: prose reroute, retry_with_directive, mark_item_blocked, patrol consolidation, and execution prompt injection', async () => {
+    const repoA = join(tempDir, 'repos', 'outer-shell');
+    const repoB = join(tempDir, 'repos', 'inner-sdk');
+    initGitRepo(repoA, 'https://github.com/acme/outer-shell.git', {
+      'src/shell.ts': 'export const shell = 1;\n',
+    });
+    initGitRepo(repoB, 'https://github.com/acme/inner-sdk.git', {
+      'src/core.ts': 'export const core = 1;\n',
+    });
+
+    const projA = addProjectByRemote(db, 'https://github.com/acme/outer-shell.git');
+    const projB = addProjectByRemote(db, 'https://github.com/acme/inner-sdk.git');
+    registerCheckout(db, projA.id, repoA);
+    registerCheckout(db, projB.id, repoB);
+
+    const customLearningPolicy: LearningPolicyAdapter = {
+      id: 'acme-custom-learning',
+      consolidationRules: [
+        {
+          id: 'submodule-guard',
+          module: 'agent_execution',
+          sourceKinds: ['review_block'],
+          matchPattern: /submodule/i,
+          minClusterSize: 2,
+          targetCategory: 'prompt_hint',
+          targetModule: 'agent_execution',
+          priority: 'high',
+          injectToAi: true,
+          formatPolicy: ({ samples }) => ({
+            title: 'Never leave stray submodule bumps',
+            policyAnswer: `Avoid touching unrelated git submodules (${samples.length} blocked cases).`,
+          }),
+        },
+      ],
+      buildPromptGuidance(_ctx, { module }) {
+        if (module === 'agent_execution') {
+          return 'Plugin Execution Rule: never edit vendored binaries.';
+        }
+        return null;
+      },
+      evaluateExecution(_ctx, input) {
+        if (input.stage !== 'edit') return null;
+        // 1. Prose-only wrong-repo fallback -> reroute_project
+        if (
+          input.changedFiles.length === 0 &&
+          input.projectKey === projA.projectKey &&
+          /actually lives in inner-sdk/i.test(input.summary)
+        ) {
+          return {
+            ruleId: 'prose-reroute',
+            healAction: {
+              kind: 'reroute_project',
+              targetProjectKey: projB.projectKey,
+              reason: 'Plugin matched inner-sdk ownership from diagnosis prose.',
+              autoRedispatch: true,
+            },
+            reason: 'Redirecting to inner-sdk',
+          };
+        }
+        // 2. Closed-source third-party binary -> mark_item_blocked + plugin_learning sample + policy
+        if (input.changedFiles.length === 0 && /closed-source vendor\.dll/i.test(input.summary)) {
+          return {
+            ruleId: 'vendor-binary-block',
+            healAction: {
+              kind: 'mark_item_blocked',
+              blockedReason: 'Blocked on closed-source vendor.dll upgrade',
+              reason: 'Closed-source binary cannot be patched in business repo',
+            },
+            samples: [
+              {
+                module: 'agent_execution',
+                sourceKind: 'plugin_learning',
+                aiWrongAction: 'edit_business_repo_for_vendor_dll',
+                humanRightAction: 'mark_blocked_and_escalate_vendor',
+                counterExample: 'vendor.dll crash cannot be fixed inside business repo',
+                userTag: 'vendor_binary',
+              },
+            ],
+            policies: [
+              {
+                slug: 'vendor-dll-escalation',
+                category: 'prompt_hint',
+                module: 'agent_execution',
+                priority: 'high',
+                title: 'Escalate vendor.dll crashes instead of editing business code',
+                contextText: 'vendor.dll is a closed-source binary',
+                policyAnswer: 'When crash stack is inside vendor.dll, diagnose and block without fake edits.',
+              },
+            ],
+            reason: 'Vendor binary escalation',
+          };
+        }
+        // 3. Missing regression test -> retry_with_directive
+        if (
+          input.changedFiles.includes('src/core.ts') &&
+          !/test added/i.test(input.summary)
+        ) {
+          return {
+            ruleId: 'require-test-retry',
+            healAction: {
+              kind: 'retry_with_directive',
+              directive: 'Add a regression assertion comment before finishing.',
+              reason: 'Missing regression check',
+            },
+            reason: 'Requesting one self-heal retry',
+          };
+        }
+        return null;
+      },
+      runPatrol(_ctx, { dryRun }) {
+        return [
+          {
+            code: 'custom-health-note',
+            severity: 'info',
+            title: dryRun ? 'Dry-run patrol check' : 'Recorded patrol learning sample',
+            detail: 'Verified custom patrol hook',
+            samples: [
+              {
+                module: 'inbox',
+                sourceKind: 'plugin_learning',
+                sourceRef: 'patrol:acme:1',
+                aiWrongAction: 'patrol_wrong',
+                humanRightAction: 'patrol_right',
+                counterExample: 'Patrol counter example',
+              },
+            ],
+          },
+        ];
+      },
+    };
+
+    const bug1 = createItem(db, {
+      kind: 'bug',
+      title: 'Inner SDK crash reported against outer shell',
+      projects: [projA.projectKey],
+      actor: 'ai',
+    }).item;
+
+    const promptsSeen: string[] = [];
+    let retrySeen = false;
+    const mockRt: AgentRuntimePlugin = {
+      id: 'mock-plugin-learn-rt',
+      displayName: 'Mock Plugin Learn RT',
+      capabilities: {
+        structuredOutput: 'cli_json_schema',
+        supportsResume: true,
+        enforcesReadOnlySandbox: true,
+        openDesktopApp: false,
+        archiveQuotaRelease: false,
+        subSessionRoles: false,
+        externalSessionSync: false,
+      },
+      async probeStatus() {
+        return { installed: true, reachable: true };
+      },
+      async executeStage<T>(req: StageExecutionRequest) {
+        promptsSeen.push(req.missionPrompt);
+        if (req.projectKey === projA.projectKey) {
+          return {
+            externalSessionId: 'pl-sess-a',
+            structured: {
+              summary: 'Code actually lives in inner-sdk, not outer-shell',
+              rootCauseMechanism: 'wrong repo',
+              touchedFiles: [],
+              openedRuleIds: [],
+              detours: [],
+            } as unknown as T,
+            rawLastMessage: 'Code actually lives in inner-sdk',
+            usage: { promptTokens: 100, completionTokens: 40, cachedTokens: 0, estimated: false },
+          };
+        }
+        if (req.resumeExternalSessionId === 'pl-sess-b') {
+          retrySeen = true;
+          return {
+            externalSessionId: 'pl-sess-b',
+            structured: {
+              summary: 'Updated src/core.ts with regression test added',
+              rootCauseMechanism: 'fixed',
+              touchedFiles: ['src/core.ts'],
+              openedRuleIds: [],
+              detours: [],
+            } as unknown as T,
+            rawLastMessage: 'Retry ok',
+            usage: { promptTokens: 80, completionTokens: 30, cachedTokens: 0, estimated: false },
+          };
+        }
+        writeFileSync(join(req.cwd, 'src/core.ts'), 'export const core = 2;\n', 'utf8');
+        return {
+          externalSessionId: 'pl-sess-b',
+          structured: {
+            summary: 'Updated src/core.ts',
+            rootCauseMechanism: 'fixed',
+            touchedFiles: ['src/core.ts'],
+            openedRuleIds: [],
+            detours: [],
+          } as unknown as T,
+          rawLastMessage: 'Updated core.ts',
+          usage: { promptTokens: 120, completionTokens: 50, cachedTokens: 0, estimated: false },
+        };
+      },
+    };
+
+    const res1 = await runAgentPipeline(db, {
+      runtime: mockRt,
+      learningPolicies: [{ pluginId: 'acme-priv', adapter: customLearningPolicy }],
+      projectKey: projA.projectKey,
+      repoRoot: repoA,
+      itemId: bug1.id,
+      enableForensic: false,
+      enableReview: false,
+      autoCommit: 'never',
+      navmarkHome: navHome,
+      homeDir: agentHome,
+      triggerEvolution: false,
+    });
+
+    expect(res1.status).toBe('rerouted');
+    expect(res1.reroutedTo?.projectKey).toBe(projB.projectKey);
+    expect(retrySeen).toBe(true);
+    expect(promptsSeen[0]).toContain('Plugin Execution Rule: never edit vendored binaries.');
+    expect(promptsSeen.some((p) => p.includes('Plugin Self-Heal Directive'))).toBe(true);
+
+    // 2. Closed-source vendor.dll triggers mark_item_blocked + plugin_learning sample + tuning_note
+    const bug2 = createItem(db, {
+      kind: 'bug',
+      title: 'Crash inside vendor.dll',
+      projects: [projB.projectKey],
+      actor: 'ai',
+    }).item;
+    const vendorRt: AgentRuntimePlugin = {
+      ...mockRt,
+      id: 'mock-vendor-rt',
+      async executeStage<T>() {
+        return {
+          externalSessionId: 'pl-sess-vendor',
+          structured: {
+            summary: 'Crash is strictly inside closed-source vendor.dll',
+            rootCauseMechanism: 'vendor binary bug',
+            touchedFiles: [],
+            openedRuleIds: [],
+            detours: [],
+          } as unknown as T,
+          rawLastMessage: 'closed-source vendor.dll',
+          usage: { promptTokens: 100, completionTokens: 30, cachedTokens: 0, estimated: false },
+        };
+      },
+    };
+    await runAgentPipeline(db, {
+      runtime: vendorRt,
+      learningPolicies: [{ pluginId: 'acme-priv', adapter: customLearningPolicy }],
+      projectKey: projB.projectKey,
+      repoRoot: repoB,
+      itemId: bug2.id,
+      enableForensic: false,
+      enableReview: false,
+      autoCommit: 'never',
+      navmarkHome: navHome,
+      homeDir: agentHome,
+      triggerEvolution: false,
+    });
+    expect(getItem(db, bug2.id).blockedReason).toBe('Blocked on closed-source vendor.dll upgrade');
+    expect(
+      listTuningNotes(db, { status: 'applied' }).some(
+        (n) => n.slug === 'plugin_acme-priv_vendor-dll-escalation',
+      ),
+    ).toBe(true);
+
+    // 3. Declarative consolidationRules + runPatrol via runSelfHealPatrol
+    recordImplicitNegativeSample(db, {
+      module: 'agent_execution',
+      projectKey: projA.projectKey,
+      sourceKind: 'review_block',
+      sourceRef: 'rev:sub:1',
+      targetKind: 'item',
+      targetId: bug1.id,
+      aiWrongAction: 'Initial patch blocked by adversarial review',
+      humanRightAction: 'Revert stray submodule pointer',
+      counterExample: 'Review block: stray submodule pointer bump',
+    });
+    recordImplicitNegativeSample(db, {
+      module: 'agent_execution',
+      projectKey: projA.projectKey,
+      sourceKind: 'review_block',
+      sourceRef: 'rev:sub:2',
+      targetKind: 'item',
+      targetId: bug2.id,
+      aiWrongAction: 'Initial patch blocked by adversarial review',
+      humanRightAction: 'Revert stray submodule pointer',
+      counterExample: 'Review block: another submodule pointer bump',
+    });
+
+    const mockCtx: PluginContext = {
+      pluginId: 'acme-priv',
+      navmarkHome: navHome,
+      kv: { get: () => null, set: () => {}, delete: () => {}, list: () => [] },
+      audit: { recordStep: () => ({ id: 1 }), hasStepForTarget: () => false },
+      llm: { enabled: false, async complete() { throw new Error('disabled'); } },
+      inbox: { queryRecentSignals: () => [], getCursor: () => null, setCursor: () => {} },
+      git: { collectProjectSignals: async () => [] },
+    };
+    const patrol = await runSelfHealPatrol(db, {
+      trigger: 'manual',
+      learningPolicies: [
+        {
+          pluginId: 'acme-priv',
+          adapter: customLearningPolicy,
+          createContext: () => mockCtx,
+        },
+      ],
+    });
+    expect(patrol.issues.some((i) => i.code === 'learning_policy_consolidation')).toBe(true);
+    expect(patrol.issues.some((i) => i.code === 'plugin_acme-custom-learning_custom-health-note')).toBe(
+      true,
+    );
+
+    // Next buildRunContextTree automatically injects the consolidated agent_execution policy!
+    const ctxTree = await buildRunContextTree(db, {
+      itemId: bug1.id,
+      projectKey: projB.projectKey,
+      cwd: repoB,
+      baseDir: join(navHome, 'run-context'),
+    });
+    expect(ctxTree.inlineContextBlock).toContain('Never leave stray submodule bumps');
+
+    // 4. Scaffolder & conformance check support `--slots learning`
+    const scaffoldDir = join(tempDir, 'navmark-plugin-learn-demo');
+    const scaffoldRes = scaffoldPlugin({
+      target: scaffoldDir,
+      slots: ['learning'],
+    });
+    expect(scaffoldRes.ok).toBe(true);
+    const checkRes = await checkPluginTarget(scaffoldDir, { runProbes: true });
+    expect(checkRes.ok).toBe(true);
+    expect(checkRes.slots.learningPolicies).toEqual(['learn-demo-learning']);
   });
 });

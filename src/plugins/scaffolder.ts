@@ -39,6 +39,7 @@ export const PLUGIN_SCAFFOLD_SLOTS = [
   'inbox',
   'tracker',
   'lifecycle',
+  'learning',
   'runtime',
 ] as const;
 
@@ -61,6 +62,12 @@ const SLOT_ALIAS_MAP: Record<string, PluginScaffoldSlot> = {
   lifecycle: 'lifecycle',
   lifecyclepolicy: 'lifecycle',
   'lifecycle-policy': 'lifecycle',
+  learning: 'learning',
+  learningpolicy: 'learning',
+  learningpolicies: 'learning',
+  'learning-policy': 'learning',
+  selfheal: 'learning',
+  'self-heal': 'learning',
   runtime: 'runtime',
   agentruntime: 'runtime',
   agentruntimes: 'runtime',
@@ -75,6 +82,8 @@ const KNOWN_MANIFEST_KEYS = new Set([
   'issueTrackers',
   'agentRuntimes',
   'historyAdapters',
+  'sessionEvaluators',
+  'learningPolicies',
   'reranker',
   'briefExtractor',
   'lifecyclePolicy',
@@ -90,6 +99,8 @@ const SINGULAR_TYPO_HINTS: Record<string, string> = {
   issueTracker: 'issueTrackers',
   agentRuntime: 'agentRuntimes',
   historyAdapter: 'historyAdapters',
+  sessionEvaluator: 'sessionEvaluators',
+  learningPolicy: 'learningPolicies',
   docProvider: 'docProviders',
   launchTarget: 'launchTargets',
   quickTag: 'quickTags',
@@ -165,6 +176,7 @@ function buildScaffoldIndexMjs(params: {
   const hasInbox = slots.includes('inbox');
   const hasTracker = slots.includes('tracker');
   const hasLifecycle = slots.includes('lifecycle');
+  const hasLearning = slots.includes('learning');
   const hasRuntime = slots.includes('runtime');
 
   const blocks: string[] = [];
@@ -389,6 +401,41 @@ function buildScaffoldIndexMjs(params: {
         return 'Propose status=released only when a release tag or production merge commit explicitly references the item or ticket key.';
       },
     },`);
+  }
+
+  if (hasLearning) {
+    blocks.push(`    learningPolicies: [
+      {
+        id: '${pluginId}-learning',
+        label: { en: '${titleEn} Self-Learning Policy', 'zh-CN': '${titleEn} 自愈自学习规则' },
+        consolidationRules: [
+          {
+            id: 'repeated-review-guardrail',
+            module: 'agent_execution',
+            sourceKinds: ['review_block'],
+            minClusterSize: 2,
+            targetCategory: 'prompt_hint',
+            targetModule: 'agent_execution',
+            priority: 'normal',
+            injectToAi: true,
+          },
+        ],
+        buildPromptGuidance(_ctx, { module }) {
+          if (module === 'inbox') {
+            return 'Add your organization-specific multi-repo routing boundaries here.';
+          }
+          return null;
+        },
+        evaluateExecution(_ctx, input) {
+          // Example: emit host-guarded self-heal actions (reroute_project / retry_with_directive /
+          // mark_item_blocked / record_learning_only) plus negative samples or learned policies.
+          if (input.changedFiles.length === 0 && input.wrongRepository?.detected) {
+            return null;
+          }
+          return null;
+        },
+      },
+    ],`);
   }
 
   if (hasRuntime) {
@@ -826,6 +873,7 @@ export interface PluginCheckReport {
     issueTrackers: string[];
     agentRuntimes: string[];
     historyAdapters: string[];
+    learningPolicies: string[];
     reranker: string | null;
     briefExtractor: string | null;
     lifecyclePolicy: string | null;
@@ -845,6 +893,7 @@ function emptySlotSummary(): PluginCheckReport['slots'] {
     issueTrackers: [],
     agentRuntimes: [],
     historyAdapters: [],
+    learningPolicies: [],
     reranker: null,
     briefExtractor: null,
     lifecyclePolicy: null,
@@ -1821,7 +1870,12 @@ export async function validatePluginManifest(
       } else {
         slots.projectClassifier = pc.id;
       }
-      for (const optFn of ['classifyGroup', 'friendlyProjectLabel', 'cleanAssistantSnippet'] as const) {
+      for (const optFn of [
+        'classifyGroup',
+        'friendlyProjectLabel',
+        'buildRoutingHints',
+        'cleanAssistantSnippet',
+      ] as const) {
         if (pc[optFn] !== undefined && typeof pc[optFn] !== 'function') {
           issues.push({
             severity: 'error',
@@ -2016,11 +2070,127 @@ export async function validatePluginManifest(
     }
   }
 
+  // 12b. learningPolicies
+  if (rawManifest.learningPolicies !== undefined) {
+    if (!Array.isArray(rawManifest.learningPolicies)) {
+      issues.push({
+        severity: 'error',
+        path: 'learningPolicies',
+        message: "'learningPolicies' must be an Array of LearningPolicyAdapter objects",
+      });
+    } else {
+      for (let i = 0; i < rawManifest.learningPolicies.length; i += 1) {
+        const lp = rawManifest.learningPolicies[i];
+        const base = `learningPolicies[${i}]`;
+        if (!isPlainObject(lp)) {
+          issues.push({
+            severity: 'error',
+            path: base,
+            message: 'LearningPolicyAdapter must be an object',
+          });
+          continue;
+        }
+        if (typeof lp.id !== 'string' || !PLUGIN_ID_PATTERN.test(lp.id)) {
+          issues.push({
+            severity: 'error',
+            path: `${base}.id`,
+            message: "LearningPolicyAdapter 'id' must match /^[a-z0-9][a-z0-9_-]*$/",
+          });
+        } else {
+          slots.learningPolicies.push(lp.id);
+        }
+        for (const optFn of ['buildPromptGuidance', 'evaluateExecution', 'runPatrol'] as const) {
+          if (lp[optFn] !== undefined && typeof lp[optFn] !== 'function') {
+            issues.push({
+              severity: 'error',
+              path: `${base}.${optFn}`,
+              message: `'${optFn}' must be a function`,
+            });
+          }
+        }
+        if (lp.consolidationRules !== undefined && !Array.isArray(lp.consolidationRules)) {
+          issues.push({
+            severity: 'error',
+            path: `${base}.consolidationRules`,
+            message: "'consolidationRules' must be an Array of LearningConsolidationRule objects",
+          });
+        }
+        const adapterId = typeof lp.id === 'string' && lp.id ? lp.id : `learning-${i}`;
+        if (runProbes && typeof lp.buildPromptGuidance === 'function') {
+          await runTimedProbe(
+            probes,
+            issues,
+            {
+              slot: 'learningPolicies',
+              adapterId,
+              hook: 'buildPromptGuidance',
+              issuePath: `${base}.buildPromptGuidance`,
+              timeoutMs: 500,
+            },
+            (ctx) =>
+              (
+                lp.buildPromptGuidance as (
+                  c: PluginContext,
+                  p: { module: 'inbox' | 'board' | 'agent_execution' | 'experience'; projectKey?: string | null },
+                ) => unknown
+              )(ctx, { module: 'inbox', projectKey: null }),
+            (res) => {
+              if (res !== null && res !== undefined && typeof res !== 'string') {
+                throw new Error('buildPromptGuidance() must return a string or null');
+              }
+            },
+          );
+        }
+        if (runProbes && typeof lp.evaluateExecution === 'function') {
+          await runTimedProbe(
+            probes,
+            issues,
+            {
+              slot: 'learningPolicies',
+              adapterId,
+              hook: 'evaluateExecution',
+              issuePath: `${base}.evaluateExecution`,
+              timeoutMs: 1_000,
+            },
+            (ctx) =>
+              (lp.evaluateExecution as (c: PluginContext, input: unknown) => unknown)(ctx, {
+                runId: 'probe-run',
+                stage: 'edit',
+                origin: 'navmark_manual',
+                item: null,
+                inboxEventId: null,
+                projectKey: 'github.com/acme/probe',
+                repoRoot: '/tmp/probe',
+                baseBranch: 'main',
+                sessionId: 'probe-sess',
+                summary: 'Dry-run probe',
+                rawLastMessage: '',
+                changedFiles: [],
+                reviewVerdict: null,
+                reviewFindings: [],
+                wrongRepository: null,
+                rerouteDepth: 0,
+                registeredProjects: [],
+              }),
+            (res) => {
+              if (res !== null && res !== undefined && !Array.isArray(res) && !isPlainObject(res)) {
+                throw new Error(
+                  'evaluateExecution() must return ExecutionLearningDecision | ExecutionLearningDecision[] | null',
+                );
+              }
+            },
+          );
+        }
+      }
+    }
+  }
+
   const totalCapabilities =
     slots.inboxSources.length +
     slots.issueTrackers.length +
     slots.agentRuntimes.length +
     slots.historyAdapters.length +
+    slots.learningPolicies.length +
     (slots.reranker ? 1 : 0) +
     (slots.briefExtractor ? 1 : 0) +
     (slots.lifecyclePolicy ? 1 : 0) +

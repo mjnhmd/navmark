@@ -31,6 +31,9 @@ import type {
   ItemStatus,
   LaunchResult,
   LocalizedText,
+  NegativeSample,
+  NegativeSampleModule,
+  NegativeSampleSourceKind,
   ReviewFindingEntry,
   ReviewVerdict,
   RuntimeQuotaSummary,
@@ -38,6 +41,7 @@ import type {
   SessionEvalSignalCounters,
   SignalCoverageState,
   TrajectoryDetour,
+  TuningCategory,
   WorkspaceRunmark,
 } from './types.js';
 
@@ -669,6 +673,158 @@ export interface SessionEvaluatorAdapter {
 }
 
 // ============================================================================
+// 6b. Self-Healing & Self-Learning Policy Adapter (Open & Private Plugins)
+// ============================================================================
+
+export type LearningPromptModule = 'inbox' | 'board' | 'agent_execution' | 'experience';
+
+export interface LearningConsolidationRule {
+  /** Unique rule id within the adapter (used for deterministic tuning_note slug). */
+  readonly id: string;
+  /** Source `negative_sample.module` to cluster. */
+  readonly module: NegativeSampleModule;
+  /** Optional `negative_sample.source_kind` whitelist. */
+  readonly sourceKinds?: readonly NegativeSampleSourceKind[];
+  /** Optional substring or RegExp filter matched against `aiWrongAction`, `humanRightAction`, and `counterExample`. */
+  readonly matchPattern?: string | RegExp;
+  /** Minimum active samples in a cluster before consolidating (default: 2). */
+  readonly minClusterSize?: number;
+  /** Allow immediate consolidation on 1 sample when `contextSnapshot.evidenceVerified === true`. */
+  readonly immediateOnVerifiedEvidence?: boolean;
+  /** Synthesized `tuning_note.category`. */
+  readonly targetCategory: TuningCategory;
+  /** Target prompt module (`inbox` | `board` | `agent_execution` | `experience` | `general`). */
+  readonly targetModule: string;
+  /** Priority of synthesized `tuning_note` (default: 'normal'). */
+  readonly priority?: 'high' | 'normal' | 'low';
+  /** Inject synthesized policy into AI prompts automatically (default: true). */
+  readonly injectToAi?: boolean;
+  /** Optional custom formatter turning a matched cluster into a concrete tuning policy. */
+  formatPolicy?(cluster: {
+    aiWrongAction: string;
+    humanRightAction: string;
+    samples: readonly NegativeSample[];
+  }): { title: string; policyAnswer: string; contextText?: string } | null;
+}
+
+export interface ExecutionLearningContext {
+  readonly runId: string;
+  readonly stage: 'forensic' | 'edit' | 'post_review';
+  readonly origin: 'navmark_auto' | 'navmark_manual';
+  readonly item: Item | null;
+  readonly inboxEventId: string | null;
+  readonly projectKey: string;
+  readonly repoRoot: string;
+  readonly baseBranch: string | null;
+  readonly sessionId: string;
+  readonly summary: string;
+  readonly rawLastMessage: string;
+  readonly changedFiles: readonly string[];
+  readonly reviewVerdict: ReviewVerdict | null;
+  readonly reviewFindings: readonly ReviewFindingEntry[];
+  readonly wrongRepository: {
+    detected: boolean;
+    suggestedProjectKey: string | null;
+    reason: string;
+  } | null;
+  readonly rerouteDepth: number;
+  readonly registeredProjects: ReadonlyArray<{
+    projectKey: string;
+    repo: string;
+    displayName: string;
+    alias: string | null;
+    hasLocalCheckout: boolean;
+  }>;
+}
+
+export type SelfHealAction =
+  | {
+      kind: 'reroute_project';
+      targetProjectKey: string;
+      reason: string;
+      baseBranch?: string | null;
+      /** Default true; Host enforces hard loop cap (max 1 auto-reroute). */
+      autoRedispatch?: boolean;
+    }
+  | {
+      kind: 'retry_with_directive';
+      directive: string;
+      reason: string;
+    }
+  | {
+      kind: 'mark_item_blocked';
+      blockedReason: string;
+      reason: string;
+    }
+  | {
+      kind: 'record_learning_only';
+      reason: string;
+    };
+
+export interface LearnedSampleDraft {
+  module: NegativeSampleModule;
+  projectKey?: string | null;
+  sourceKind?: NegativeSampleSourceKind;
+  sourceRef?: string;
+  aiWrongAction: string;
+  humanRightAction: string;
+  counterExample: string;
+  userTag?: string | null;
+  evidenceVerified?: boolean;
+  contextSnapshot?: Record<string, unknown>;
+}
+
+export interface LearnedPolicyDraft {
+  slug: string;
+  category: TuningCategory;
+  module: string;
+  priority?: 'high' | 'normal' | 'low';
+  title: string;
+  contextText: string;
+  policyAnswer: string;
+  injectToAi?: boolean;
+}
+
+export interface ExecutionLearningDecision {
+  readonly ruleId: string;
+  readonly healAction?: SelfHealAction | null;
+  readonly samples?: readonly LearnedSampleDraft[];
+  readonly policies?: readonly LearnedPolicyDraft[];
+  readonly reason: string;
+}
+
+export interface LearningPatrolFinding {
+  readonly code: string;
+  readonly severity: 'info' | 'warning' | 'critical';
+  readonly title: string;
+  readonly detail: string;
+  readonly samples?: readonly LearnedSampleDraft[];
+  readonly policies?: readonly LearnedPolicyDraft[];
+}
+
+export interface LearningPolicyAdapter {
+  readonly id: string;
+  readonly label?: LocalizedText;
+  /** Declarative rules controlling how negative samples consolidate into persistent tuning policies. */
+  readonly consolidationRules?: readonly LearningConsolidationRule[];
+  /** Inject domain-specific or learned prompt guidance into `inbox`, `board`, `agent_execution`, or `experience`. */
+  buildPromptGuidance?(
+    ctx: PluginContext,
+    params: { module: LearningPromptModule; projectKey?: string | null },
+  ): Promise<string | null> | string | null;
+  /** Evaluate a completed stage / review outcome and emit host-guarded self-heal & learning decisions. */
+  evaluateExecution?(
+    ctx: PluginContext,
+    input: ExecutionLearningContext,
+  ): Promise<ExecutionLearningDecision | ExecutionLearningDecision[] | null> | ExecutionLearningDecision | ExecutionLearningDecision[] | null;
+  /** Optional periodic self-heal & learning patrol hook executed during `runSelfHealPatrol`. */
+  runPatrol?(
+    ctx: PluginContext,
+    params: { dryRun: boolean },
+  ): Promise<LearningPatrolFinding[]> | LearningPatrolFinding[];
+}
+
+// ============================================================================
 // 7. Top-Level NavMarkPlugin Manifest & Factory Helper
 // ============================================================================
 
@@ -682,6 +838,7 @@ export interface NavMarkPlugin {
   agentRuntimes?: AgentRuntimePlugin[];
   historyAdapters?: HistoryAdapter[];
   sessionEvaluators?: SessionEvaluatorAdapter[];
+  learningPolicies?: LearningPolicyAdapter[];
   reranker?: RerankerAdapter;
   briefExtractor?: BriefExtractorAdapter;
   lifecyclePolicy?: LifecyclePolicyAdapter;

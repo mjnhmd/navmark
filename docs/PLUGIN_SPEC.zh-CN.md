@@ -89,6 +89,7 @@ export interface NavMarkPlugin {
   agentRuntimes?: AgentRuntimePlugin[];
   historyAdapters?: HistoryAdapter[];
   sessionEvaluators?: SessionEvaluatorAdapter[];
+  learningPolicies?: LearningPolicyAdapter[];
   reranker?: RerankerAdapter;
   briefExtractor?: BriefExtractorAdapter;
   lifecyclePolicy?: LifecyclePolicyAdapter;
@@ -133,7 +134,7 @@ export default defineNavMarkPlugin((options = {}) => ({
 
 ### 多插件叠加与优先级规则
 
-- **列表型插槽**（`inboxSources`、`issueTrackers`、`agentRuntimes`、`historyAdapters`、`sessionEvaluators`、`docProviders`、`launchTargets`、`quickTags`）：按注册顺序合并所有插件提供的适配器。
+- **列表型插槽**（`inboxSources`、`issueTrackers`、`agentRuntimes`、`historyAdapters`、`sessionEvaluators`、`learningPolicies`、`docProviders`、`launchTargets`、`quickTags`）：按注册顺序合并所有插件提供的适配器。
 - **单例型插槽**（`reranker`、`briefExtractor`、`lifecyclePolicy`、`projectClassifier`）：后注册的外部插件优先生效。
 - **安全脱敏策略**（`securityPolicy`）：跨所有已注册插件聚合（`extraLeakPathGlobs` 去重合并、`preserveSignedMediaHost` 逻辑或、`collectLiveSecrets` 合并并在内存中缓存 `60s`）。
 
@@ -942,6 +943,7 @@ export interface ProjectClassifierAdapter {
     displayName: string;
     alias: string | null;
   }): string | null;
+  buildRoutingHints?(ctx: PluginContext): string;
   cleanAssistantSnippet?(rawSnippet: string): string;
 }
 ```
@@ -958,6 +960,56 @@ projectClassifier: {
     return null;
   },
 }
+```
+
+---
+
+### 4.8b `learningPolicies` (`LearningPolicyAdapter[]`)
+
+开放给任意私有或开源第三方插件配置的**自定义自愈与自学习规则插槽**（支持多插件叠加，`navmark plugins init <dir> --slots learning` 可一键生成脚手架）。插件无需直连 SQLite，所有写操作与防循环护栏均由 NavMark 宿主统一执行：
+
+- `consolidationRules`：声明式负样本归并规则，按 `module`、`sourceKinds`、`matchPattern` 与 `minClusterSize` 自动把重复负样本沉淀为 `tuning_note` 持久策略（自动尊重人工 `dismissed` 否决）。
+- `buildPromptGuidance(ctx, { module, projectKey })`：按模块（`inbox`、`board`、`agent_execution`、`experience`）注入定制提示词约束。
+- `evaluateExecution(ctx, input)`：在 `forensic` / `edit` / `post_review` 阶段结束后触发，可返回宿主托管的自愈动作（`reroute_project` 受最多 1 次重派上限保护、`retry_with_directive`、`mark_item_blocked`、`record_learning_only`）以及要沉淀的 `samples` / `policies`。
+- `runPatrol(ctx, { dryRun })`：挂入 `runSelfHealPatrol` 定期巡检，产出诊断与自学习沉淀。
+
+**最小可复制代码片段：**
+
+```js
+learningPolicies: [
+  {
+    id: 'org-self-learning',
+    consolidationRules: [
+      {
+        id: 'repeated-review-guard',
+        module: 'agent_execution',
+        sourceKinds: ['review_block'],
+        minClusterSize: 2,
+        targetCategory: 'prompt_hint',
+        targetModule: 'agent_execution',
+        priority: 'high',
+        injectToAi: true,
+      },
+    ],
+    buildPromptGuidance(_ctx, { module }) {
+      return module === 'inbox' ? 'SDK crashes belong to org/shared-sdk, not org/app-shell.' : null;
+    },
+    evaluateExecution(_ctx, input) {
+      if (input.stage === 'edit' && input.changedFiles.length === 0 && /third-party binary/i.test(input.summary)) {
+        return {
+          ruleId: 'third-party-binary-block',
+          healAction: {
+            kind: 'mark_item_blocked',
+            blockedReason: 'Root cause is inside a closed-source third-party binary',
+            reason: 'Escalating third-party binary defect instead of editing app repo',
+          },
+          reason: 'Escalating third-party binary defect',
+        };
+      }
+      return null;
+    },
+  },
+],
 ```
 
 ---

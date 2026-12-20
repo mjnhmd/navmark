@@ -36,10 +36,10 @@ import {
   computeEvolutionScorecard,
 } from '../../domain/evolutionScorecard.js';
 import { readInstallation } from '../../domain/installation.js';
-import { getLastSelfHealReport, runSelfHealPatrol } from '../../domain/selfHeal.js';
+import { getLastSelfHealReport } from '../../domain/selfHeal.js';
 import type { AutomationEvidence, LocaleCode } from '../../domain/types.js';
 import { isOwnMachineRequest } from '../access.js';
-import { getActivePluginSurface } from '../wave2Bridge.js';
+import { getActivePluginSurface, runSelfHealWithPlugins } from '../wave2Bridge.js';
 
 type Body = Record<string, unknown>;
 
@@ -268,7 +268,7 @@ export function createAutomationRoutes(db: Db): Hono {
   api.post('/automation/self-heal/run', async (c) => {
     if (!isOwnMachineRequest(c)) return localOnly(c);
     const body = await readBody(c).catch(() => ({} as Body));
-    const report = await runSelfHealPatrol(db, {
+    const report = await runSelfHealWithPlugins(db, {
       trigger: 'manual',
       dryRun: body.dryRun === true,
       allowEscalate: body.allowEscalate !== false,

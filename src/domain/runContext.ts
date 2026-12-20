@@ -29,6 +29,7 @@ import { dirname, join, resolve } from 'node:path';
 
 import type { Db } from '../db/index.js';
 import type { PluginSecurityPolicy } from '../shared/pluginSdk.js';
+import { activeTuningPoliciesPromptBlock } from './automationAudit.js';
 import {
   assertNoCredentialLeak,
   redactCredentialsPreserveSignedMedia,
@@ -92,6 +93,8 @@ export interface BuildRunContextInput {
   env?: Record<string, string | undefined>;
   extraSecretsForTripwire?: readonly string[];
   securityPolicy?: PluginSecurityPolicy;
+  /** Optional plugin-provided execution guardrails (`LearningPolicyAdapter.buildPromptGuidance`). */
+  extraGuidance?: string | null;
   runId?: string | null;
 }
 
@@ -496,6 +499,27 @@ export async function buildRunContextTree(
     } catch {
       // ignore minimal test schemas without project_relation / checkout
     }
+  }
+
+  // Inject learned `agent_execution` tuning policies & plugin execution guardrails
+  const learnedExecParts: string[] = [];
+  try {
+    const execTuning = activeTuningPoliciesPromptBlock(db, 'agent_execution');
+    if (execTuning.trim()) {
+      learnedExecParts.push(safe(execTuning).slice(0, 1400));
+    }
+  } catch {
+    // ignore minimal test schemas without tuning_note
+  }
+  if (input.extraGuidance?.trim()) {
+    learnedExecParts.push(safe(input.extraGuidance).slice(0, 1400));
+  }
+  if (learnedExecParts.length > 0) {
+    inlineSections.push(
+      '## Learned Execution Guardrails & Plugin Policies',
+      '',
+      ...learnedExecParts,
+    );
   }
   const inlineContextBlock = inlineSections.join('\n').trim();
 

@@ -32,19 +32,8 @@ export const AUTOMATION_STEP_STAGES = [
 export type AutomationStepStage = (typeof AUTOMATION_STEP_STAGES)[number];
 export type AutomationStepStageFilter = AutomationStepStage | 'all';
 
-export const TUNING_CATEGORIES = [
-  'decision_blocker',
-  'workbench_issue',
-  'improvement',
-  'release_rule',
-  'worktree_policy',
-  'triage_rule',
-  'lifecycle_rule',
-  'project_mapping',
-  'noise_filter',
-  'prompt_hint',
-] as const;
-export type TuningCategory = (typeof TUNING_CATEGORIES)[number];
+import { TUNING_CATEGORIES, type TuningCategory } from './types.js';
+export { TUNING_CATEGORIES, type TuningCategory };
 
 export const TUNING_PRIORITIES = ['high', 'normal', 'low'] as const;
 export type TuningPriority = (typeof TUNING_PRIORITIES)[number];

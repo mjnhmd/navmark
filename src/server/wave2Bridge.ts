@@ -68,6 +68,11 @@ import { resolvePluginImportTarget } from '../plugins/registry.js';
 import { redactText } from '../domain/projectKey.js';
 import { listCheckouts, requireProject } from '../domain/projects.js';
 import type { UntrustedSourceBlock } from '../domain/runContext.js';
+import {
+  runSelfHealPatrol,
+  type SelfHealOptions,
+  type SelfHealReport,
+} from '../domain/selfHeal.js';
 import { ingestSettledSessionTree } from '../domain/sessionHarvest.js';
 import { resolveGitWorkspaceFast } from '../hooks/gitFast.js';
 import type {
@@ -79,6 +84,8 @@ import type {
   InboxSourceAdapter,
   IssueTrackerAdapter,
   LaunchTargetDescriptor,
+  LearningPolicyAdapter,
+  LearningPromptModule,
   LifecyclePolicyAdapter,
   NavMarkPlugin,
   NormalizedInboxBatch,
@@ -121,6 +128,7 @@ export interface LoadedPluginSummary {
     agentRuntimes: string[];
     historyAdapters: string[];
     sessionEvaluators?: string[];
+    learningPolicies?: string[];
     hasReranker: boolean;
     hasBriefExtractor: boolean;
     hasLifecyclePolicy: boolean;
@@ -138,6 +146,7 @@ export interface ActivePluginSurface {
   agentRuntimes: Array<{ pluginId: string; adapter: AgentRuntimePlugin }>;
   historyAdapters: Array<{ pluginId: string; adapter: HistoryAdapter }>;
   sessionEvaluators: Array<{ pluginId: string; adapter: SessionEvaluatorAdapter }>;
+  learningPolicies: Array<{ pluginId: string; adapter: LearningPolicyAdapter }>;
   docProviders: DocProviderDescriptor[];
   launchTargets: LaunchTargetDescriptor[];
   launchTargetEntries: Array<{ pluginId: string; adapter: LaunchTargetDescriptor }>;
@@ -451,6 +460,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
       agentRuntimes: (instance.agentRuntimes ?? []).map((a) => a.id),
       historyAdapters: (instance.historyAdapters ?? []).map((a) => a.harness),
       sessionEvaluators: (instance.sessionEvaluators ?? []).map((e) => e.id),
+      learningPolicies: (instance.learningPolicies ?? []).map((l) => l.id),
       hasReranker: Boolean(instance.reranker),
       hasBriefExtractor: Boolean(instance.briefExtractor),
       hasLifecyclePolicy: Boolean(instance.lifecyclePolicy),
@@ -502,6 +512,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
           agentRuntimes: (instance.agentRuntimes ?? []).map((a) => a.id),
           historyAdapters: (instance.historyAdapters ?? []).map((a) => a.harness),
           sessionEvaluators: (instance.sessionEvaluators ?? []).map((e) => e.id),
+          learningPolicies: (instance.learningPolicies ?? []).map((l) => l.id),
           hasReranker: Boolean(instance.reranker),
           hasBriefExtractor: Boolean(instance.briefExtractor),
           hasLifecyclePolicy: Boolean(instance.lifecyclePolicy),
@@ -524,6 +535,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
           agentRuntimes: [],
           historyAdapters: [],
           sessionEvaluators: [],
+          learningPolicies: [],
           hasReranker: false,
           hasBriefExtractor: false,
           hasLifecyclePolicy: false,
@@ -603,6 +615,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
 
   const historyAdapters: Array<{ pluginId: string; adapter: HistoryAdapter }> = [];
   const sessionEvaluators: Array<{ pluginId: string; adapter: SessionEvaluatorAdapter }> = [];
+  const learningPolicies: Array<{ pluginId: string; adapter: LearningPolicyAdapter }> = [];
   const docProviders: DocProviderDescriptor[] = [];
   const launchTargets: LaunchTargetDescriptor[] = [];
   const launchTargetEntries: Array<{ pluginId: string; adapter: LaunchTargetDescriptor }> = [];
@@ -619,6 +632,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
     for (const r of p.agentRuntimes ?? []) agentRuntimes.push({ pluginId: p.id, adapter: r });
     for (const h of p.historyAdapters ?? []) historyAdapters.push({ pluginId: p.id, adapter: h });
     for (const se of p.sessionEvaluators ?? []) sessionEvaluators.push({ pluginId: p.id, adapter: se });
+    for (const lp of p.learningPolicies ?? []) learningPolicies.push({ pluginId: p.id, adapter: lp });
     for (const d of p.docProviders ?? []) docProviders.push(d);
     for (const l of p.launchTargets ?? []) {
       launchTargets.push(l);
@@ -684,6 +698,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
     agentRuntimes,
     historyAdapters,
     sessionEvaluators,
+    learningPolicies,
     docProviders,
     launchTargets,
     launchTargetEntries,
@@ -696,6 +711,41 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
   };
   cachedSurface = { key: cacheKey, at: Date.now(), surface };
   return surface;
+}
+
+export async function collectPluginLearningGuidance(
+  db: Db,
+  surface: ActivePluginSurface,
+  params: { module: LearningPromptModule; projectKey?: string | null },
+): Promise<string> {
+  const parts: string[] = [];
+  for (const { pluginId, adapter } of surface.learningPolicies) {
+    if (!adapter.buildPromptGuidance) continue;
+    const text = await withPluginBoundary<string | null>(
+      db,
+      {
+        pluginId,
+        hookName: `learningPolicy.${adapter.id}.buildPromptGuidance`,
+        timeoutMs: 2_000,
+        fallback: null,
+      },
+      (signal) => adapter.buildPromptGuidance!(createPluginContext(db, pluginId, signal), params),
+    );
+    if (typeof text === 'string' && text.trim()) {
+      parts.push(text.trim());
+    }
+  }
+  return parts.join('\n\n').trim();
+}
+
+export function collectPluginConsolidationRules(surface: ActivePluginSurface) {
+  return surface.learningPolicies.flatMap(({ pluginId, adapter }) =>
+    (adapter.consolidationRules ?? []).map((rule) => ({
+      pluginId,
+      adapterId: adapter.id,
+      rule,
+    })),
+  );
 }
 
 export async function collectItemExternalOrigins(
@@ -1050,6 +1100,7 @@ export async function dispatchAgentSession(
       runtime: picked.adapter,
       pluginId: picked.pluginId,
       securityPolicy: surface.securityPolicy,
+      learningPolicies: surface.learningPolicies,
       itemId,
       projectKey,
       cwd,
@@ -1606,7 +1657,7 @@ export async function triageInboxWithPlugins(
       }
     : undefined;
 
-  let routingHints: string | null = null;
+  const routingHintParts: string[] = [];
   if (surface.projectClassifier?.adapter.buildRoutingHints) {
     const classifierEntry = surface.projectClassifier;
     const rawHints = await withPluginBoundary<string>(
@@ -1622,8 +1673,16 @@ export async function triageInboxWithPlugins(
           createPluginContext(db, classifierEntry.pluginId, signal),
         ),
     );
-    if (rawHints.trim()) routingHints = rawHints.trim();
+    if (rawHints.trim()) routingHintParts.push(rawHints.trim());
   }
+  const learningInboxGuidance = await collectPluginLearningGuidance(db, surface, {
+    module: 'inbox',
+    projectKey: null,
+  });
+  if (learningInboxGuidance && !routingHintParts.includes(learningInboxGuidance)) {
+    routingHintParts.push(learningInboxGuidance);
+  }
+  const routingHints = routingHintParts.length > 0 ? routingHintParts.join('\n\n') : null;
 
   return triagePendingInboxEvents(db, {
     ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
@@ -1666,9 +1725,14 @@ export async function evolveBoardWithPlugins(
 ): Promise<BoardEvolutionResult> {
   const surface = await getActivePluginSurface();
   const triggerSource = opts.triggerSource ?? 'poll';
+  const boardLearningGuidance = await collectPluginLearningGuidance(db, surface, {
+    module: 'board',
+    projectKey: null,
+  });
   const result = await evolveBoardIntelligence(db, {
     triggerSource,
     autoApplyHighConfidence: true,
+    ...(boardLearningGuidance ? { extraPromptGuidance: boardLearningGuidance } : {}),
     ...(surface.lifecyclePolicy
       ? {
           lifecyclePolicy: surface.lifecyclePolicy.adapter,
@@ -1705,4 +1769,19 @@ export async function evolveBoardWithPlugins(
   }
 
   return result;
+}
+
+export async function runSelfHealWithPlugins(
+  db: Db,
+  opts: Omit<SelfHealOptions, 'learningPolicies'> = {},
+): Promise<SelfHealReport> {
+  const surface = await getActivePluginSurface();
+  return runSelfHealPatrol(db, {
+    ...opts,
+    learningPolicies: surface.learningPolicies.map(({ pluginId, adapter }) => ({
+      pluginId,
+      adapter,
+      createContext: (signal) => createPluginContext(db, pluginId, signal),
+    })),
+  });
 }

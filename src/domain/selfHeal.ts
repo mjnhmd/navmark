@@ -19,6 +19,11 @@ import { resolve, sep } from 'node:path';
 
 import { readMeta, withTx, writeMeta, type Db } from '../db/index.js';
 import { recoverRunningSummaryJobs } from '../indexer/summarize.js';
+import type {
+  LearningPatrolFinding,
+  LearningPolicyAdapter,
+  PluginContext,
+} from '../shared/pluginSdk.js';
 import {
   compactNoisyAutomationLogs,
   createTuningNote,
@@ -27,6 +32,11 @@ import {
   recoverStaleAutomationRuns,
   startAutomationRun,
 } from './automationAudit.js';
+import {
+  consolidateNegativeSamples,
+  persistPluginLearningDrafts,
+  type RegisteredConsolidationRule,
+} from './correctionLoop.js';
 import { recoverRunningDocDigests } from './docDigest.js';
 import { refreshHistory, type HistoryRefreshResult } from './history.js';
 import { redactText } from './projectKey.js';
@@ -78,6 +88,11 @@ export interface SelfHealOptions {
   escalateCooldownMs?: number;
   dryRun?: boolean;
   refreshLocalHistory?: boolean;
+  learningPolicies?: ReadonlyArray<{
+    pluginId: string;
+    adapter: LearningPolicyAdapter;
+    createContext?: (signal: AbortSignal) => PluginContext;
+  }>;
 }
 
 const META_LAST_REPORT = 'self_heal_last_report_json';
@@ -434,7 +449,7 @@ export async function runSelfHealPatrol(
     if (!dryRun) autoFixedCount += missingCollectIds.length;
   }
 
-  // 6. Darwinian Rule Patrol
+  // 6. Darwinian Rule Patrol & Learning Policy Consolidation
   if (!dryRun) {
     const darwin = enforceRuleDarwinism(db, { runId });
     const changed = darwin.autoRetired.length + darwin.autoNarrowed.length;
@@ -449,6 +464,93 @@ export async function runSelfHealPatrol(
         action: 'auto_fixed',
         fixedCount: changed,
       });
+    }
+
+    const pluginConsolidationRules: RegisteredConsolidationRule[] = (
+      options.learningPolicies ?? []
+    ).flatMap(({ pluginId, adapter }) =>
+      (adapter.consolidationRules ?? []).map((rule) => ({
+        pluginId,
+        adapterId: adapter.id,
+        rule,
+      })),
+    );
+    try {
+      const consolidatedCount = consolidateNegativeSamples(db, 3, pluginConsolidationRules);
+      if (consolidatedCount > 0) {
+        autoFixedCount += consolidatedCount;
+        issues.push({
+          code: 'learning_policy_consolidation',
+          tier: 1,
+          severity: 'info',
+          title: `Consolidated ${consolidatedCount} learned tuning polic${consolidatedCount === 1 ? 'y' : 'ies'}`,
+          detail: `Evaluated built-in + ${pluginConsolidationRules.length} plugin learning rule(s)`,
+          action: 'auto_fixed',
+          fixedCount: consolidatedCount,
+        });
+      }
+    } catch {
+      // non-fatal on minimal fixtures
+    }
+  }
+
+  // 6b. Optional Plugin Self-Heal & Learning Patrol Hooks
+  if (options.learningPolicies?.length) {
+    const pluginConsolidationRules: RegisteredConsolidationRule[] = options.learningPolicies.flatMap(
+      ({ pluginId, adapter }) =>
+        (adapter.consolidationRules ?? []).map((rule) => ({
+          pluginId,
+          adapterId: adapter.id,
+          rule,
+        })),
+    );
+    for (const entry of options.learningPolicies) {
+      if (!entry.adapter.runPatrol || !entry.createContext) continue;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10_000);
+      timer.unref?.();
+      try {
+        const findings = await Promise.race<LearningPatrolFinding[]>([
+          Promise.resolve(
+            entry.adapter.runPatrol(entry.createContext(controller.signal), { dryRun }),
+          ),
+          new Promise<LearningPatrolFinding[]>((_, reject) => {
+            controller.signal.addEventListener(
+              'abort',
+              () => reject(new Error(`Learning patrol ${entry.adapter.id} timed out`)),
+              { once: true },
+            );
+          }),
+        ]);
+        for (const f of Array.isArray(findings) ? findings : []) {
+          let persisted = 0;
+          if (!dryRun && (f.samples?.length || f.policies?.length)) {
+            const saved = persistPluginLearningDrafts(db, {
+              pluginId: entry.pluginId,
+              adapterId: entry.adapter.id,
+              ruleId: f.code,
+              samples: f.samples,
+              policies: f.policies,
+              consolidationRules: pluginConsolidationRules,
+            });
+            persisted = saved.sampleIds.length + saved.policyNoteIds.length;
+          }
+          issues.push({
+            code: `plugin_${entry.adapter.id}_${f.code}`,
+            tier: 1,
+            severity: f.severity,
+            title: redactText(f.title).slice(0, 160),
+            detail: redactText(f.detail).slice(0, 260),
+            action: !dryRun && persisted > 0 ? 'auto_fixed' : 'detected_only',
+            fixedCount: !dryRun ? persisted : 0,
+          });
+          if (!dryRun && persisted > 0) autoFixedCount += persisted;
+        }
+      } catch {
+        // plugin patrol failures are strictly isolated from core self-heal
+      } finally {
+        clearTimeout(timer);
+      }
     }
   }
 

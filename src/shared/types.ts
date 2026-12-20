@@ -846,6 +846,20 @@ export interface RuleEvaluation {
   createdAt: string;
 }
 
+export const TUNING_CATEGORIES = [
+  'decision_blocker',
+  'workbench_issue',
+  'improvement',
+  'release_rule',
+  'worktree_policy',
+  'triage_rule',
+  'lifecycle_rule',
+  'project_mapping',
+  'noise_filter',
+  'prompt_hint',
+] as const;
+export type TuningCategory = (typeof TUNING_CATEGORIES)[number];
+
 export const NEGATIVE_SAMPLE_MODULES = [
   'inbox',
   'board_lifecycle',
@@ -862,6 +876,7 @@ export const NEGATIVE_SAMPLE_SOURCE_KINDS = [
   'manual_inbox_override',
   'wrong_repo_reroute',
   'manual_project_reassign',
+  'plugin_learning',
   'rule_retire',
   'workstream_ungroup',
   'session_rollback',

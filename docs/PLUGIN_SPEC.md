@@ -89,6 +89,7 @@ export interface NavMarkPlugin {
   agentRuntimes?: AgentRuntimePlugin[];
   historyAdapters?: HistoryAdapter[];
   sessionEvaluators?: SessionEvaluatorAdapter[];
+  learningPolicies?: LearningPolicyAdapter[];
   reranker?: RerankerAdapter;
   briefExtractor?: BriefExtractorAdapter;
   lifecyclePolicy?: LifecyclePolicyAdapter;
@@ -133,7 +134,7 @@ When `package` points to a local directory, NavMark resolves the ESM entrypoint 
 
 ### Multi-Plugin Precedence Rules
 
-- **Collection slots** (`inboxSources`, `issueTrackers`, `agentRuntimes`, `historyAdapters`, `sessionEvaluators`, `docProviders`, `launchTargets`, `quickTags`): concatenated across all loaded plugins in registration order.
+- **Collection slots** (`inboxSources`, `issueTrackers`, `agentRuntimes`, `historyAdapters`, `sessionEvaluators`, `learningPolicies`, `docProviders`, `launchTargets`, `quickTags`): concatenated across all loaded plugins in registration order.
 - **Singleton slots** (`reranker`, `briefExtractor`, `lifecyclePolicy`, `projectClassifier`): the last registered external plugin wins over earlier defaults.
 - **Security policy** (`securityPolicy`): merged across all registered plugins (`extraLeakPathGlobs` deduplicated, `preserveSignedMediaHost` logical-OR, `collectLiveSecrets` unioned and cached in memory for `60s`).
 
@@ -945,6 +946,7 @@ export interface ProjectClassifierAdapter {
     displayName: string;
     alias: string | null;
   }): string | null;
+  buildRoutingHints?(ctx: PluginContext): string;
   cleanAssistantSnippet?(rawSnippet: string): string;
 }
 ```
@@ -961,6 +963,42 @@ projectClassifier: {
     return null;
   },
 }
+```
+
+---
+
+### 4.8b `learningPolicies` (`LearningPolicyAdapter[]`)
+
+Composable **self-healing & self-learning policy slot** open to both private and third-party plugins (`navmark plugins init <dir> --slots learning`). Plugins stay pure and never mutate SQLite directly; NavMark Host enforces all loop caps, secret redaction, audit trails, and human-dismissed policy vetoes:
+
+- `consolidationRules`: declarative rules clustering `negative_sample` rows (`module`, `sourceKinds`, `matchPattern`, `minClusterSize`) into persistent `tuning_note` policies injected back into AI prompts.
+- `buildPromptGuidance(ctx, { module, projectKey })`: injects module-scoped guidance into `inbox`, `board`, `agent_execution`, or `experience`.
+- `evaluateExecution(ctx, input)`: runs after `forensic`, `edit`, and `post_review` stages and emits host-guarded heal actions (`reroute_project` capped at 1 auto-reroute, `retry_with_directive`, `mark_item_blocked`, `record_learning_only`) plus `samples` and `policies`.
+- `runPatrol(ctx, { dryRun })`: plugs scheduled self-heal & learning checks into `runSelfHealPatrol`.
+
+**Minimal Copy-Pasteable Snippet:**
+
+```js
+learningPolicies: [
+  {
+    id: 'org-self-learning',
+    consolidationRules: [
+      {
+        id: 'repeated-review-guard',
+        module: 'agent_execution',
+        sourceKinds: ['review_block'],
+        minClusterSize: 2,
+        targetCategory: 'prompt_hint',
+        targetModule: 'agent_execution',
+        priority: 'high',
+        injectToAi: true,
+      },
+    ],
+    buildPromptGuidance(_ctx, { module }) {
+      return module === 'inbox' ? 'SDK crashes belong to org/shared-sdk, not org/app-shell.' : null;
+    },
+  },
+],
 ```
 
 ---

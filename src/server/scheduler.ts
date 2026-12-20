@@ -16,7 +16,6 @@ import {
   type MaintenanceRunner,
 } from '../domain/maintenance.js';
 import { pruneExpiredRunContexts } from '../domain/runContext.js';
-import { runSelfHealPatrol } from '../domain/selfHeal.js';
 import { drainPendingBlindEvaluations } from '../domain/sessionEval.js';
 import {
   createPluginContext,
@@ -24,6 +23,7 @@ import {
   evolveBoardWithPlugins,
   getActivePluginSurface,
   pollPluginInboxSources,
+  runSelfHealWithPlugins,
   syncExternalRuntimeSessions,
   syncTrackerCommentsBatchViaPlugins,
   triageInboxWithPlugins,
@@ -212,7 +212,7 @@ export function startMaintenanceScheduler(
         } catch {
           // ignore filesystem cleanup failure
         }
-        await runSelfHealPatrol(db, {
+        await runSelfHealWithPlugins(db, {
           trigger: 'schedule',
           allowEscalate: true,
         });

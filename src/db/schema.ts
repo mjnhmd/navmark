@@ -959,7 +959,7 @@ CREATE TABLE IF NOT EXISTS negative_sample (
   id                   INTEGER PRIMARY KEY,
   module               TEXT NOT NULL CHECK (module IN ('inbox','board_lifecycle','board_workstream','experience','knowledge','agent_execution')),
   project_key          TEXT,
-  source_kind          TEXT NOT NULL CHECK (source_kind IN ('step_undo','manual_status_rollback','manual_inbox_override','wrong_repo_reroute','manual_project_reassign','rule_retire','workstream_ungroup','session_rollback','review_block','topic_thumbs_down')),
+  source_kind          TEXT NOT NULL CHECK (source_kind IN ('step_undo','manual_status_rollback','manual_inbox_override','wrong_repo_reroute','manual_project_reassign','plugin_learning','rule_retire','workstream_ungroup','session_rollback','review_block','topic_thumbs_down')),
   source_ref           TEXT NOT NULL,
   target_kind          TEXT NOT NULL,
   target_id            TEXT NOT NULL,

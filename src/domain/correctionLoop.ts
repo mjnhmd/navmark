@@ -9,11 +9,18 @@
 import { createHash } from 'node:crypto';
 
 import type { Db } from '../db/index.js';
+import type {
+  LearnedPolicyDraft,
+  LearnedSampleDraft,
+  LearningConsolidationRule,
+} from '../shared/pluginSdk.js';
 import { NotFoundError, ValidationError } from './errors.js';
 import { nowIso } from './ids.js';
 import { redactText } from './projectKey.js';
 import {
   NEGATIVE_SAMPLE_MODULES,
+  NEGATIVE_SAMPLE_SOURCE_KINDS,
+  TUNING_CATEGORIES,
   type ItemStatus,
   type LocalizedText,
   type LocaleCode,
@@ -289,7 +296,7 @@ export function isBlockedByNegativeSample(
           WHERE module = ?
             AND feature_signature = ?
             AND active = 1
-            AND source_kind NOT IN ('wrong_repo_reroute', 'manual_project_reassign')
+            AND source_kind NOT IN ('wrong_repo_reroute', 'manual_project_reassign', 'plugin_learning')
           LIMIT 1`,
       )
       .get(params.module, params.featureSignature);
@@ -302,7 +309,7 @@ export function isBlockedByNegativeSample(
             AND target_id = ?
             AND signal_digest = ?
             AND active = 1
-            AND source_kind NOT IN ('wrong_repo_reroute', 'manual_project_reassign')
+            AND source_kind NOT IN ('wrong_repo_reroute', 'manual_project_reassign', 'plugin_learning')
           LIMIT 1`,
       )
       .get(params.module, params.targetId, params.signalDigest);
@@ -559,13 +566,306 @@ export function recordWrongRepoCorrection(
   };
 }
 
+export interface RegisteredConsolidationRule {
+  pluginId: string;
+  adapterId: string;
+  rule: LearningConsolidationRule;
+}
+
+export function upsertLearnedTuningPolicy(
+  db: Db,
+  draft: LearnedPolicyDraft,
+  options: { question?: string } = {},
+): { noteId: number; created: boolean; skippedDismissed: boolean } {
+  const slug = draft.slug.trim().slice(0, 120);
+  if (!slug) throw new ValidationError('Learned tuning policy slug cannot be empty');
+  const category = (TUNING_CATEGORIES as readonly string[]).includes(draft.category)
+    ? draft.category
+    : 'improvement';
+  const moduleName = draft.module.trim() || 'general';
+  const priority =
+    draft.priority === 'high' || draft.priority === 'low' ? draft.priority : 'normal';
+  const title = redactText(draft.title.trim()).slice(0, 200);
+  const contextText = redactText(draft.contextText.trim()).slice(0, 1800);
+  const policyAnswer = redactText(draft.policyAnswer.trim()).slice(0, 1800);
+  const question = redactText(
+    options.question?.trim() || 'Auto-learned policy from plugin self-learning rule',
+  ).slice(0, 400);
+  const now = nowIso();
+
+  const existing = db
+    .prepare<{ id: number; status: string; inject_to_ai: number }>(
+      'SELECT id, status, inject_to_ai FROM tuning_note WHERE slug = ?',
+    )
+    .get(slug);
+
+  if (existing) {
+    if (existing.status === 'dismissed' || existing.inject_to_ai === 0) {
+      return { noteId: existing.id, created: false, skippedDismissed: true };
+    }
+    db.prepare(
+      `UPDATE tuning_note
+          SET category = ?,
+              module = ?,
+              priority = ?,
+              title = ?,
+              context_text = ?,
+              user_answer = ?,
+              updated_at = ?
+        WHERE id = ?`,
+    ).run(category, moduleName, priority, title, contextText, policyAnswer, now, existing.id);
+    return { noteId: existing.id, created: false, skippedDismissed: false };
+  }
+
+  const res = db
+    .prepare(
+      `INSERT INTO tuning_note (
+         slug, category, module, priority, title, context_text, question,
+         suggested_options_json, evidence_json, status, user_answer, inject_to_ai, answered_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '[]', 'applied', ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      slug,
+      category,
+      moduleName,
+      priority,
+      title,
+      contextText,
+      question,
+      policyAnswer,
+      draft.injectToAi === false ? 0 : 1,
+      now,
+      now,
+      now,
+    );
+  return { noteId: Number(res.lastInsertRowid), created: true, skippedDismissed: false };
+}
+
+function matchesRulePattern(sample: NegativeSample, pattern: string | RegExp | undefined): boolean {
+  if (!pattern) return true;
+  const hay = `${sample.aiWrongAction}\n${sample.humanRightAction}\n${sample.counterExample}\n${sample.userTag ?? ''}`;
+  if (typeof pattern === 'string') {
+    return hay.toLowerCase().includes(pattern.toLowerCase());
+  }
+  try {
+    pattern.lastIndex = 0;
+    return pattern.test(hay);
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Zero-LLM deterministic consolidation: when `>= 3` active negative samples in the same
- * `(module, ai_wrong_action)` cluster remain unconsolidated, synthesize a concrete `tuning_note`
- * policy so future decisions respect the pattern globally.
+ * Evaluate plugin-defined declarative `LearningConsolidationRule`s over active `negative_sample`
+ * rows and synthesize / update matching `tuning_note` policies while respecting user-dismissed notes.
  */
-export function consolidateNegativeSamples(db: Db, minClusterSize = 3): number {
-  let consolidated = consolidateWrongRepoPolicies(db);
+export function consolidatePluginLearningRules(
+  db: Db,
+  rules: readonly RegisteredConsolidationRule[],
+): number {
+  if (rules.length === 0) return 0;
+  let touched = 0;
+  const now = nowIso();
+
+  for (const entry of rules) {
+    const { pluginId, adapterId, rule } = entry;
+    if (!(NEGATIVE_SAMPLE_MODULES as readonly string[]).includes(rule.module)) continue;
+
+    const rows = db
+      .prepare<Record<string, unknown>>(
+        `SELECT * FROM negative_sample
+          WHERE module = ?
+            AND active = 1
+          ORDER BY updated_at DESC, id DESC
+          LIMIT 200`,
+      )
+      .all(rule.module)
+      .map(mapNegativeSample)
+      .filter((s) => {
+        if (rule.sourceKinds && rule.sourceKinds.length > 0 && !rule.sourceKinds.includes(s.sourceKind)) {
+          return false;
+        }
+        return matchesRulePattern(s, rule.matchPattern);
+      });
+
+    if (rows.length === 0) continue;
+
+    const clusters = new Map<string, { aiWrongAction: string; humanRightAction: string; samples: NegativeSample[] }>();
+    for (const s of rows) {
+      const clusterKey = `${s.aiWrongAction}\u0000${s.humanRightAction}`;
+      const bucket = clusters.get(clusterKey) ?? {
+        aiWrongAction: s.aiWrongAction,
+        humanRightAction: s.humanRightAction,
+        samples: [],
+      };
+      bucket.samples.push(s);
+      clusters.set(clusterKey, bucket);
+    }
+
+    const minSize = Math.max(1, rule.minClusterSize ?? 2);
+    for (const cluster of clusters.values()) {
+      const unconsolidated = cluster.samples.filter((s) => s.consolidatedNoteId === null);
+      if (unconsolidated.length === 0) continue;
+      const hasVerified = cluster.samples.some(
+        (s) => s.contextSnapshot?.evidenceVerified === true,
+      );
+      if (cluster.samples.length < minSize && !(rule.immediateOnVerifiedEvidence && hasVerified)) {
+        continue;
+      }
+
+      let formatted: { title: string; policyAnswer: string; contextText?: string } | null = null;
+      if (typeof rule.formatPolicy === 'function') {
+        try {
+          formatted = rule.formatPolicy({
+            aiWrongAction: cluster.aiWrongAction,
+            humanRightAction: cluster.humanRightAction,
+            samples: cluster.samples,
+          });
+        } catch {
+          formatted = null;
+        }
+      }
+      if (!formatted) {
+        const examples = cluster.samples
+          .slice(0, 5)
+          .map((s) => s.counterExample)
+          .join('; ');
+        formatted = {
+          title: `[${adapterId}/${rule.id}] ${cluster.aiWrongAction.slice(0, 64)} -> ${cluster.humanRightAction.slice(0, 64)}`,
+          policyAnswer: `Learned policy (${rule.id}, ${cluster.samples.length} case(s)): avoid "${cluster.aiWrongAction}"; prefer "${cluster.humanRightAction}". Evidence: ${examples.slice(0, 500)}`,
+          contextText: cluster.samples
+            .slice(0, 5)
+            .map((s) => `- ${s.counterExample}`)
+            .join('\n'),
+        };
+      }
+
+      const slugHash = createHash('sha256')
+        .update(`${pluginId}:${adapterId}:${rule.id}:${cluster.aiWrongAction}->${cluster.humanRightAction}`)
+        .digest('hex')
+        .slice(0, 12);
+      const res = upsertLearnedTuningPolicy(
+        db,
+        {
+          slug: `auto_plugin_${slugHash}`,
+          category: rule.targetCategory,
+          module: rule.targetModule,
+          priority: rule.priority ?? 'normal',
+          title: formatted.title,
+          contextText: formatted.contextText ?? formatted.policyAnswer,
+          policyAnswer: formatted.policyAnswer,
+          injectToAi: rule.injectToAi ?? true,
+        },
+        {
+          question: `Auto-consolidated by plugin learning rule ${pluginId}/${adapterId}:${rule.id}`,
+        },
+      );
+
+      if (!res.skippedDismissed) touched += 1;
+
+      const ids = unconsolidated.map((s) => s.id);
+      const placeholders = ids.map(() => '?').join(', ');
+      db.prepare(
+        `UPDATE negative_sample
+            SET consolidated_note_id = ?, updated_at = ?
+          WHERE id IN (${placeholders}) AND consolidated_note_id IS NULL`,
+      ).run(res.noteId, now, ...ids);
+    }
+  }
+
+  return touched;
+}
+
+export function persistPluginLearningDrafts(
+  db: Db,
+  params: {
+    pluginId: string;
+    adapterId: string;
+    ruleId: string;
+    itemId?: string | null;
+    projectKey?: string | null;
+    sessionId?: string | null;
+    samples?: readonly LearnedSampleDraft[];
+    policies?: readonly LearnedPolicyDraft[];
+    consolidationRules?: readonly RegisteredConsolidationRule[];
+  },
+): { sampleIds: number[]; policyNoteIds: number[]; consolidatedCount: number } {
+  const sampleIds: number[] = [];
+  const policyNoteIds: number[] = [];
+
+  for (let i = 0; i < (params.samples ?? []).length; i += 1) {
+    const draft = params.samples![i]!;
+    if (!(NEGATIVE_SAMPLE_MODULES as readonly string[]).includes(draft.module)) continue;
+    const sourceKind: NegativeSampleSourceKind =
+      draft.sourceKind && (NEGATIVE_SAMPLE_SOURCE_KINDS as readonly string[]).includes(draft.sourceKind)
+        ? draft.sourceKind
+        : 'plugin_learning';
+    const rawRef =
+      draft.sourceRef?.trim() ||
+      `plugin:${params.pluginId}:${params.ruleId}:${params.sessionId ?? params.itemId ?? Date.now()}:${i}`;
+    const sigHash = createHash('sha256')
+      .update(`${params.pluginId}|${params.ruleId}|${draft.module}|${draft.aiWrongAction}|${draft.humanRightAction}`)
+      .digest('hex')
+      .slice(0, 20);
+    const sample = recordImplicitNegativeSample(db, {
+      module: draft.module,
+      projectKey: draft.projectKey ?? params.projectKey ?? null,
+      sourceKind,
+      sourceRef: rawRef,
+      targetKind: params.itemId ? 'item' : 'agent_session',
+      targetId: params.itemId ?? params.sessionId ?? params.ruleId,
+      aiWrongAction: draft.aiWrongAction,
+      humanRightAction: draft.humanRightAction,
+      featureSignature: `plugin_learn:${sigHash}`,
+      signalDigest: params.sessionId ?? params.itemId ?? null,
+      contextSnapshot: {
+        ...(draft.contextSnapshot ?? {}),
+        pluginId: params.pluginId,
+        adapterId: params.adapterId,
+        ruleId: params.ruleId,
+        ...(draft.evidenceVerified !== undefined ? { evidenceVerified: draft.evidenceVerified } : {}),
+      },
+      counterExample: draft.counterExample,
+      userTag: draft.userTag ?? `plugin:${params.ruleId}`,
+    });
+    sampleIds.push(sample.id);
+  }
+
+  for (const policy of params.policies ?? []) {
+    const safePrefix = `plugin_${params.pluginId.replace(/[^a-z0-9_-]/gi, '_')}_`;
+    const slug = policy.slug.startsWith(safePrefix)
+      ? policy.slug
+      : `${safePrefix}${policy.slug}`;
+    const upserted = upsertLearnedTuningPolicy(
+      db,
+      { ...policy, slug },
+      { question: `Learned policy emitted by plugin ${params.pluginId}/${params.adapterId} (${params.ruleId})` },
+    );
+    if (!upserted.skippedDismissed) {
+      policyNoteIds.push(upserted.noteId);
+    }
+  }
+
+  let consolidatedCount = 0;
+  if (params.consolidationRules?.length) {
+    consolidatedCount += consolidatePluginLearningRules(db, params.consolidationRules);
+  }
+  consolidatedCount += consolidateWrongRepoPolicies(db);
+
+  return { sampleIds, policyNoteIds, consolidatedCount };
+}
+
+/**
+ * Zero-LLM deterministic consolidation: runs plugin-defined learning consolidation rules,
+ * wrong-repo routing consolidation, and fallback generic `>= 3` cluster consolidation.
+ */
+export function consolidateNegativeSamples(
+  db: Db,
+  minClusterSize = 3,
+  pluginRules: readonly RegisteredConsolidationRule[] = [],
+): number {
+  let consolidated = consolidatePluginLearningRules(db, pluginRules);
+  consolidated += consolidateWrongRepoPolicies(db);
 
   const groups = db
     .prepare<{ module: string; ai_wrong_action: string; cnt: number }>(
@@ -573,7 +873,7 @@ export function consolidateNegativeSamples(db: Db, minClusterSize = 3): number {
          FROM negative_sample
         WHERE active = 1
           AND consolidated_note_id IS NULL
-          AND source_kind NOT IN ('wrong_repo_reroute', 'manual_project_reassign')
+          AND source_kind NOT IN ('wrong_repo_reroute', 'manual_project_reassign', 'plugin_learning')
         GROUP BY module, ai_wrong_action
        HAVING COUNT(*) >= ?`,
     )
@@ -593,7 +893,7 @@ export function consolidateNegativeSamples(db: Db, minClusterSize = 3): number {
         .prepare<{ id: number; counter_example: string; user_tag: string | null }>(
           `SELECT id, counter_example, user_tag FROM negative_sample
             WHERE module = ? AND ai_wrong_action = ? AND active = 1 AND consolidated_note_id IS NULL
-              AND source_kind NOT IN ('wrong_repo_reroute', 'manual_project_reassign')
+              AND source_kind NOT IN ('wrong_repo_reroute', 'manual_project_reassign', 'plugin_learning')
             ORDER BY updated_at DESC LIMIT 5`,
         )
         .all(grp.module, grp.ai_wrong_action);
@@ -626,7 +926,7 @@ export function consolidateNegativeSamples(db: Db, minClusterSize = 3): number {
       `UPDATE negative_sample
           SET consolidated_note_id = ?, updated_at = ?
         WHERE module = ? AND ai_wrong_action = ? AND active = 1 AND consolidated_note_id IS NULL
-          AND source_kind NOT IN ('wrong_repo_reroute', 'manual_project_reassign')`,
+          AND source_kind NOT IN ('wrong_repo_reroute', 'manual_project_reassign', 'plugin_learning')`,
     ).run(noteId, now, grp.module, grp.ai_wrong_action);
   }
 
