@@ -880,8 +880,10 @@ Return a single JSON object:
     }
   ]
 }
-Auto-dispatch rule:
-- Whenever action === "promote_bug", confidence === "high", projectKey matches a [local-checkout] Registered Project (use the project's alias, friendly label, or recent item titles to match accurately), duplicateItemId is null, matchedSessionId is null, the defect is concrete and unresolved (concrete failure symptoms OR an open liveTrackerIssue assigned to the user or unassigned, i.e. assignedToSelf !== false), and no [AFTER] reply has resolved it, YOU SHOULD set "shouldAutoDispatch": true so the automated coding agent starts investigating right away.
+Confidence & Auto-dispatch rule:
+- Set "confidence": "high" whenever the triage decision is clear from the event and context — in particular, an open external bug ticket (liveTrackerIssue with isClosed=false and assignedToSelf !== false) OR a concrete bug report with mentionsUser=true / direct_chat that clearly maps to a [local-checkout] Registered Project MUST use "confidence": "high" and "shouldAutoDispatch": true. Do NOT downgrade confidence to "medium" merely because the technical root cause has not been investigated yet; automated dispatch exists to perform that investigation.
+- Use "confidence": "medium" ONLY when project ownership is genuinely uncertain or the report lacks concrete symptoms and has no open tracker ticket.
+- Whenever action === "promote_bug", confidence === "high", projectKey matches a [local-checkout] Registered Project (use the project's alias, friendly label, or recent item titles to match accurately; when a ticket title/version explicitly names the host app, prefer that host app repo over a course/product sub-line repo), duplicateItemId is null, matchedSessionId is null, the defect is concrete and unresolved (concrete failure symptoms OR an open liveTrackerIssue assigned to the user or unassigned, i.e. assignedToSelf !== false), and no [AFTER] reply has resolved it, YOU SHOULD set "shouldAutoDispatch": true so the automated coding agent starts investigating right away.
 - Otherwise set "shouldAutoDispatch": false (always false for requirements, low/medium confidence, projects without [local-checkout], duplicates, or issues explicitly assigned to someone else with assignedToSelf === false).`;
 
 export interface InboxTriageBatchResult {
@@ -1325,7 +1327,10 @@ export async function triagePendingInboxEvents(
                         displayName: p.display_name,
                         alias: p.alias,
                       });
-                      const label = customLabel || p.alias || p.display_name;
+                      const label =
+                        customLabel && p.alias && p.alias !== customLabel
+                          ? `${customLabel} / ${p.alias}`
+                          : customLabel || p.alias || p.display_name;
                       const recent = recentItemTitlesByProjectId.get(p.id);
                       const recentHint =
                         recent && recent.length > 0 ? ` | recent: ${recent.join('; ')}` : '';
