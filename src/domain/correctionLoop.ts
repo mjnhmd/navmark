@@ -52,6 +52,14 @@ export function buildInboxFeatureSignature(
   return `inbox:${createHash('sha256').update(raw).digest('hex').slice(0, 20)}`;
 }
 
+export function buildRouteCorrectionSignature(
+  fromProjectKey: string,
+  toProjectKey?: string | null,
+): string {
+  const raw = `${fromProjectKey.trim().toLowerCase()}->${(toProjectKey ?? 'unknown').trim().toLowerCase()}`;
+  return `inbox_route:${createHash('sha256').update(raw).digest('hex').slice(0, 20)}`;
+}
+
 const DEFAULT_QUICK_TAGS: Record<NegativeSampleModule, LocalizedText[]> = {
   inbox: [
     { en: 'Noise / automated alert', 'zh-CN': '无关告警 / 噪音' },
@@ -278,7 +286,10 @@ export function isBlockedByNegativeSample(
     row = db
       .prepare<Record<string, unknown>>(
         `SELECT * FROM negative_sample
-          WHERE module = ? AND feature_signature = ? AND active = 1
+          WHERE module = ?
+            AND feature_signature = ?
+            AND active = 1
+            AND source_kind NOT IN ('wrong_repo_reroute', 'manual_project_reassign')
           LIMIT 1`,
       )
       .get(params.module, params.featureSignature);
@@ -287,7 +298,11 @@ export function isBlockedByNegativeSample(
     row = db
       .prepare<Record<string, unknown>>(
         `SELECT * FROM negative_sample
-          WHERE module = ? AND target_id = ? AND signal_digest = ? AND active = 1
+          WHERE module = ?
+            AND target_id = ?
+            AND signal_digest = ?
+            AND active = 1
+            AND source_kind NOT IN ('wrong_repo_reroute', 'manual_project_reassign')
           LIMIT 1`,
       )
       .get(params.module, params.targetId, params.signalDigest);
@@ -324,23 +339,246 @@ export function negativeSamplesPromptBlock(
   ].join('\n');
 }
 
+export interface RecordWrongRepoCorrectionInput {
+  fromProjectKey: string;
+  toProjectKey?: string | null;
+  sourceKind?: 'wrong_repo_reroute' | 'manual_project_reassign';
+  sourceRef: string;
+  itemId?: string | null;
+  inboxEventId?: string | null;
+  title?: string | null;
+  reason?: string | null;
+  evidenceVerified?: boolean;
+  userTag?: string | null;
+}
+
+export interface WrongRepoCorrectionResult {
+  sample: NegativeSample;
+  consolidatedNoteId: number | null;
+}
+
+function shortRepoLabel(projectKey: string): string {
+  const parts = projectKey.split('/').filter(Boolean);
+  return parts.length >= 2 ? parts.slice(-2).join('/') : projectKey;
+}
+
+/**
+ * Consolidate wrong-repository negative samples into persistent `tuning_note` policies
+ * (`category = 'project_mapping'`, `module = 'inbox'`, `inject_to_ai = 1`) so future triage
+ * stops repeating the same misrouting pattern.
+ *
+ * Triggers immediately for source-verified agent detours (`evidenceVerified = true`) or once
+ * `>= minClusterSize` (default 2) active samples confirm the same `(from -> to)` pair.
+ */
+export function consolidateWrongRepoPolicies(
+  db: Db,
+  options: { minClusterSize?: number } = {},
+): number {
+  const minClusterSize = Math.max(1, options.minClusterSize ?? 2);
+  const groups = db
+    .prepare<{
+      ai_wrong_action: string;
+      human_right_action: string;
+      total_cnt: number;
+      unconsolidated_cnt: number;
+      verified_cnt: number;
+    }>(
+      `SELECT ai_wrong_action,
+              human_right_action,
+              COUNT(*) AS total_cnt,
+              SUM(CASE WHEN consolidated_note_id IS NULL THEN 1 ELSE 0 END) AS unconsolidated_cnt,
+              SUM(CASE WHEN source_kind = 'wrong_repo_reroute' AND COALESCE(json_extract(context_snapshot, '$.evidenceVerified'), 0) = 1 THEN 1 ELSE 0 END) AS verified_cnt
+         FROM negative_sample
+        WHERE module = 'inbox'
+          AND active = 1
+          AND source_kind IN ('wrong_repo_reroute', 'manual_project_reassign')
+          AND ai_wrong_action LIKE 'route_to:%'
+          AND human_right_action LIKE 'route_to:%'
+        GROUP BY ai_wrong_action, human_right_action
+       HAVING unconsolidated_cnt > 0`,
+    )
+    .all();
+
+  let touched = 0;
+  const now = nowIso();
+
+  for (const grp of groups) {
+    if (grp.total_cnt < minClusterSize && grp.verified_cnt === 0) continue;
+
+    const fromKey = grp.ai_wrong_action.slice('route_to:'.length).trim();
+    const toKey = grp.human_right_action.slice('route_to:'.length).trim();
+    if (!fromKey || !toKey || fromKey === toKey) continue;
+
+    const slug = `auto_route_${createHash('sha256').update(`${fromKey}->${toKey}`).digest('hex').slice(0, 12)}`;
+    const existing = db
+      .prepare<{ id: number; status: string; inject_to_ai: number }>(
+        'SELECT id, status, inject_to_ai FROM tuning_note WHERE slug = ?',
+      )
+      .get(slug);
+
+    const members = db
+      .prepare<{ id: number; counter_example: string; context_snapshot: string }>(
+        `SELECT id, counter_example, context_snapshot
+           FROM negative_sample
+          WHERE module = 'inbox'
+            AND active = 1
+            AND source_kind IN ('wrong_repo_reroute', 'manual_project_reassign')
+            AND ai_wrong_action = ?
+            AND human_right_action = ?
+          ORDER BY updated_at DESC, id DESC
+          LIMIT 5`,
+      )
+      .all(grp.ai_wrong_action, grp.human_right_action);
+
+    const evidenceBullets = members
+      .map((m) => {
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = JSON.parse(m.context_snapshot || '{}') as Record<string, unknown>;
+        } catch {
+          parsed = {};
+        }
+        const title = typeof parsed.title === 'string' ? parsed.title.trim() : '';
+        const reason = typeof parsed.reason === 'string' ? parsed.reason.trim() : '';
+        if (title && reason) return `${title.slice(0, 60)} (${reason.slice(0, 110)})`;
+        return m.counter_example.slice(0, 150);
+      })
+      .filter(Boolean);
+
+    const joinedEvidence = evidenceBullets.join('; ');
+    const title = `Routing correction: prefer ${shortRepoLabel(toKey)} over ${shortRepoLabel(fromKey)}`;
+    const policyAnswer = redactText(
+      `Do NOT route matching issues to ${fromKey}; assign them to ${toKey} instead. Verified cases (${grp.total_cnt}): ${joinedEvidence}`,
+    ).slice(0, 900);
+    const contextText = redactText(evidenceBullets.map((b) => `- ${b}`).join('\n')).slice(0, 1200);
+
+    let noteId = existing?.id ?? null;
+    if (!existing) {
+      const res = db
+        .prepare(
+          `INSERT INTO tuning_note (
+             slug, category, module, priority, title, context_text, question,
+             suggested_options_json, evidence_json, status, user_answer, inject_to_ai, answered_at, created_at, updated_at
+           ) VALUES (?, 'project_mapping', 'inbox', 'high', ?, ?, 'Auto-learned repository routing boundary from verified misrouting corrections', '[]', '[]', 'applied', ?, 1, ?, ?, ?)`,
+        )
+        .run(slug, title, contextText, policyAnswer, now, now, now);
+      noteId = Number(res.lastInsertRowid);
+      touched += 1;
+    } else if (existing.status !== 'dismissed' && existing.inject_to_ai === 1) {
+      db.prepare(
+        `UPDATE tuning_note
+            SET title = ?,
+                context_text = ?,
+                user_answer = ?,
+                updated_at = ?
+          WHERE id = ?`,
+      ).run(title, contextText, policyAnswer, now, existing.id);
+      touched += 1;
+    }
+
+    if (noteId !== null) {
+      db.prepare(
+        `UPDATE negative_sample
+            SET consolidated_note_id = ?, updated_at = ?
+          WHERE module = 'inbox'
+            AND active = 1
+            AND source_kind IN ('wrong_repo_reroute', 'manual_project_reassign')
+            AND ai_wrong_action = ?
+            AND human_right_action = ?
+            AND consolidated_note_id IS NULL`,
+      ).run(noteId, now, grp.ai_wrong_action, grp.human_right_action);
+    }
+  }
+
+  return touched;
+}
+
+export function recordWrongRepoCorrection(
+  db: Db,
+  input: RecordWrongRepoCorrectionInput,
+): WrongRepoCorrectionResult {
+  const fromProjectKey = input.fromProjectKey.trim();
+  const toProjectKey = input.toProjectKey?.trim() || null;
+  if (!fromProjectKey) {
+    throw new ValidationError('fromProjectKey cannot be empty');
+  }
+  if (toProjectKey && toProjectKey === fromProjectKey) {
+    throw new ValidationError('toProjectKey must differ from fromProjectKey');
+  }
+
+  const sourceKind = input.sourceKind ?? 'wrong_repo_reroute';
+  const cleanTitle = input.title ? redactText(input.title.trim()).slice(0, 100) : '';
+  const cleanReason = input.reason ? redactText(input.reason.trim()).slice(0, 220) : '';
+  const targetRef = input.itemId ?? input.inboxEventId ?? fromProjectKey;
+  const counterExample = toProjectKey
+    ? `Wrong repo${input.itemId ? ` (${input.itemId})` : ''}${cleanTitle ? ` "${cleanTitle.slice(0, 64)}"` : ''}: routed to ${fromProjectKey}, actually belongs to ${toProjectKey}${cleanReason ? ` — ${cleanReason.slice(0, 120)}` : ''}`
+    : `Wrong repo${input.itemId ? ` (${input.itemId})` : ''}${cleanTitle ? ` "${cleanTitle.slice(0, 64)}"` : ''}: does not belong to ${fromProjectKey}${cleanReason ? ` — ${cleanReason.slice(0, 140)}` : ''}`;
+
+  const sample = recordImplicitNegativeSample(db, {
+    module: 'inbox',
+    projectKey: fromProjectKey,
+    sourceKind,
+    sourceRef: input.sourceRef,
+    targetKind: input.itemId ? 'item' : 'inbox_event',
+    targetId: targetRef,
+    aiWrongAction: `route_to:${fromProjectKey}`,
+    humanRightAction: toProjectKey ? `route_to:${toProjectKey}` : `not_owned_by:${fromProjectKey}`,
+    featureSignature: buildRouteCorrectionSignature(fromProjectKey, toProjectKey),
+    signalDigest: input.inboxEventId ?? input.itemId ?? null,
+    contextSnapshot: {
+      fromProjectKey,
+      toProjectKey,
+      itemId: input.itemId ?? null,
+      inboxEventId: input.inboxEventId ?? null,
+      title: cleanTitle || null,
+      reason: cleanReason || null,
+      evidenceVerified: Boolean(input.evidenceVerified),
+    },
+    counterExample,
+    userTag:
+      input.userTag ??
+      (toProjectKey
+        ? `route:${shortRepoLabel(fromProjectKey)}->${shortRepoLabel(toProjectKey)}`
+        : 'wrong_repo'),
+  });
+
+  consolidateWrongRepoPolicies(db);
+  const refreshed = db
+    .prepare<{ consolidated_note_id: number | null }>(
+      'SELECT consolidated_note_id FROM negative_sample WHERE id = ?',
+    )
+    .get(sample.id);
+  const consolidatedNoteId =
+    refreshed?.consolidated_note_id === null || refreshed?.consolidated_note_id === undefined
+      ? null
+      : Number(refreshed.consolidated_note_id);
+
+  return {
+    sample: { ...sample, consolidatedNoteId },
+    consolidatedNoteId,
+  };
+}
+
 /**
  * Zero-LLM deterministic consolidation: when `>= 3` active negative samples in the same
  * `(module, ai_wrong_action)` cluster remain unconsolidated, synthesize a concrete `tuning_note`
  * policy so future decisions respect the pattern globally.
  */
 export function consolidateNegativeSamples(db: Db, minClusterSize = 3): number {
+  let consolidated = consolidateWrongRepoPolicies(db);
+
   const groups = db
     .prepare<{ module: string; ai_wrong_action: string; cnt: number }>(
       `SELECT module, ai_wrong_action, COUNT(*) AS cnt
          FROM negative_sample
-        WHERE active = 1 AND consolidated_note_id IS NULL
+        WHERE active = 1
+          AND consolidated_note_id IS NULL
+          AND source_kind NOT IN ('wrong_repo_reroute', 'manual_project_reassign')
         GROUP BY module, ai_wrong_action
        HAVING COUNT(*) >= ?`,
     )
     .all(minClusterSize);
 
-  let consolidated = 0;
   const now = nowIso();
 
   for (const grp of groups) {
@@ -355,6 +593,7 @@ export function consolidateNegativeSamples(db: Db, minClusterSize = 3): number {
         .prepare<{ id: number; counter_example: string; user_tag: string | null }>(
           `SELECT id, counter_example, user_tag FROM negative_sample
             WHERE module = ? AND ai_wrong_action = ? AND active = 1 AND consolidated_note_id IS NULL
+              AND source_kind NOT IN ('wrong_repo_reroute', 'manual_project_reassign')
             ORDER BY updated_at DESC LIMIT 5`,
         )
         .all(grp.module, grp.ai_wrong_action);
@@ -386,7 +625,8 @@ export function consolidateNegativeSamples(db: Db, minClusterSize = 3): number {
     db.prepare(
       `UPDATE negative_sample
           SET consolidated_note_id = ?, updated_at = ?
-        WHERE module = ? AND ai_wrong_action = ? AND active = 1 AND consolidated_note_id IS NULL`,
+        WHERE module = ? AND ai_wrong_action = ? AND active = 1 AND consolidated_note_id IS NULL
+          AND source_kind NOT IN ('wrong_repo_reroute', 'manual_project_reassign')`,
     ).run(noteId, now, grp.module, grp.ai_wrong_action);
   }
 

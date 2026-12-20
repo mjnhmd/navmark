@@ -1606,6 +1606,25 @@ export async function triageInboxWithPlugins(
       }
     : undefined;
 
+  let routingHints: string | null = null;
+  if (surface.projectClassifier?.adapter.buildRoutingHints) {
+    const classifierEntry = surface.projectClassifier;
+    const rawHints = await withPluginBoundary<string>(
+      db,
+      {
+        pluginId: classifierEntry.pluginId,
+        hookName: `projectClassifier.${classifierEntry.adapter.id}.buildRoutingHints`,
+        timeoutMs: 2_000,
+        fallback: '',
+      },
+      (signal) =>
+        classifierEntry.adapter.buildRoutingHints!(
+          createPluginContext(db, classifierEntry.pluginId, signal),
+        ),
+    );
+    if (rawHints.trim()) routingHints = rawHints.trim();
+  }
+
   return triagePendingInboxEvents(db, {
     ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
     ...(opts.sourcePlugin ? { sourcePlugin: opts.sourcePlugin } : {}),
@@ -1616,6 +1635,7 @@ export async function triageInboxWithPlugins(
     autoDispatchCutoverMs: cutoverMs,
     ...(issueLookup ? { issueLookup } : {}),
     ...(friendlyLabelFn ? { formatProjectLabel: friendlyLabelFn } : {}),
+    ...(routingHints ? { routingHints } : {}),
     dispatchEvent: async ({ event, item, projectKey, runId }) => {
       const todayPrefix = new Date().toISOString().slice(0, 10);
       const countRow = db

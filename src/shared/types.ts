@@ -860,6 +860,8 @@ export const NEGATIVE_SAMPLE_SOURCE_KINDS = [
   'step_undo',
   'manual_status_rollback',
   'manual_inbox_override',
+  'wrong_repo_reroute',
+  'manual_project_reassign',
   'rule_retire',
   'workstream_ungroup',
   'session_rollback',

@@ -881,9 +881,10 @@ Return a single JSON object:
   ]
 }
 Confidence & Auto-dispatch rule:
+- Repository routing accuracy: Strictly honor any "User Tuning Policies", "Project Routing Hints", and "Negative Samples" below — NEVER repeat a previously corrected wrong-repo assignment. Inspect each project's alias, friendly label, dependency edges ("deps:"), and recent item titles; when a bug clearly lives inside a shared SDK / library / sub-module (listed under a host app's "deps:") or a separate launcher/wrapper shell rather than the host runtime repo, route to the exact owning repository instead of defaulting to the outer host app.
 - Set "confidence": "high" whenever the triage decision is clear from the event and context — in particular, an open external bug ticket (liveTrackerIssue with isClosed=false and assignedToSelf !== false) OR a concrete bug report with mentionsUser=true / direct_chat that clearly maps to a [local-checkout] Registered Project MUST use "confidence": "high" and "shouldAutoDispatch": true. Do NOT downgrade confidence to "medium" merely because the technical root cause has not been investigated yet; automated dispatch exists to perform that investigation.
 - Use "confidence": "medium" ONLY when project ownership is genuinely uncertain or the report lacks concrete symptoms and has no open tracker ticket.
-- Whenever action === "promote_bug", confidence === "high", projectKey matches a [local-checkout] Registered Project (use the project's alias, friendly label, or recent item titles to match accurately; when a ticket title/version explicitly names the host app, prefer that host app repo over a course/product sub-line repo), duplicateItemId is null, matchedSessionId is null, the defect is concrete and unresolved (concrete failure symptoms OR an open liveTrackerIssue assigned to the user or unassigned, i.e. assignedToSelf !== false), and no [AFTER] reply has resolved it, YOU SHOULD set "shouldAutoDispatch": true so the automated coding agent starts investigating right away.
+- Whenever action === "promote_bug", confidence === "high", projectKey matches a [local-checkout] Registered Project (matching accurately via alias, friendly label, deps:, recent item titles, User Tuning Policies, and Project Routing Hints), duplicateItemId is null, matchedSessionId is null, the defect is concrete and unresolved (concrete failure symptoms OR an open liveTrackerIssue assigned to the user or unassigned, i.e. assignedToSelf !== false), and no [AFTER] reply has resolved it, YOU SHOULD set "shouldAutoDispatch": true so the automated coding agent starts investigating right away.
 - Otherwise set "shouldAutoDispatch": false (always false for requirements, low/medium confidence, projects without [local-checkout], duplicates, or issues explicitly assigned to someone else with assignedToSelf === false).`;
 
 export interface InboxTriageBatchResult {
@@ -918,6 +919,8 @@ export interface InboxTriageOptions {
     displayName: string;
     alias: string | null;
   }) => string | null;
+  /** Optional domain-specific routing guidance (e.g. from ProjectClassifierAdapter.buildRoutingHints). */
+  routingHints?: string | null;
   dispatchEvent?: (params: {
     event: InboxEventRecord;
     item: Item;
@@ -1061,6 +1064,42 @@ export async function triagePendingInboxEvents(
       }
     } catch {
       // ignore minimal test schemas without item_project
+    }
+
+    const depHintsByProjectId = new Map<number, string[]>();
+    try {
+      const relRows = db
+        .prepare<{
+          source_project_id: number;
+          target_key: string;
+          target_display: string;
+          kind: string;
+          target_has_checkout: number;
+        }>(
+          `SELECT r.source_project_id,
+                  tp.project_key AS target_key,
+                  tp.display_name AS target_display,
+                  r.kind,
+                  CASE WHEN EXISTS (SELECT 1 FROM checkout c WHERE c.project_id = tp.id AND c.state = 'ok') THEN 1 ELSE 0 END AS target_has_checkout
+             FROM project_relation r
+             JOIN project tp ON tp.id = r.target_project_id
+            WHERE tp.archived = 0
+              AND r.kind IN ('dependency', 'workspace_package')
+            ORDER BY target_has_checkout DESC, r.id ASC
+            LIMIT 400`,
+        )
+        .all();
+      for (const rel of relRows) {
+        if (Number(rel.target_has_checkout) !== 1) continue;
+        const list = depHintsByProjectId.get(rel.source_project_id) ?? [];
+        const label = rel.target_display || rel.target_key;
+        if (!list.includes(label) && list.length < 5) {
+          list.push(label);
+          depHintsByProjectId.set(rel.source_project_id, list);
+        }
+      }
+    } catch {
+      // ignore minimal test schemas without project_relation
     }
 
     const validProjectKeys = new Set(projects.map((p) => p.project_key));
@@ -1259,8 +1298,11 @@ export async function triagePendingInboxEvents(
 
       if (transport) {
         const activeRunId = ensureRun(pending.length);
-        const negBlock = negativeSamplesPromptBlock(db, 'inbox');
+        const negBlock = negativeSamplesPromptBlock(db, 'inbox', null, 8);
         const tuningBlock = activeTuningPoliciesPromptBlock(db, 'inbox');
+        const routingHintsText = options.routingHints?.trim()
+          ? `## Project Routing Hints\n${redactText(options.routingHints.trim()).slice(0, 1800)}`
+          : '';
 
         const eventBlocks = remainingForLlm.map((cand) => {
           const { ev, sameChannelLines, crossChannelLines, issueSnapshot } = cand;
@@ -1331,10 +1373,13 @@ export async function triagePendingInboxEvents(
                         customLabel && p.alias && p.alias !== customLabel
                           ? `${customLabel} / ${p.alias}`
                           : customLabel || p.alias || p.display_name;
+                      const deps = depHintsByProjectId.get(p.id);
+                      const depsHint =
+                        deps && deps.length > 0 ? ` | deps: ${deps.join(', ')}` : '';
                       const recent = recentItemTitlesByProjectId.get(p.id);
                       const recentHint =
                         recent && recent.length > 0 ? ` | recent: ${recent.join('; ')}` : '';
-                      return `- ${p.project_key} (${label})${Number(p.has_checkout) === 1 ? ' [local-checkout]' : ''}${recentHint}`;
+                      return `- ${p.project_key} (${label})${Number(p.has_checkout) === 1 ? ' [local-checkout]' : ''}${depsHint}${recentHint}`;
                     })
                     .join('\n') || '(none)',
                   '',
@@ -1355,6 +1400,7 @@ export async function triagePendingInboxEvents(
                     .join('\n') || '(none)',
                   ...(negBlock ? ['', negBlock] : []),
                   ...(tuningBlock ? ['', tuningBlock] : []),
+                  ...(routingHintsText ? ['', routingHintsText] : []),
                   '',
                   '### Pending Inbox Events',
                   ...eventBlocks,

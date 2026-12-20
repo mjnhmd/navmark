@@ -581,6 +581,8 @@ export interface ProjectClassifierAdapter {
     displayName: string;
     alias: string | null;
   }): string | null;
+  /** Optional domain-specific multi-repo routing boundaries injected into inbox triage prompts. */
+  buildRoutingHints?(ctx: PluginContext): string;
   cleanAssistantSnippet?(rawSnippet: string): string;
 }
 

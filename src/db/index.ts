@@ -77,6 +77,55 @@ export function migrate(db: Db): void {
   if (current !== SCHEMA_VERSION) writeMeta(db, 'schema_version', String(SCHEMA_VERSION));
 
   retrofitTuningNoteCategories(db);
+  retrofitNegativeSampleSourceKinds(db);
+}
+
+function retrofitNegativeSampleSourceKinds(db: Db): void {
+  const row = db
+    .prepare<{ sql: string | null }>(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'negative_sample'",
+    )
+    .get();
+  if (!row?.sql || row.sql.includes("'wrong_repo_reroute'")) return;
+
+  db.pragma('foreign_keys = OFF');
+  try {
+    withTx(db, () => {
+      db.exec(`
+        CREATE TABLE negative_sample_v2 (
+          id                   INTEGER PRIMARY KEY,
+          module               TEXT NOT NULL CHECK (module IN ('inbox','board_lifecycle','board_workstream','experience','knowledge','agent_execution')),
+          project_key          TEXT,
+          source_kind          TEXT NOT NULL CHECK (source_kind IN ('step_undo','manual_status_rollback','manual_inbox_override','wrong_repo_reroute','manual_project_reassign','rule_retire','workstream_ungroup','session_rollback','review_block','topic_thumbs_down')),
+          source_ref           TEXT NOT NULL,
+          target_kind          TEXT NOT NULL,
+          target_id            TEXT NOT NULL,
+          ai_wrong_action      TEXT NOT NULL,
+          human_right_action   TEXT NOT NULL,
+          feature_signature    TEXT NOT NULL,
+          signal_digest        TEXT,
+          context_snapshot     TEXT NOT NULL DEFAULT '{}',
+          counter_example      TEXT NOT NULL,
+          user_tag             TEXT,
+          active               INTEGER NOT NULL DEFAULT 1,
+          hit_count            INTEGER NOT NULL DEFAULT 0,
+          consolidated_note_id INTEGER REFERENCES tuning_note(id) ON DELETE SET NULL,
+          created_at           TEXT NOT NULL,
+          updated_at           TEXT NOT NULL,
+          UNIQUE (source_kind, source_ref)
+        );
+        INSERT INTO negative_sample_v2 SELECT * FROM negative_sample;
+        DROP TABLE negative_sample;
+        ALTER TABLE negative_sample_v2 RENAME TO negative_sample;
+        CREATE INDEX IF NOT EXISTS negative_sample_lookup_idx
+          ON negative_sample(module, active, project_key, created_at DESC);
+        CREATE INDEX IF NOT EXISTS negative_sample_sig_idx
+          ON negative_sample(module, feature_signature) WHERE active = 1;
+      `);
+    });
+  } finally {
+    db.pragma('foreign_keys = ON');
+  }
 }
 
 function retrofitTuningNoteCategories(db: Db): void {

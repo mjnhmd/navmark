@@ -5,6 +5,7 @@ import { withTx } from '../db/index.js';
 import {
   buildLifecycleFeatureSignature,
   recordImplicitNegativeSample,
+  recordWrongRepoCorrection,
 } from './correctionLoop.js';
 import {
   ConflictError,
@@ -918,6 +919,111 @@ export function addProjectLink(
   reindexItem(db, item.id);
   syncFastProjectCache(db, project.projectKey);
   return loadProjects(db, item.id).find((link) => link.projectId === project.id)!;
+}
+
+export function reassignItemProject(
+  db: Db,
+  idOrPrefix: string,
+  input: {
+    fromProjectKey?: string | null;
+    toProjectKey: string;
+    note?: string;
+    reason?: string | null;
+    actor?: Actor;
+    recordCorrection?: boolean;
+  },
+): {
+  link: ItemProjectLink;
+  replacedProjectKey: string | null;
+  negativeSampleId: number | null;
+  consolidatedNoteId: number | null;
+} {
+  const item = getItem(db, idOrPrefix);
+  const target = requireProject(db, input.toProjectKey);
+  const currentLinks = loadProjects(db, item.id);
+  const actor = input.actor ?? 'human';
+  const now = nowIso();
+
+  let replacedLink: ItemProjectLink | null = null;
+  if (input.fromProjectKey?.trim()) {
+    const fromProj = resolveProject(db, input.fromProjectKey.trim());
+    if (fromProj && fromProj.id !== target.id) {
+      replacedLink = currentLinks.find((l) => l.projectId === fromProj.id) ?? null;
+    }
+  } else if (currentLinks.length === 1 && currentLinks[0]!.projectId !== target.id) {
+    replacedLink = currentLinks[0]!;
+  }
+
+  const prevKeys = currentLinks.map((l) => l.projectKey);
+  let negativeSampleId: number | null = null;
+  let consolidatedNoteId: number | null = null;
+
+  withTx(db, () => {
+    if (replacedLink) {
+      db.prepare('DELETE FROM item_project WHERE item_id = ? AND project_id = ?').run(
+        item.id,
+        replacedLink.projectId,
+      );
+    }
+    db.prepare(
+      `INSERT INTO item_project (item_id, project_id, note, delivery, created_at, updated_at)
+       VALUES (?, ?, ?, '[]', ?, ?)
+       ON CONFLICT(item_id, project_id) DO UPDATE SET
+         note = COALESCE(excluded.note, item_project.note),
+         updated_at = excluded.updated_at`,
+    ).run(item.id, target.id, input.note ?? null, now, now);
+
+    const nextKeys = loadProjects(db, item.id).map((l) => l.projectKey);
+    if (prevKeys.join(',') !== nextKeys.join(',')) {
+      const nextVersion = item.version + 1;
+      db.prepare('UPDATE item SET version = ?, updated_at = ? WHERE id = ?').run(
+        nextVersion,
+        now,
+        item.id,
+      );
+      logRevision(
+        db,
+        item.id,
+        nextVersion,
+        actor,
+        'project_reassign',
+        'projects',
+        prevKeys.join(', '),
+        nextKeys.join(', '),
+        now,
+      );
+    }
+
+    const shouldRecord =
+      replacedLink !== null &&
+      (input.recordCorrection === true || (input.recordCorrection !== false && actor === 'human'));
+    if (shouldRecord && replacedLink) {
+      const corr = recordWrongRepoCorrection(db, {
+        fromProjectKey: replacedLink.projectKey,
+        toProjectKey: target.projectKey,
+        sourceKind: actor === 'human' ? 'manual_project_reassign' : 'wrong_repo_reroute',
+        sourceRef: `reassign:${item.id}:${replacedLink.projectKey}->${target.projectKey}`,
+        itemId: item.id,
+        title: item.title,
+        reason: input.reason ?? `Reassigned ${item.id} from ${replacedLink.projectKey} to ${target.projectKey}`,
+        evidenceVerified: false,
+      });
+      negativeSampleId = corr.sample.id;
+      consolidatedNoteId = corr.consolidatedNoteId;
+    }
+  });
+
+  reindexItem(db, item.id);
+  if (replacedLink) syncFastProjectCache(db, replacedLink.projectKey);
+  syncFastProjectCache(db, target.projectKey);
+
+  const link = loadProjects(db, item.id).find((l) => l.projectId === target.id)!;
+  return {
+    link,
+    replacedProjectKey: replacedLink?.projectKey ?? null,
+    negativeSampleId,
+    consolidatedNoteId,
+  };
 }
 
 export function setDelivery(

@@ -68,6 +68,7 @@ export {
   type EditStagePayload,
   type ForensicStagePayload,
   type ReviewStagePayload,
+  type WrongRepositoryReport,
 } from './schemas.js';
 
 export {

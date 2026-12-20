@@ -189,7 +189,9 @@ export function computeEvolutionScorecard(
       db
         .prepare<{ n: number }>(
           `SELECT COUNT(*) AS n FROM negative_sample
-            WHERE module = 'inbox' AND source_kind = 'manual_inbox_override' AND created_at >= ?`,
+            WHERE module = 'inbox'
+              AND source_kind IN ('manual_inbox_override', 'wrong_repo_reroute', 'manual_project_reassign')
+              AND created_at >= ?`,
         )
         .get(since)?.n ?? 0,
     );

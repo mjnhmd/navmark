@@ -13,7 +13,7 @@
 
 import { execFile, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 import type { Db } from '../db/index.js';
 import {
@@ -29,9 +29,13 @@ import {
   recordAutomationStep,
   startAutomationRun,
 } from '../domain/automationAudit.js';
-import { recordImplicitNegativeSample } from '../domain/correctionLoop.js';
+import {
+  recordImplicitNegativeSample,
+  recordWrongRepoCorrection,
+} from '../domain/correctionLoop.js';
 import { NotFoundError, ValidationError } from '../domain/errors.js';
-import { getItem } from '../domain/items.js';
+import { pickCheckout } from '../domain/itemContext.js';
+import { getItem, reassignItemProject } from '../domain/items.js';
 import {
   getInboxEvent,
   promoteInboxEventToItem,
@@ -39,7 +43,7 @@ import {
 } from '../domain/inbox.js';
 import { nowIso } from '../domain/ids.js';
 import { redactText } from '../domain/projectKey.js';
-import { formatTrustedCommandLine } from '../domain/projects.js';
+import { formatTrustedCommandLine, resolveProject } from '../domain/projects.js';
 import { recordRuleInjections } from '../domain/ruleAttribution.js';
 import {
   buildRunContextTree,
@@ -93,6 +97,7 @@ import {
   type EditStagePayload,
   type ForensicStagePayload,
   type ReviewStagePayload,
+  type WrongRepositoryReport,
 } from './schemas.js';
 import {
   acquireExecutionWorkspace,
@@ -153,6 +158,10 @@ export interface RunAgentPipelineOptions {
   env?: Record<string, string | undefined>;
   extraSecretsForTripwire?: readonly string[];
   triggerEvolution?: boolean;
+  /** Automatically reassign & re-dispatch once if the agent proves this task belongs to another registered local repo. Default: true. */
+  allowAutoReroute?: boolean;
+  /** Internal recursion guard preventing multi-hop reroute loops (hard cap: 1). */
+  rerouteDepth?: number;
   abortSignal?: AbortSignal;
   onWorkspaceAcquired?: (workspace: AcquiredExecutionWorkspace) => void;
   onStreamEvent?: (ev: PipelineStreamNotification) => void;
@@ -161,7 +170,14 @@ export interface RunAgentPipelineOptions {
 
 export interface PipelineRunResult {
   runId: string;
-  status: 'succeeded' | 'readonly_completed' | 'verify_failed' | 'review_blocked' | 'circuit_broken';
+  status:
+    | 'succeeded'
+    | 'readonly_completed'
+    | 'verify_failed'
+    | 'review_blocked'
+    | 'wrong_repo'
+    | 'rerouted'
+    | 'circuit_broken';
   sessionId: string | null;
   forensicSessionId: string | null;
   reviewSessionId: string | null;
@@ -180,6 +196,13 @@ export interface PipelineRunResult {
   commitSha: string | null;
   committedFiles: string[];
   harvest: SessionHarvest | null;
+  wrongRepository?: WrongRepositoryReport | null;
+  reroutedTo?: {
+    projectKey: string;
+    sessionId: string | null;
+    status: PipelineRunResult['status'];
+    runId: string;
+  } | null;
 }
 
 function writeReadOnlyArtifact(rootDir: string, relPath: string, content: string): string {
@@ -391,6 +414,7 @@ function buildStagePrompt(params: {
         ? '- Task details and untrusted ticket/chat reports are inlined below; inspect relevant source files and git history inside your workspace without needing to read outside the workspace unless extra context files (`TOPICS.md` / `RULES_INDEX.md`) are required.'
         : '- Inspect relevant source files, git history, and `TASK.md` / `RULES_INDEX.md` in the context bundle.',
       '- Do NOT modify any repository files.',
+      '- Repository ownership check: if codebase inspection proves this task belongs to a DIFFERENT repository (not the current workspace), set `wrongRepository.detected = true` with the exact `suggestedProjectKey` (choose from Related Registered Local Repositories below if listed) and concrete module/file evidence in `reason`. Otherwise set `wrongRepository.detected = false`.',
       '- Return your structured JSON diagnosis matching the required output schema.',
     );
   } else if (params.stage === 'edit') {
@@ -399,6 +423,7 @@ function buildStagePrompt(params: {
       hasInline
         ? '- Task details and untrusted ticket/chat reports are inlined below; start directly in your workspace and apply minimal, targeted code changes to satisfy the task (no need to read `TASK.md` or `untrusted/*` outside the workspace unless truncated).'
         : '- Apply minimal, targeted code changes inside the workspace to satisfy `TASK.md`.',
+      '- Repository ownership check: if codebase inspection proves the target code lives in a DIFFERENT repository (not this workspace), STOP without making fake or unrelated edits, leave `touchedFiles: []`, and set `wrongRepository: { detected: true, suggestedProjectKey: "<exact project_key from Related Registered Local Repositories if listed, or null>", reason: "<concrete module/file evidence>" }`. Otherwise set `wrongRepository.detected = false`.',
       '- Open any matching `rules/RULE-<id>.md` referenced in `RULES_INDEX.md` before editing guarded modules, and list opened IDs in `openedRuleIds`.',
       '- Do NOT run `git commit` or `git push`; NavMark Host runs trusted verification checks and commits clean changes automatically.',
       ...(params.hostManagesReview
@@ -438,6 +463,57 @@ function buildStagePrompt(params: {
     sections.push('', params.extraDirective.trim());
   }
   return sections.join('\n');
+}
+
+const MAX_WRONG_REPO_REROUTES = 1;
+
+function resolveSuggestedTargetProject(
+  db: Db,
+  rawSuggestion: string | null | undefined,
+  currentProjectKey: string,
+): { projectKey: string; repoRoot: string | null } | null {
+  const cleaned = (rawSuggestion ?? '')
+    .trim()
+    .replace(/^[`'"(\[]+|[`'")\]]+$/g, '')
+    .trim();
+  if (!cleaned) return null;
+
+  let project = resolveProject(db, cleaned);
+  if (!project) {
+    // Also support matching a registered local checkout path or directory basename (e.g. `XbkStudy`)
+    const lower = cleaned.toLowerCase();
+    try {
+      const checkouts = db
+        .prepare<{ project_id: number; project_key: string; path: string }>(
+          `SELECT p.id AS project_id, p.project_key, COALESCE(c.local_path, c.path) AS path
+             FROM checkout c
+             JOIN project p ON p.id = c.project_id
+            WHERE p.archived = 0
+              AND c.state = 'ok'
+              AND c.path NOT LIKE 'navmark-device://%'`,
+        )
+        .all();
+      const matchedProjectKeys = new Set<string>();
+      for (const co of checkouts) {
+        if (co.path.toLowerCase() === lower || basename(co.path).toLowerCase() === lower) {
+          matchedProjectKeys.add(co.project_key);
+        }
+      }
+      if (matchedProjectKeys.size === 1) {
+        const onlyKey = [...matchedProjectKeys][0]!;
+        project = resolveProject(db, onlyKey);
+      }
+    } catch {
+      // ignore minimal DB test schemas
+    }
+  }
+  if (!project || project.archived || project.projectKey === currentProjectKey) {
+    return null;
+  }
+
+  const co = pickCheckout(db, project.id);
+  const repoRoot = co && !co.deviceId && existsSync(co.path) ? co.path : null;
+  return { projectKey: project.projectKey, repoRoot };
 }
 
 export async function runAgentPipeline(
@@ -609,6 +685,267 @@ export async function runAgentPipeline(
     let reviewFindings: ReviewFindingEntry[] = [];
     let verifyRetriesUsed = 0;
     let reworkRoundsUsed = 0;
+    let editWrongRepo: WrongRepositoryReport | null = null;
+
+    const handleWrongRepositoryExit = async (params: {
+      report: WrongRepositoryReport;
+      sessionId: string;
+      fromStage: 'forensic' | 'edit';
+      preRunmark?: BuiltRunContextTree['preRunmark'];
+    }): Promise<PipelineRunResult> => {
+      const resolvedTarget = resolveSuggestedTargetProject(
+        db,
+        params.report.suggestedProjectKey,
+        options.projectKey,
+      );
+      const effectiveReport: WrongRepositoryReport = {
+        detected: true,
+        suggestedProjectKey: resolvedTarget?.projectKey ?? params.report.suggestedProjectKey,
+        reason:
+          params.report.reason ||
+          editSummary ||
+          forensicBrief?.hypothesis ||
+          `Task does not belong to ${options.projectKey}`,
+      };
+
+      const evidenceVerified = Boolean(
+        resolvedTarget && effectiveReport.reason.trim().length >= 12,
+      );
+      detours.push({
+        kind: 'wrong_hypothesis',
+        detail: `Wrong repository (${options.projectKey}${resolvedTarget ? ` -> ${resolvedTarget.projectKey}` : ''}): ${effectiveReport.reason.slice(0, 220)}`,
+      });
+
+      let correctionSampleId: number | null = null;
+      let consolidatedNoteId: number | null = null;
+      try {
+        const corr = recordWrongRepoCorrection(db, {
+          fromProjectKey: options.projectKey,
+          toProjectKey: resolvedTarget?.projectKey ?? null,
+          sourceKind: 'wrong_repo_reroute',
+          sourceRef: `reroute:${params.sessionId || runId}`,
+          itemId: item?.id ?? null,
+          inboxEventId: options.inboxEventId ?? null,
+          title: item?.title ?? runTitle,
+          reason: effectiveReport.reason,
+          evidenceVerified,
+        });
+        correctionSampleId = corr.sample.id;
+        consolidatedNoteId = corr.consolidatedNoteId;
+      } catch {
+        // never fail pipeline recovery on correction loop logging
+      }
+
+      if (params.fromStage === 'forensic' && !mainSessionId) {
+        mainSessionId = params.sessionId;
+      }
+      const settledSid = mainSessionId ?? params.sessionId;
+      upsertAgentSession(db, {
+        sessionId: settledSid,
+        sessionRole: 'main',
+        runtimePlugin: runtime.id,
+        origin,
+        projectKey: options.projectKey,
+        cwd: workspace.repoRoot,
+        worktreePath: workspace.worktreePath,
+        branch: workspace.branch,
+        itemId: item?.id ?? null,
+        inboxEventRef: effectiveInboxEventRef,
+        title: runTitle,
+        status: 'wrong_repo',
+        model: options.model ?? null,
+        settled: true,
+        turnCount: turnCounter,
+        lastAssistantMessage: effectiveReport.reason,
+        preRunmark: params.preRunmark ?? runCtx.preRunmark,
+        runContextDir: runCtx.runContextDir,
+      });
+
+      if (workspace.managedWorktree) {
+        db.prepare(
+          `UPDATE managed_worktree SET status = 'ready_cleanup', updated_at = ? WHERE id = ?`,
+        ).run(nowIso(), workspace.managedWorktree.id);
+      }
+
+      const harvest = await ingestSettledSessionTree(
+        db,
+        {
+          runtimePlugin: runtime.id,
+          mainSessionId: settledSid,
+          childSessionIds,
+          forensicSessionId,
+          forensicBrief,
+          commandsRan,
+          detours,
+          onDemandReadRuleIds: [...openedRuleIds],
+          turnUsages,
+          harvestSource: 'structured_schema',
+        },
+        {
+          injectedTopicIds: runCtx.injectedTopicIds,
+          triggerEvolution: false,
+          runId,
+        },
+      );
+
+      const totalRuntimeTokens = turnUsages.reduce((acc, u) => acc + (u.totalTokens ?? 0), 0);
+      recordAutomationStep(db, {
+        runId,
+        stage: 'guard',
+        module: 'agent_execution',
+        action: 'wrong_repo_detected',
+        targetKind: item ? 'item' : 'agent_session',
+        targetId: item?.id ?? settledSid,
+        title: `Wrong repository detected on ${item?.id ?? options.projectKey} (${options.projectKey}${resolvedTarget ? ` -> ${resolvedTarget.projectKey}` : ''})`,
+        reason: effectiveReport.reason.slice(0, 300),
+        outputJson: {
+          sessionId: settledSid,
+          fromProjectKey: options.projectKey,
+          suggestedProjectKey: effectiveReport.suggestedProjectKey,
+          resolvedProjectKey: resolvedTarget?.projectKey ?? null,
+          hasTargetCheckout: Boolean(resolvedTarget?.repoRoot),
+          negativeSampleId: correctionSampleId,
+          consolidatedNoteId,
+          fromStage: params.fromStage,
+        },
+        model: options.model ?? runtime.id,
+        totalTokens: totalRuntimeTokens,
+        status: 'warning',
+      });
+
+      const rerouteDepth = options.rerouteDepth ?? 0;
+      const allowAutoReroute = options.allowAutoReroute ?? true;
+      if (allowAutoReroute && rerouteDepth < MAX_WRONG_REPO_REROUTES && resolvedTarget?.repoRoot) {
+        if (item) {
+          try {
+            reassignItemProject(db, item.id, {
+              fromProjectKey: options.projectKey,
+              toProjectKey: resolvedTarget.projectKey,
+              actor: 'ai',
+              reason: effectiveReport.reason,
+              recordCorrection: false,
+            });
+          } catch {
+            // proceed with reroute even if item link update encounters an edge case
+          }
+        }
+
+        recordAutomationStep(db, {
+          runId,
+          stage: 'dispatch',
+          module: 'agent_execution',
+          action: 'wrong_repo_auto_reroute',
+          targetKind: item ? 'item' : 'agent_session',
+          targetId: item?.id ?? settledSid,
+          title: `Auto-rerouting ${item?.id ?? runTitle.slice(0, 48)} from ${options.projectKey} to ${resolvedTarget.projectKey}`,
+          reason: effectiveReport.reason.slice(0, 260),
+          outputJson: {
+            previousSessionId: settledSid,
+            fromProjectKey: options.projectKey,
+            toProjectKey: resolvedTarget.projectKey,
+            toRepoRoot: resolvedTarget.repoRoot,
+            negativeSampleId: correctionSampleId,
+            consolidatedNoteId,
+          },
+          status: 'ok',
+        });
+
+        finishAutomationRun(db, runId, {
+          status: 'succeeded',
+          dispatchedCount: 1,
+          totalTokens: totalRuntimeTokens,
+          summary: `Wrong repository (${options.projectKey}); auto-rerouted to ${resolvedTarget.projectKey}`,
+        });
+
+        const reroutedResult = await runAgentPipeline(db, {
+          ...options,
+          projectKey: resolvedTarget.projectKey,
+          repoRoot: resolvedTarget.repoRoot,
+          baseBranch: null,
+          rerouteDepth: rerouteDepth + 1,
+          allowAutoReroute: false,
+        });
+
+        if (options.inboxEventId && reroutedResult.sessionId) {
+          try {
+            updateInboxEventStatus(db, options.inboxEventId, {
+              handlingStatus: 'processed',
+              handlingSource: origin === 'navmark_auto' ? 'ai' : 'human',
+              handlingReason: `Auto-rerouted from ${options.projectKey} to ${resolvedTarget.projectKey} (${reroutedResult.sessionId})`,
+              ...(item ? { linkedItemId: item.id } : {}),
+              dispatchedSessionId: reroutedResult.sessionId,
+            });
+          } catch {
+            // ignore if inboxEventId was an external ref rather than local event id
+          }
+        }
+
+        return {
+          runId,
+          status: 'rerouted',
+          sessionId: reroutedResult.sessionId ?? settledSid,
+          forensicSessionId,
+          reviewSessionId: reroutedResult.reviewSessionId,
+          archivedChildSessionIds: [
+            ...archivedChildSessionIds,
+            ...reroutedResult.archivedChildSessionIds,
+          ],
+          workspace: reroutedResult.workspace ?? workspace,
+          runContextDir: reroutedResult.runContextDir ?? runCtx.runContextDir,
+          forensicBrief: reroutedResult.forensicBrief ?? forensicBrief,
+          editSummary: reroutedResult.editSummary ?? effectiveReport.reason,
+          initialReviewVerdict: reroutedResult.initialReviewVerdict,
+          finalReviewVerdict: reroutedResult.finalReviewVerdict,
+          reviewFindings: reroutedResult.reviewFindings,
+          commandsRan: [...commandsRan, ...reroutedResult.commandsRan],
+          allVerifyPassed: reroutedResult.allVerifyPassed,
+          reworkRoundsUsed: reroutedResult.reworkRoundsUsed,
+          verifyRetriesUsed: reroutedResult.verifyRetriesUsed,
+          commitSha: reroutedResult.commitSha,
+          committedFiles: reroutedResult.committedFiles,
+          harvest: reroutedResult.harvest ?? harvest,
+          wrongRepository: effectiveReport,
+          reroutedTo: {
+            projectKey: resolvedTarget.projectKey,
+            sessionId: reroutedResult.sessionId,
+            status: reroutedResult.status,
+            runId: reroutedResult.runId,
+          },
+        };
+      }
+
+      finishAutomationRun(db, runId, {
+        status: 'partial',
+        dispatchedCount: 1,
+        totalTokens: totalRuntimeTokens,
+        summary: `Wrong repository (${options.projectKey})${effectiveReport.suggestedProjectKey ? ` -> suggested ${effectiveReport.suggestedProjectKey} (not auto-rerouted)` : ''}`,
+      });
+
+      return {
+        runId,
+        status: 'wrong_repo',
+        sessionId: settledSid,
+        forensicSessionId,
+        reviewSessionId: null,
+        archivedChildSessionIds,
+        workspace,
+        runContextDir: runCtx.runContextDir,
+        forensicBrief,
+        editSummary: effectiveReport.reason,
+        initialReviewVerdict: null,
+        finalReviewVerdict: null,
+        reviewFindings: [],
+        commandsRan,
+        allVerifyPassed: false,
+        reworkRoundsUsed: 0,
+        verifyRetriesUsed: 0,
+        commitSha: null,
+        committedFiles: [],
+        harvest,
+        wrongRepository: effectiveReport,
+        reroutedTo: null,
+      };
+    };
 
     const maybeArchiveChildSession = async (
       targetRuntime: AgentRuntimePlugin,
@@ -816,6 +1153,15 @@ export async function runAgentPipeline(
         };
       }
 
+      if (parsedForensic?.wrongRepository?.detected) {
+        await maybeArchiveChildSession(runtime, effectivePluginId, runtimeCtx, forensicSessionId);
+        return handleWrongRepositoryExit({
+          report: parsedForensic.wrongRepository,
+          sessionId: forensicSessionId,
+          fromStage: 'forensic',
+        });
+      }
+
       if (workspace.downgradedReadOnly) {
         // Read-only downgraded run ends cleanly after forensic diagnosis
         mainSessionId = forensicRes.externalSessionId;
@@ -963,6 +1309,9 @@ export async function runAgentPipeline(
         editSummary = parsed.summary;
         for (const rid of parsed.openedRuleIds) openedRuleIds.add(rid);
         detours.push(...editDetoursToTrajectory(parsed.detours));
+        if (parsed.wrongRepository?.detected) {
+          editWrongRepo = parsed.wrongRepository;
+        }
       } else if (rawText.trim()) {
         editSummary = rawText.trim().slice(0, 400);
       }
@@ -1041,6 +1390,18 @@ export async function runAgentPipeline(
         inlineRules: runCtx.inlineRules.map((e) => e.rule),
         cueScores,
       });
+    }
+
+    if (editWrongRepo) {
+      const preCheckDiff = getCleanWorkspaceDiff(db, mainSessionId, { securityPolicy });
+      if (preCheckDiff.changedFiles.length === 0) {
+        return handleWrongRepositoryExit({
+          report: editWrongRepo,
+          sessionId: mainSessionId,
+          fromStage: 'edit',
+          preRunmark: effectivePreRunmark,
+        });
+      }
     }
 
     // Invalidate any pre-existing `passed` checks whose code_fingerprint drifted after edit

@@ -431,6 +431,72 @@ export async function buildRunContextTree(
       ...untrustedInlineParts,
     );
   }
+
+  // Provide compact registered sibling / dependency repo keys so agents can report exact
+  // `wrongRepository.suggestedProjectKey` if codebase inspection shows this task belongs elsewhere.
+  if (projectKey) {
+    try {
+      const currentProj = db
+        .prepare<{ id: number }>('SELECT id FROM project WHERE project_key = ?')
+        .get(projectKey);
+      const relatedLines: string[] = [];
+      const seenKeys = new Set<string>([projectKey]);
+      if (currentProj) {
+        const linked = db
+          .prepare<{
+            project_key: string;
+            alias: string | null;
+            display_name: string;
+            rel_note: string;
+          }>(
+            `SELECT p.project_key, p.alias, p.display_name,
+                    CASE WHEN r.source_project_id = ? THEN r.kind ELSE 'parent_' || r.kind END AS rel_note
+               FROM project_relation r
+               JOIN project p ON p.id = CASE WHEN r.source_project_id = ? THEN r.target_project_id ELSE r.source_project_id END
+              WHERE (r.source_project_id = ? OR r.target_project_id = ?)
+                AND p.archived = 0
+                AND EXISTS (SELECT 1 FROM checkout c WHERE c.project_id = p.id AND c.state = 'ok')
+              LIMIT 8`,
+          )
+          .all(currentProj.id, currentProj.id, currentProj.id, currentProj.id);
+        for (const r of linked) {
+          if (seenKeys.has(r.project_key)) continue;
+          seenKeys.add(r.project_key);
+          const label = safe(r.alias || r.display_name).slice(0, 64);
+          relatedLines.push(`- \`${r.project_key}\` (${label}) [${r.rel_note}]`);
+        }
+      }
+      if (relatedLines.length < 10) {
+        const others = db
+          .prepare<{ project_key: string; alias: string | null; display_name: string }>(
+            `SELECT p.project_key, p.alias, p.display_name
+               FROM project p
+              WHERE p.archived = 0
+                AND p.project_key <> ?
+                AND EXISTS (SELECT 1 FROM checkout c WHERE c.project_id = p.id AND c.state = 'ok')
+              ORDER BY p.pinned DESC, p.updated_at DESC
+              LIMIT 12`,
+          )
+          .all(projectKey);
+        for (const o of others) {
+          if (seenKeys.has(o.project_key)) continue;
+          seenKeys.add(o.project_key);
+          const label = safe(o.alias || o.display_name).slice(0, 64);
+          relatedLines.push(`- \`${o.project_key}\` (${label})`);
+          if (relatedLines.length >= 10) break;
+        }
+      }
+      if (relatedLines.length > 0) {
+        inlineSections.push(
+          '## Related Registered Local Repositories (For Wrong-Repo Detection Only)',
+          '',
+          ...relatedLines,
+        );
+      }
+    } catch {
+      // ignore minimal test schemas without project_relation / checkout
+    }
+  }
   const inlineContextBlock = inlineSections.join('\n').trim();
 
   // 6. MISSION.md (bounded <= MISSION_MAX_CHARS)

@@ -107,6 +107,7 @@ import {
   createItem,
   getItemDetail,
   listItems,
+  reassignItemProject,
   setDelivery,
   updateItem,
   type UpdateItemInput,
@@ -1589,8 +1590,22 @@ export function createApiRoutes(db: Db): Hono {
 
   api.post('/items/:id/projects', async (c) => {
     const body = await readJson(c);
-    const link = addProjectLink(db, decodeURIComponent(c.req.param('id')), {
-      projectKey: requiredString(body, 'projectKey'),
+    const id = decodeURIComponent(c.req.param('id'));
+    const projectKey = requiredString(body, 'projectKey');
+    const replaceProjectKey = optionalString(body, 'replaceProjectKey');
+    if (replaceProjectKey) {
+      const res = reassignItemProject(db, id, {
+        fromProjectKey: replaceProjectKey,
+        toProjectKey: projectKey,
+        note: optionalString(body, 'note') ?? undefined,
+        reason: optionalString(body, 'reason') ?? undefined,
+        actor: 'human',
+        recordCorrection: true,
+      });
+      return c.json(res, 200);
+    }
+    const link = addProjectLink(db, id, {
+      projectKey,
       note: optionalString(body, 'note') ?? undefined,
       delivery: parseDelivery(body) ?? [],
     });

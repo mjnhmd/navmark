@@ -13,8 +13,15 @@ import type {
   TrajectoryDetour,
 } from '../shared/types.js';
 
+export interface WrongRepositoryReport {
+  detected: boolean;
+  suggestedProjectKey: string | null;
+  reason: string;
+}
+
 export interface ForensicStagePayload extends ForensicBriefPayload {
   openedRuleIds: number[];
+  wrongRepository?: WrongRepositoryReport;
 }
 
 export interface EditStagePayload {
@@ -27,6 +34,7 @@ export interface EditStagePayload {
     file: string;
     detail: string;
   }>;
+  wrongRepository?: WrongRepositoryReport;
 }
 
 export interface ReviewStagePayload {
@@ -40,10 +48,40 @@ export interface ReviewStagePayload {
   openedRuleIds: number[];
 }
 
+const WRONG_REPOSITORY_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['detected', 'suggestedProjectKey', 'reason'],
+  properties: {
+    detected: {
+      type: 'boolean',
+      description:
+        'True ONLY when codebase verification proves the task belongs to a different repository than the current workspace.',
+    },
+    suggestedProjectKey: {
+      type: ['string', 'null'],
+      description:
+        'Exact project_key (or repository name) of the true owning repository if known, otherwise null.',
+    },
+    reason: {
+      type: 'string',
+      description:
+        'Concrete file/module/architecture evidence explaining why the current repo does not own this task (empty string when detected=false).',
+    },
+  },
+};
+
 export const FORENSIC_STAGE_SCHEMA: Record<string, unknown> = {
   type: 'object',
   additionalProperties: false,
-  required: ['hypothesis', 'keyEvidence', 'suspectFiles', 'logSources', 'openedRuleIds'],
+  required: [
+    'hypothesis',
+    'keyEvidence',
+    'suspectFiles',
+    'logSources',
+    'openedRuleIds',
+    'wrongRepository',
+  ],
   properties: {
     hypothesis: {
       type: 'string',
@@ -69,13 +107,21 @@ export const FORENSIC_STAGE_SCHEMA: Record<string, unknown> = {
       items: { type: 'integer' },
       description: 'Numeric IDs of any rules/RULE-<id>.md files opened during investigation.',
     },
+    wrongRepository: WRONG_REPOSITORY_SCHEMA,
   },
 };
 
 export const EDIT_STAGE_SCHEMA: Record<string, unknown> = {
   type: 'object',
   additionalProperties: false,
-  required: ['summary', 'rootCauseMechanism', 'touchedFiles', 'openedRuleIds', 'detours'],
+  required: [
+    'summary',
+    'rootCauseMechanism',
+    'touchedFiles',
+    'openedRuleIds',
+    'detours',
+    'wrongRepository',
+  ],
   properties: {
     summary: {
       type: 'string',
@@ -116,6 +162,7 @@ export const EDIT_STAGE_SCHEMA: Record<string, unknown> = {
         },
       },
     },
+    wrongRepository: WRONG_REPOSITORY_SCHEMA,
   },
 };
 
@@ -211,6 +258,17 @@ export function tryParseJsonObject(raw: unknown): Record<string, unknown> | null
   return null;
 }
 
+function parseWrongRepository(raw: unknown): WrongRepositoryReport | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const detected = rec.detected === true;
+  const rawKey = typeof rec.suggestedProjectKey === 'string' ? rec.suggestedProjectKey.trim() : '';
+  const suggestedProjectKey =
+    rawKey && rawKey.toLowerCase() !== 'null' && rawKey.toLowerCase() !== 'none' ? rawKey : null;
+  const reason = typeof rec.reason === 'string' ? rec.reason.trim().slice(0, 400) : '';
+  return { detected, suggestedProjectKey, reason };
+}
+
 export function validateForensicPayload(
   candidate: unknown,
   fallbackRawText = '',
@@ -218,13 +276,15 @@ export function validateForensicPayload(
   const obj = tryParseJsonObject(candidate) ?? tryParseJsonObject(fallbackRawText);
   if (!obj) return null;
   const hypothesis = typeof obj.hypothesis === 'string' ? obj.hypothesis.trim() : '';
-  if (!hypothesis) return null;
+  const wrongRepository = parseWrongRepository(obj.wrongRepository);
+  if (!hypothesis && !wrongRepository?.detected) return null;
   return {
-    hypothesis,
+    hypothesis: hypothesis || wrongRepository?.reason || 'Detected wrong repository',
     keyEvidence: toStringArray(obj.keyEvidence, 16),
     suspectFiles: toStringArray(obj.suspectFiles, 20),
     logSources: toStringArray(obj.logSources, 12),
     openedRuleIds: toIntArray(obj.openedRuleIds, 24),
+    ...(wrongRepository ? { wrongRepository } : {}),
   };
 }
 
@@ -235,7 +295,8 @@ export function validateEditPayload(
   const obj = tryParseJsonObject(candidate) ?? tryParseJsonObject(fallbackRawText);
   if (!obj) return null;
   const summary = typeof obj.summary === 'string' ? obj.summary.trim() : '';
-  if (!summary && !Array.isArray(obj.touchedFiles)) return null;
+  const wrongRepository = parseWrongRepository(obj.wrongRepository);
+  if (!summary && !Array.isArray(obj.touchedFiles) && !wrongRepository?.detected) return null;
 
   const detours: EditStagePayload['detours'] = [];
   if (Array.isArray(obj.detours)) {
@@ -255,12 +316,13 @@ export function validateEditPayload(
   }
 
   return {
-    summary: summary || 'Completed stage edits',
+    summary: summary || (wrongRepository?.detected ? wrongRepository.reason || 'Detected wrong repository' : 'Completed stage edits'),
     rootCauseMechanism:
       typeof obj.rootCauseMechanism === 'string' ? obj.rootCauseMechanism.trim() : '',
     touchedFiles: toStringArray(obj.touchedFiles, 50),
     openedRuleIds: toIntArray(obj.openedRuleIds, 24),
     detours,
+    ...(wrongRepository ? { wrongRepository } : {}),
   };
 }
 
