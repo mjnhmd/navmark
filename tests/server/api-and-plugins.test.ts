@@ -648,6 +648,101 @@ describe('src/server HTTP API, plugin boundary fault-isolation & SPA serving', (
     expect(getInboxEvent(db!, ambigRow!.id)?.handlingStatus).toBe('pending');
   });
 
+  it('passes mentionsUser/[MENTIONS_USER] to triage LLM and auto-dispatches unassigned open tracker bugs', async () => {
+    const repoDir = join(navHome, 'repo-unassigned');
+    mkdirSync(repoDir, { recursive: true });
+    const project = addProjectByRemote(db!, 'https://github.com/acme/desktop-app.git');
+    const nowIso = new Date().toISOString();
+    db!
+      .prepare(
+        `INSERT INTO checkout (project_id, path, kind, default_branch, state, created_at, updated_at)
+         VALUES (?, ?, 'clone', 'main', 'ok', ?, ?)`,
+      )
+      .run(project.id, repoDir, nowIso, nowIso);
+
+    const baseTs = Date.now() - 30_000;
+    ingestInboxBatch(db!, 'chat-plugin', {
+      events: [
+        {
+          externalEventId: 'ev-unassigned-atme',
+          channelId: 'group-1',
+          channelType: 'group_chat',
+          channelName: 'support-group',
+          sender: 'qa-bot',
+          title: 'Desktop client crashes during live session',
+          kind: 'bug',
+          trackerKey: 'ACME-301',
+          firstTsMs: baseTs,
+          lastTsMs: baseTs,
+          inputFingerprint: 'fp-unassigned-301',
+          payload: {
+            messages: [
+              {
+                msg_id: 'm-301',
+                sender: 'qa-bot',
+                ts_ms: baseTs,
+                content: 'ACME-301 Desktop client crashes frequently @OwnerHandle please check',
+                at_me: true,
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    const seenPrompts: string[] = [];
+    const dispatchedItems: string[] = [];
+
+    const res = await triagePendingInboxEvents(db!, {
+      triggerSource: 'poll',
+      autoDispatch: true,
+      autoDispatchCutoverMs: baseTs - 1_000,
+      issueLookup: async () => ({
+        trackerId: 'acme',
+        key: 'ACME-301',
+        url: null,
+        title: 'Desktop client crashes frequently',
+        status: 'Open',
+        isClosed: false,
+        assignee: null,
+        assignedToSelf: null,
+      }),
+      dispatchEvent: async ({ item, projectKey }) => {
+        dispatchedItems.push(`${item.id}:${projectKey}`);
+        return { sessionId: 'ext-sess-301' };
+      },
+      transport: async (req) => {
+        const userMsg = req.messages.find((m) => m.role === 'user')?.content ?? '';
+        seenPrompts.push(userMsg);
+        const block = userMsg.split('#### Event ').slice(1)[0] ?? '';
+        const eventId = block.split('\n')[0]?.trim() ?? '';
+        return {
+          text: JSON.stringify({
+            decisions: [
+              {
+                eventId,
+                action: 'promote_bug',
+                confidence: 'high',
+                projectKey: project.projectKey,
+                shouldAutoDispatch: true,
+                reason: 'Unassigned open bug explicitly mentioning user',
+              },
+            ],
+          }),
+          model: 'test-brain',
+        };
+      },
+    });
+
+    expect(seenPrompts).toHaveLength(1);
+    expect(seenPrompts[0]).toContain('mentionsUser=true');
+    expect(seenPrompts[0]).toContain('[MENTIONS_USER]');
+    expect(seenPrompts[0]).toContain('"assignedToSelf":null');
+    expect(res.promoted).toHaveLength(1);
+    expect(res.dispatched).toBe(1);
+    expect(dispatchedItems).toEqual([`${res.promoted[0]!.id}:${project.projectKey}`]);
+  });
+
   it('preserves plugin options on setup, scopes external sessions to projectRoots, stops live runtime sessions, catches 2h status rollbacks, and launches plugin targets', async () => {
     const workRoot = join(navHome, 'work-projects');
     const repoDir = join(workRoot, 'core-app');

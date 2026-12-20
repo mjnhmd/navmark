@@ -728,6 +728,16 @@ function extractTopicTokensForSignals(text: string): Set<string> {
   return tokens;
 }
 
+function eventMentionsUser(ev: InboxEventRecord): boolean {
+  if (ev.payload.at_me === true || ev.payload.atMe === true || ev.payload.mentionsUser === true) {
+    return true;
+  }
+  const rawMsgs = Array.isArray(ev.payload.messages)
+    ? (ev.payload.messages as Array<Record<string, unknown>>)
+    : [];
+  return rawMsgs.some((m) => m.at_me === true || m.atMe === true || m.mentionsUser === true);
+}
+
 function extractEventMessagesText(ev: InboxEventRecord): string {
   const rawMsgs = Array.isArray(ev.payload.messages)
     ? (ev.payload.messages as Array<Record<string, unknown>>)
@@ -744,8 +754,10 @@ function extractEventMessagesText(ev: InboxEventRecord): string {
               ? m.tsMs
               : ev.lastTsMs;
         const selfTag = m.is_me === true || m.isSelf === true ? '[SELF] ' : '';
+        const mentionTag =
+          m.at_me === true || m.atMe === true || m.mentionsUser === true ? '[MENTIONS_USER] ' : '';
         const text = String(m.content ?? m.markdownText ?? m.text ?? '').trim();
-        return `[${formatSignalShortTs(ts)}] ${selfTag}${redactText(sender)}: ${redactText(text)}`;
+        return `[${formatSignalShortTs(ts)}] ${selfTag}${mentionTag}${redactText(sender)}: ${redactText(text)}`;
       })
       .filter(Boolean);
     if (lines.length > 0) return lines.join('\n').slice(0, 1800);
@@ -841,7 +853,10 @@ Classify each pending inbox event into ONE action:
    - Same defect or requirement as an existing tracked item (provide exact duplicateItemId such as "BUG-0001").
 4. "promote_bug":
    - Concrete, UNRESOLVED software or build/packaging defect (crash, error, broken UI/flow, malformed build artifact, open bug ticket) with NO closing reply in channel/cross-channel context and NO existing item/session covering it.
-   - If the external issue snapshot shows it is assigned to someone else (assignedToSelf === false) and the message does NOT ask the user to investigate, choose "ignore" or "resolve" instead of "promote_bug".
+   - User-mention rule: When "- meta:" includes mentionsUser=true or a message line carries [MENTIONS_USER], the @mention inside that message explicitly addresses the user ([SELF]) — NEVER mistake that @mentioned handle/name for a third party!
+   - External issue assignee rule:
+     * Open bug ticket with assignee === null / assignedToSelf === null (unassigned) + mentionsUser=true or direct_chat: treat it as actionable for the user — choose "promote_bug" (and set "shouldAutoDispatch": true when high confidence and a [local-checkout] project matches).
+     * ONLY when assignee is non-null AND assignedToSelf === false is the ticket assigned to someone else; in that case, if the message does NOT ask the user ([SELF]) to investigate, choose "ignore" or "resolve" instead of "promote_bug".
 5. "promote_requirement":
    - Concrete, UNRESOLVED engineering feature, configuration change, or release/packaging task assigned to the user that has NOT yet been completed in subsequent messages.
 6. "keep_pending":
@@ -866,8 +881,8 @@ Return a single JSON object:
   ]
 }
 Auto-dispatch rule:
-- Whenever action === "promote_bug", confidence === "high", projectKey matches a [local-checkout] Registered Project (use the project's alias, friendly label, or recent item titles to match accurately), duplicateItemId is null, matchedSessionId is null, the defect is concrete and unresolved (concrete failure symptoms OR an open liveTrackerIssue not assigned to someone else), and no [AFTER] reply has resolved it, YOU SHOULD set "shouldAutoDispatch": true so the automated coding agent starts investigating right away.
-- Otherwise set "shouldAutoDispatch": false (always false for requirements, low/medium confidence, projects without [local-checkout], duplicates, or issues assigned to someone else).`;
+- Whenever action === "promote_bug", confidence === "high", projectKey matches a [local-checkout] Registered Project (use the project's alias, friendly label, or recent item titles to match accurately), duplicateItemId is null, matchedSessionId is null, the defect is concrete and unresolved (concrete failure symptoms OR an open liveTrackerIssue assigned to the user or unassigned, i.e. assignedToSelf !== false), and no [AFTER] reply has resolved it, YOU SHOULD set "shouldAutoDispatch": true so the automated coding agent starts investigating right away.
+- Otherwise set "shouldAutoDispatch": false (always false for requirements, low/medium confidence, projects without [local-checkout], duplicates, or issues explicitly assigned to someone else with assignedToSelf === false).`;
 
 export interface InboxTriageBatchResult {
   runId: string;
@@ -1247,9 +1262,10 @@ export async function triagePendingInboxEvents(
 
         const eventBlocks = remainingForLlm.map((cand) => {
           const { ev, sameChannelLines, crossChannelLines, issueSnapshot } = cand;
+          const mentionsUser = eventMentionsUser(ev);
           const parts = [
             `#### Event ${ev.id}`,
-            `- meta: source=${ev.sourcePlugin}, channel=${redactText(ev.channelName || ev.channelId || 'default')} (${ev.channelType}), sender=${redactText(ev.sender || 'unknown')}, preKind=${ev.kind}, time=${formatSignalShortTs(ev.lastTsMs)}${ev.trackerKey ? `, trackerKey=${ev.trackerKey}` : ''}`,
+            `- meta: source=${ev.sourcePlugin}, channel=${redactText(ev.channelName || ev.channelId || 'default')} (${ev.channelType}), sender=${redactText(ev.sender || 'unknown')}, preKind=${ev.kind}, time=${formatSignalShortTs(ev.lastTsMs)}${mentionsUser ? ', mentionsUser=true' : ''}${ev.trackerKey ? `, trackerKey=${ev.trackerKey}` : ''}`,
             `- title: ${redactText(ev.title)}`,
           ];
           if (issueSnapshot) {
