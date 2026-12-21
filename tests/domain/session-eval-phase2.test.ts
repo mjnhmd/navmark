@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { openDb, type Db } from '../../src/db/index.js';
 import { upsertAgentSession } from '../../src/domain/agentSessions.js';
+import { runToolAgent } from '../../src/domain/aiProvider.js';
 import {
   createDatabaseTelemetrySink,
   getDualTokenSummary,
@@ -1482,5 +1483,105 @@ describe('Phase 2: Cross-Model Blind Judge, TOCTOU Isolation, Reversible Scoring
     } finally {
       db.close();
     }
+  });
+
+  it('runToolAgent adapts max_completion_tokens and reasoning_effort=none on HTTP 400 and caches compat across steps', async () => {
+    const seenPayloads: Array<Record<string, unknown>> = [];
+    let okResponses = 0;
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      seenPayloads.push(payload);
+      if ('max_tokens' in payload) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message:
+                "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+              code: 'unsupported_parameter',
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (Array.isArray(payload.tools) && payload.tools.length > 0 && payload.reasoning_effort !== 'none') {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message:
+                "Function tools with reasoning_effort are not supported for gpt-6.1-terra in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.",
+              param: 'reasoning_effort',
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      okResponses += 1;
+      if (okResponses === 1) {
+        return new Response(
+          JSON.stringify({
+            model: 'gpt-6.1-terra-2026-10-26',
+            usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+            choices: [
+              {
+                message: {
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'call_1',
+                      type: 'function',
+                      function: { name: 'read_file_range', arguments: '{"path":"src/app.ts"}' },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          model: 'gpt-6.1-terra-2026-10-26',
+          usage: { prompt_tokens: 150, completion_tokens: 40, total_tokens: 190 },
+          choices: [{ message: { content: '{"ok":true}' } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const res = await runToolAgent(
+      {
+        baseUrl: 'https://example.invalid/v1',
+        model: 'gpt-6.1-terra-ga',
+        apiKey: 'test-key',
+        fetchImpl: mockFetch,
+      },
+      {
+        system: 'Be concise.',
+        user: 'Inspect src/app.ts',
+        maxTokens: 4096,
+        tools: [
+          {
+            name: 'read_file_range',
+            description: 'Read file',
+            parameters: { type: 'object', properties: { path: { type: 'string' } } },
+          },
+        ],
+        execute: async () => '1: export const ok = true;',
+      },
+    );
+
+    expect(res.text).toBe('{"ok":true}');
+    expect(res.model).toBe('gpt-6.1-terra-2026-10-26');
+    expect(res.toolCalls).toBe(1);
+    // Step 0: 2 adaptation retries + 1 ok = 3 requests; Step 1: 1 ok request reusing learned compat = 4 total
+    expect(seenPayloads).toHaveLength(4);
+    expect(seenPayloads[0]).toHaveProperty('max_tokens', 4096);
+    expect(seenPayloads[1]).toHaveProperty('max_completion_tokens', 4096);
+    expect(seenPayloads[1]).not.toHaveProperty('max_tokens');
+    expect(seenPayloads[2]).toHaveProperty('reasoning_effort', 'none');
+    expect(seenPayloads[3]).toHaveProperty('max_completion_tokens', 4096);
+    expect(seenPayloads[3]).toHaveProperty('reasoning_effort', 'none');
+    expect(seenPayloads[3]).not.toHaveProperty('max_tokens');
   });
 });

@@ -216,9 +216,71 @@ function emitTelemetry(config: AiClientConfig, record: AiTelemetryRecord): void 
   }
 }
 
+interface ChatRequestCompat {
+  useMaxCompletionTokens?: boolean;
+  disableReasoningWithTools?: boolean;
+}
+
+function applyChatCompat(
+  payload: Record<string, unknown>,
+  compat?: ChatRequestCompat,
+): Record<string, unknown> {
+  if (!compat) return payload;
+  const next: Record<string, unknown> = { ...payload };
+  if (compat.useMaxCompletionTokens && 'max_tokens' in next) {
+    next.max_completion_tokens = next.max_tokens;
+    delete next.max_tokens;
+  }
+  if (
+    compat.disableReasoningWithTools &&
+    Array.isArray(next.tools) &&
+    next.tools.length > 0 &&
+    next.reasoning_effort === undefined
+  ) {
+    next.reasoning_effort = 'none';
+  }
+  return next;
+}
+
+function adaptChatRequestOn400(
+  payload: Record<string, unknown>,
+  responseText: string,
+  compat?: ChatRequestCompat,
+): Record<string, unknown> | null {
+  const lower = responseText.toLowerCase();
+  let changed = false;
+  const next: Record<string, unknown> = { ...payload };
+
+  if (
+    'max_tokens' in next &&
+    lower.includes('max_completion_tokens') &&
+    (lower.includes('max_tokens') || lower.includes('unsupported_parameter'))
+  ) {
+    next.max_completion_tokens = next.max_tokens;
+    delete next.max_tokens;
+    if (compat) compat.useMaxCompletionTokens = true;
+    changed = true;
+  }
+
+  if (
+    Array.isArray(next.tools) &&
+    next.tools.length > 0 &&
+    next.reasoning_effort !== 'none' &&
+    lower.includes('reasoning_effort') &&
+    lower.includes('none')
+  ) {
+    next.reasoning_effort = 'none';
+    if (compat) compat.disableReasoningWithTools = true;
+    changed = true;
+  }
+
+  return changed ? next : null;
+}
+
 async function postChat(
   config: AiClientConfig,
   body: Record<string, unknown>,
+  compat?: ChatRequestCompat,
 ): Promise<{ data: ChatResponse; usage: LlmUsage }> {
   const sink = config.telemetry?.sink ?? globalTelemetrySink;
   const source: AiUsageSource = config.telemetry?.source ?? 'navmark_brain';
@@ -256,18 +318,31 @@ async function postChat(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs ?? 120_000);
   try {
-    const response = await fetchImpl(endpoint(config.baseUrl), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
-      },
-      body: JSON.stringify({ model: config.model, stream: false, ...body }),
-      signal: controller.signal,
-    });
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    if (!response.ok) {
+    let payload: Record<string, unknown> = applyChatCompat(
+      { model: config.model, stream: false, ...body },
+      compat,
+    );
+    let response: Response | null = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      response = await fetchImpl(endpoint(config.baseUrl), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      if (response.ok) break;
       const text = await response.text().catch(() => '');
+      if (response.status === 400 && attempt < 2) {
+        const adapted = adaptChatRequestOn400(payload, text, compat);
+        if (adapted) {
+          payload = adapted;
+          continue;
+        }
+      }
+      const latencyMs = Math.max(0, Date.now() - startedAt);
       const message = `LLM HTTP ${response.status}: ${redactText(text).slice(0, 240)}`;
       emitTelemetry(config, {
         source,
@@ -287,7 +362,8 @@ async function postChat(
       });
       throw new Error(message);
     }
-    const data = (await response.json()) as ChatResponse;
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    const data = (await response!.json()) as ChatResponse;
     const usage = extractUsage(
       data.usage,
       () => serializeMessagesForEstimate(body.messages),
@@ -388,25 +464,30 @@ export async function runToolAgent(
   };
   const maxToolCalls = Math.min(Math.max(request.maxToolCalls ?? 24, 1), 64);
   const maxSteps = request.maxSteps ?? 8;
+  const compat: ChatRequestCompat = {};
 
   for (let step = 0; step < maxSteps && toolCalls < maxToolCalls; step += 1) {
-    const { data, usage } = await postChat(config, {
-      messages,
-      max_tokens: request.maxTokens ?? 32_768,
-      ...(request.tools.length
-        ? {
-            tools: request.tools.map((tool) => ({
-              type: 'function',
-              function: {
-                name: tool.name,
-                description: tool.description,
-                parameters: tool.parameters,
-              },
-            })),
-            tool_choice: 'auto',
-          }
-        : {}),
-    });
+    const { data, usage } = await postChat(
+      config,
+      {
+        messages,
+        max_tokens: request.maxTokens ?? 32_768,
+        ...(request.tools.length
+          ? {
+              tools: request.tools.map((tool) => ({
+                type: 'function',
+                function: {
+                  name: tool.name,
+                  description: tool.description,
+                  parameters: tool.parameters,
+                },
+              })),
+              tool_choice: 'auto',
+            }
+          : {}),
+      },
+      compat,
+    );
     totalUsage = addUsage(totalUsage, usage);
     const message = data.choices?.[0]?.message;
     if (!message) throw new Error('LLM response missing message');
@@ -461,10 +542,14 @@ export async function runToolAgent(
       'Tool reading phase complete. Produce the final answer directly from gathered evidence; explicitly label unverified parts.',
   });
   messages.push({ role: 'user', content: 'Output final prose directly without calling tools.' });
-  const { data: finalData, usage: finalUsage } = await postChat(config, {
-    messages,
-    max_tokens: request.maxTokens ?? 32_768,
-  });
+  const { data: finalData, usage: finalUsage } = await postChat(
+    config,
+    {
+      messages,
+      max_tokens: request.maxTokens ?? 32_768,
+    },
+    compat,
+  );
   totalUsage = addUsage(totalUsage, finalUsage);
   const finalText =
     typeof finalData.choices?.[0]?.message?.content === 'string'
