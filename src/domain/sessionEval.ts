@@ -1537,7 +1537,31 @@ export interface RunSessionEvalOptions {
   runId?: string | null;
 }
 
+function eligibleDifficultyTiers(minRequired: EvalDifficultyTier): EvalDifficultyTier[] {
+  const minRank = DIFFICULTY_RANK[minRequired];
+  return EVAL_DIFFICULTY_TIERS.filter((t) => DIFFICULTY_RANK[t] >= minRank);
+}
+
+function getEligibleEvalRank(
+  db: Db,
+  evalRec: SessionEvalRecord,
+  evalCfg: InstallationEvalConfig,
+): number {
+  const tiers = eligibleDifficultyTiers(evalCfg.minDifficultyForJudges);
+  const placeholders = tiers.map(() => '?').join(', ');
+  const row = db
+    .prepare<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt
+         FROM session_eval
+        WHERE id < ?
+          AND (difficulty_tier IS NULL OR difficulty_tier IN (${placeholders}))`,
+    )
+    .get(evalRec.id, ...tiers);
+  return Math.max(0, Number(row?.cnt ?? 0));
+}
+
 async function selectJudgesForSession(
+  db: Db,
   evalRec: SessionEvalRecord,
   evalCfg: InstallationEvalConfig,
   options: RunSessionEvalOptions,
@@ -1641,18 +1665,35 @@ async function selectJudgesForSession(
 
   if (candidates.length === 0) return [];
 
-  // Prioritize cross-family judges (at most 2 diverse families in panel)
+  // Prioritize cross-family judges (at most 2 diverse families in panel).
+  // When >2 distinct cross-family judges are configured, rotate by eligible-eval rank
+  // so every family receives balanced coverage regardless of skipped low-difficulty rows.
   const crossFamily = candidates.filter((c) => !c.sameFamily);
   if (crossFamily.length > 0) {
-    const selected: JudgeCandidate[] = [];
-    const usedFamilies = new Set<string>();
+    const distinctFamilyHeads: JudgeCandidate[] = [];
+    const seenFamilies = new Set<string>();
     for (const c of crossFamily) {
-      if (selected.length >= 2) break;
-      if (!usedFamilies.has(c.family)) {
-        selected.push(c);
-        usedFamilies.add(c.family);
+      if (!seenFamilies.has(c.family)) {
+        seenFamilies.add(c.family);
+        distinctFamilyHeads.push(c);
       }
     }
+
+    const selected: JudgeCandidate[] = [];
+    if (distinctFamilyHeads.length > 2) {
+      const rank = getEligibleEvalRank(db, evalRec, evalCfg);
+      const start = rank % distinctFamilyHeads.length;
+      selected.push(
+        distinctFamilyHeads[start]!,
+        distinctFamilyHeads[(start + 1) % distinctFamilyHeads.length]!,
+      );
+    } else {
+      for (const c of distinctFamilyHeads) {
+        if (selected.length >= 2) break;
+        selected.push(c);
+      }
+    }
+
     if (selected.length < 2) {
       for (const c of crossFamily) {
         if (selected.length >= 2) break;
@@ -1894,7 +1935,7 @@ async function executeSingleJudge(
         baseUrl: validatedUrl,
         model: judge.config.model,
         apiKey,
-        timeoutMs: 90_000,
+        timeoutMs: 120_000,
         ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
         telemetry: {
           source: 'navmark_brain',
@@ -1910,7 +1951,7 @@ async function executeSingleJudge(
         tools,
         execute,
         maxSteps: 6,
-        maxTokens: 4096,
+        maxTokens: 16_384,
       },
     );
 
@@ -1982,7 +2023,7 @@ export async function runSessionEvaluation(
     return getSessionEvalDetail(db, sessionId)!;
   }
 
-  const judges = await selectJudgesForSession(evalRec, evalCfg, options);
+  const judges = await selectJudgesForSession(db, evalRec, evalCfg, options);
   if (judges.length === 0) {
     return getSessionEvalDetail(db, sessionId)!;
   }

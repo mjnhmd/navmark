@@ -1584,4 +1584,131 @@ describe('Phase 2: Cross-Model Blind Judge, TOCTOU Isolation, Reversible Scoring
     expect(seenPayloads[3]).toHaveProperty('reasoning_effort', 'none');
     expect(seenPayloads[3]).not.toHaveProperty('max_tokens');
   });
+
+  it('rotates fairly across a 4-judge panel despite interleaved L1 skips and sends maxTokens=16384 to API judges', async () => {
+    const { repoDir, db } = setupEnv();
+    try {
+
+      const fourJudges = [
+        { id: 'j-openai', kind: 'openai-compatible' as const, model: 'gpt-6.1-terra-ga', baseUrl: 'https://example.invalid/v1', family: 'openai' as const },
+        { id: 'j-deepseek', kind: 'openai-compatible' as const, model: 'deepseek-v4-flash', baseUrl: 'https://example.invalid/v1', family: 'deepseek' as const },
+        { id: 'j-google', kind: 'openai-compatible' as const, model: 'gemini-4-neon', baseUrl: 'https://example.invalid/v1', family: 'google' as const },
+        { id: 'j-anthropic', kind: 'openai-compatible' as const, model: 'claude-sonnet-5-5-ga', baseUrl: 'https://example.invalid/v1', family: 'anthropic' as const },
+      ];
+
+      const invokedModels: string[] = [];
+      const observedMaxTokens: number[] = [];
+      const mockFetch: typeof fetch = async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        const model = String(body.model ?? '');
+        invokedModels.push(model);
+        if (typeof body.max_tokens === 'number') observedMaxTokens.push(body.max_tokens);
+        return new Response(
+          JSON.stringify({
+            model,
+            usage: { prompt_tokens: 100, completion_tokens: 80, total_tokens: 180 },
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    proposedDifficulty: 'L2',
+                    dimensions: [
+                      { dimension: 'understanding', baseAnchorScore: 5, penalizedByFindingIds: [], confidence: 'high', evidenceRefs: [], rationale: 'ok' },
+                      { dimension: 'tool_use', baseAnchorScore: 5, penalizedByFindingIds: [], confidence: 'high', evidenceRefs: [], rationale: 'ok' },
+                      { dimension: 'reasoning', baseAnchorScore: 5, penalizedByFindingIds: [], confidence: 'high', evidenceRefs: [], rationale: 'ok' },
+                      { dimension: 'problem_solving', baseAnchorScore: 5, penalizedByFindingIds: [], confidence: 'high', evidenceRefs: [], rationale: 'ok' },
+                    ],
+                    findings: [],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      };
+
+      const seedEval = (sid: string, modelId: string, modelFamily: string, tier: 'L1' | 'L2'): number => {
+        const now = new Date().toISOString();
+        upsertAgentSession(db, {
+          sessionId: sid,
+          runtimePlugin: 'codex-cli',
+          model: modelId,
+          projectKey: 'github.com/local/eval-p2',
+          cwd: repoDir,
+          status: 'ended',
+        });
+        const info = db.prepare(
+          `INSERT INTO session_eval (
+             session_id, eval_epoch, project_key, harness, model_id, model_family,
+             end_reason, difficulty_tier, snapshot_mode, diff_files_count, evaluated_at
+           ) VALUES (?, 'ep-1', 'github.com/local/eval-p2', 'codex-cli', ?, ?, 'idle_lease', ?, 'diff_only_snapshot', 1, ?)`,
+        ).run(sid, modelId, modelFamily, tier, now);
+        return Number(info.lastInsertRowid);
+      };
+
+      // Part 1: 4 unknown-contestant L2 sessions interleaved with L1 rows (would resonate with id%4 if L1 wasn't excluded)
+      const unknownCounts = new Map<string, number>();
+      for (let i = 0; i < 4; i += 1) {
+        seedEval(`l1-noise-a-${i}`, 'gemini-4-neon', 'google', 'L1');
+        seedEval(`l1-noise-b-${i}`, 'gemini-4-neon', 'google', 'L1');
+        seedEval(`l1-noise-c-${i}`, 'gemini-4-neon', 'google', 'L1');
+        const sid = `rot-unknown-${i}`;
+        const evalId = seedEval(sid, 'mcp-client', 'unknown', 'L2');
+        invokedModels.length = 0;
+        await runSessionEvaluation(db, sid, {
+          targetEvalId: evalId,
+          endReason: 'idle_lease',
+          evalConfigOverride: {
+            enabled: true,
+            cliCrossJudge: false,
+            minDifficultyForJudges: 'L2',
+            judges: fourJudges,
+          },
+          fetchImpl: mockFetch,
+        });
+        expect(invokedModels).toHaveLength(2);
+        for (const m of invokedModels) {
+          unknownCounts.set(m, (unknownCounts.get(m) ?? 0) + 1);
+        }
+      }
+      // Every one of the 4 families runs exactly 2 times across 4 sessions
+      expect(unknownCounts.get('gpt-6.1-terra-ga')).toBe(2);
+      expect(unknownCounts.get('deepseek-v4-flash')).toBe(2);
+      expect(unknownCounts.get('gemini-4-neon')).toBe(2);
+      expect(unknownCounts.get('claude-sonnet-5-5-ga')).toBe(2);
+      // Every API judge call receives maxTokens = 16384
+      expect(observedMaxTokens.every((v) => v === 16_384)).toBe(true);
+
+      // Part 2: 3 google-contestant L2 sessions -> rotates across the 3 cross-family judges (2 times each, 0 self-judge)
+      const googleCounts = new Map<string, number>();
+      for (let i = 0; i < 3; i += 1) {
+        seedEval(`l1-pad-${i}`, 'gemini-4-neon', 'google', 'L1');
+        const sid = `rot-google-${i}`;
+        const evalId = seedEval(sid, 'gemini-4-neon', 'google', 'L2');
+        invokedModels.length = 0;
+        await runSessionEvaluation(db, sid, {
+          targetEvalId: evalId,
+          endReason: 'idle_lease',
+          evalConfigOverride: {
+            enabled: true,
+            cliCrossJudge: false,
+            minDifficultyForJudges: 'L2',
+            judges: fourJudges,
+          },
+          fetchImpl: mockFetch,
+        });
+        expect(invokedModels).toHaveLength(2);
+        for (const m of invokedModels) {
+          googleCounts.set(m, (googleCounts.get(m) ?? 0) + 1);
+        }
+      }
+      expect(googleCounts.get('gpt-6.1-terra-ga')).toBe(2);
+      expect(googleCounts.get('deepseek-v4-flash')).toBe(2);
+      expect(googleCounts.get('claude-sonnet-5-5-ga')).toBe(2);
+      expect(googleCounts.get('gemini-4-neon')).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
 });
