@@ -44,6 +44,7 @@ import {
   parseRequestedAgents,
 } from '../../src/hooks/index.js';
 import { processHookEvent } from '../../src/hooks/hookEntry.js';
+import { foldHotSessionState } from '../../src/hooks/sessionHotState.js';
 import { NAVMARK_MCP_TOOLS } from '../../src/mcp/toolCatalog.js';
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..');
@@ -375,6 +376,60 @@ describe('Native Plugins, Gemini Normalization, Coexistence & Stats (WP-P2.1 & W
     expect(beforeOut.hookSpecificOutput?.additionalContext).toContain('<navmark_compaction_state');
     expect(beforeOut.hookSpecificOutput?.additionalContext).toContain('npm run test');
     expect(beforeOut.hookSpecificOutput?.additionalContext).toContain('src/auth.ts');
+
+    // I3 regression: Gemini shell non-zero exit reported only in textual llmContent AND top-level payload.error
+    const textualFail = processHookEvent(
+      JSON.stringify({
+        session_id: 'gem-sess-i3',
+        cwd: workDir,
+        hook_event_name: 'AfterTool',
+        tool_name: 'run_shell_command',
+        tool_input: { command: 'false' },
+        tool_response: { llmContent: 'Command exited with code: 1' },
+      }),
+      { navmarkHome: navHome },
+    );
+    expect(textualFail.event?.exitCode).toBe(1);
+    expect(textualFail.event?.isFailureEvent).toBe(true);
+
+    const topLevelErr = processHookEvent(
+      JSON.stringify({
+        session_id: 'gem-sess-i3',
+        cwd: workDir,
+        hook_event_name: 'AfterTool',
+        tool_name: 'run_shell_command',
+        tool_input: { command: 'echo hi' },
+        error: 'Tool timed out',
+      }),
+      { navmarkHome: navHome },
+    );
+    expect(topLevelErr.event?.isFailureEvent).toBe(true);
+
+    // I4 regression: Gemini `dir_path` keeps cross-directory identical commands (`npm test`) separate
+    processHookEvent(
+      JSON.stringify({
+        session_id: 'gem-sess-i4',
+        cwd: workDir,
+        hook_event_name: 'AfterTool',
+        tool_name: 'run_shell_command',
+        tool_input: { command: 'npm test', dir_path: 'src' },
+        tool_response: { llmContent: '1 failed', exitCode: 1 },
+      }),
+      { navmarkHome: navHome },
+    );
+    processHookEvent(
+      JSON.stringify({
+        session_id: 'gem-sess-i4',
+        cwd: workDir,
+        hook_event_name: 'AfterTool',
+        tool_name: 'run_shell_command',
+        tool_input: { command: 'npm test', dir_path: 'web' },
+        tool_response: { llmContent: '1 passed', exitCode: 0 },
+      }),
+      { navmarkHome: navHome },
+    );
+    const i4Fold = foldHotSessionState(navHome, 'gemini-cli', 'gem-sess-i4');
+    expect(Object.keys(i4Fold.snapshot.openErrors).length).toBe(1);
   });
 
   it('rejects unknown agents in parseRequestedAgents and CLI connect instead of falling back to all hosts', async () => {
@@ -587,27 +642,48 @@ describe('Native Plugins, Gemini Normalization, Coexistence & Stats (WP-P2.1 & W
     expect(gemAfterJsoncDisconnect.mcpServers?.other).toBeTruthy();
     expect(gemAfterJsoncDisconnect.mcpServers?.navmark).toBeUndefined();
 
-    // Malformed settings.json MUST throw ValidationError and leave file intact
-    const brokenRaw = '{ "theme": "GitHub", invalid_json';
-    writeFileSync(join(jsoncHome, '.gemini', 'settings.json'), brokenRaw);
-    expect(() => connectAgentHooks({ agentHome: jsoncHome, targets: ['gemini-cli'] })).toThrow(
-      ValidationError,
-    );
-    expect(readFileSync(join(jsoncHome, '.gemini', 'settings.json'), 'utf8')).toBe(brokenRaw);
+    // Malformed settings.json (including I2: unterminated block comment & comment-glued numbers)
+    // MUST throw ValidationError and leave file intact
+    for (const badRaw of [
+      '{ "theme": "GitHub", invalid_json',
+      '{"theme":"A"} /* unfinished',
+      '{"threshold":1/*notes*/2}',
+    ]) {
+      writeFileSync(join(jsoncHome, '.gemini', 'settings.json'), badRaw);
+      expect(() => connectAgentHooks({ agentHome: jsoncHome, targets: ['gemini-cli'] })).toThrow(
+        ValidationError,
+      );
+      expect(readFileSync(join(jsoncHome, '.gemini', 'settings.json'), 'utf8')).toBe(badRaw);
+    }
 
-    // I3 regression: Gemini extension disabled via `overrides: ["!/*"]` is NOT reported healthy
+    // I3 & I5 regression: Gemini extension `overrides` trailing slash, ordered re-enable,
+    // sibling prefix boundary, and relative directory rules
     const gemExtDir = join(jsoncHome, '.gemini', 'extensions', 'navmark');
     mkdirSync(join(gemExtDir, 'dist'), { recursive: true });
     writeFileSync(join(gemExtDir, 'gemini-extension.json'), '{"name":"navmark"}');
     writeFileSync(join(gemExtDir, 'dist', 'hook-entry.mjs'), '// ok');
     writeFileSync(join(gemExtDir, 'dist', 'mcp-server.mjs'), '// ok');
-    writeFileSync(
-      join(jsoncHome, '.gemini', 'extensions', 'extension-enablement.json'),
-      JSON.stringify({ navmark: { overrides: ['!/*'] } }),
-    );
-    const gemOverrideInspect = inspectAgentConnectors(jsoncHome).find((c) => c.id === 'gemini-cli')!;
-    expect(gemOverrideInspect.nativePluginHealthy).toBe(false);
-    expect(gemOverrideInspect.installChannel).toBe('none');
+    const enablePath = join(jsoncHome, '.gemini', 'extensions', 'extension-enablement.json');
+    const curDir = process.cwd();
+
+    writeFileSync(enablePath, JSON.stringify({ navmark: { overrides: ['!/*'] } }));
+    expect(inspectAgentConnectors(jsoncHome).find((c) => c.id === 'gemini-cli')?.nativePluginHealthy).toBe(false);
+
+    // Trailing slash `!P/` disables P
+    writeFileSync(enablePath, JSON.stringify({ navmark: { overrides: [`!${curDir}/`] } }));
+    expect(inspectAgentConnectors(jsoncHome).find((c) => c.id === 'gemini-cli')?.nativePluginHealthy).toBe(false);
+
+    // Ordered re-enable `["!/*", "P/"]` enables P
+    writeFileSync(enablePath, JSON.stringify({ navmark: { overrides: ['!/*', `${curDir}/`] } }));
+    expect(inspectAgentConnectors(jsoncHome).find((c) => c.id === 'gemini-cli')?.nativePluginHealthy).toBe(true);
+
+    // Sibling prefix `!P-other/` does NOT disable P
+    writeFileSync(enablePath, JSON.stringify({ navmark: { overrides: [`!${curDir}-other/`] } }));
+    expect(inspectAgentConnectors(jsoncHome).find((c) => c.id === 'gemini-cli')?.nativePluginHealthy).toBe(true);
+
+    // Relative rule `["!."]` disables current workspace
+    writeFileSync(enablePath, JSON.stringify({ navmark: { overrides: ['!.'] } }));
+    expect(inspectAgentConnectors(jsoncHome).find((c) => c.id === 'gemini-cli')?.nativePluginHealthy).toBe(false);
   });
 
   it('computes accurate local navmark stats and prints global scope note for token ledger when filtered by --project', async () => {

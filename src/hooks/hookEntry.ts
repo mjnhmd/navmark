@@ -486,15 +486,7 @@ function extractCommandSummary(
         : typeof respObj?.returncode === 'number'
           ? respObj.returncode
           : null;
-  const exitCode = rawExit !== null && Number.isInteger(rawExit) ? rawExit : null;
-
-  const interrupted = respObj?.interrupted === true;
-  const hasGeminiError =
-    Boolean(respObj?.error) ||
-    (typeof respObj?.status === 'string' && respObj.status.toLowerCase() === 'error');
-  const isErrorFlag = respObj?.is_error === true || respObj?.isError === true || hasGeminiError;
-  const isFailureEvent =
-    isFailureHook || interrupted || isErrorFlag || (exitCode !== null && exitCode !== 0);
+  let exitCode = rawExit !== null && Number.isInteger(rawExit) ? rawExit : null;
 
   const combinedOut =
     typeof toolResponse === 'string'
@@ -513,6 +505,28 @@ function extractCommandSummary(
   // Scan bounded tail window in memory, then discard full stdout/stderr before disk write
   const boundedWindow =
     combinedOut.length > 16_384 ? combinedOut.slice(-16_384) : combinedOut;
+
+  // I3: When Gemini CLI returns exit code only in textual llmContent/returnDisplay, parse it
+  // (keeping structured exitCode/exit_code/returncode highest priority).
+  if (exitCode === null) {
+    const exitMatch =
+      /(?:^|\n)\s*(?:Command exited with code|Process exited with code|Exit\s*Code)\s*[:=]?\s*(-?\d+)\b/i.exec(
+        boundedWindow,
+      );
+    if (exitMatch?.[1]) {
+      const parsed = Number(exitMatch[1]);
+      if (Number.isInteger(parsed)) exitCode = parsed;
+    }
+  }
+
+  const interrupted = respObj?.interrupted === true;
+  const hasGeminiError =
+    Boolean(respObj?.error) ||
+    (typeof respObj?.status === 'string' && respObj.status.toLowerCase() === 'error');
+  const isErrorFlag = respObj?.is_error === true || respObj?.isError === true || hasGeminiError;
+  const isFailureEvent =
+    isFailureHook || interrupted || isErrorFlag || (exitCode !== null && exitCode !== 0);
+
   const hasPassAssertion = PASS_ASSERTION_RE.test(boundedWindow);
   const hasFailAssertion = FAIL_ASSERTION_RE.test(boundedWindow);
 
@@ -712,7 +726,9 @@ export function processHookEvent(
         if (rendered.surfacedIds.length > 0) {
           folded.cursor.recalledIds = [...folded.cursor.recalledIds, ...rendered.surfacedIds];
         }
-        saveHotSessionCursor(navHome, harness, rawSessionId, folded.cursor);
+        if (folded.persisted) {
+          saveHotSessionCursor(navHome, harness, rawSessionId, folded.cursor);
+        }
         if (rendered.block) {
           contextParts.push(rendered.block);
         }
@@ -824,7 +840,9 @@ export function processHookEvent(
         if (rendered.surfacedIds.length > 0) {
           folded.cursor.recalledIds = [...folded.cursor.recalledIds, ...rendered.surfacedIds];
         }
-        saveHotSessionCursor(navHome, harness, rawSessionId, folded.cursor);
+        if (folded.persisted) {
+          saveHotSessionCursor(navHome, harness, rawSessionId, folded.cursor);
+        }
         if (rendered.block) {
           contextParts.push(rendered.block);
         }
@@ -1022,17 +1040,23 @@ export function processHookEvent(
         toolName,
         toolInput,
         payload.tool_response ?? payload.error,
-        hookEventName === 'PostToolUseFailure',
+        toolFailed,
       );
       if (!cmdSummary.command) {
         return { stdoutJson: null, spoolFile: null, event: null };
       }
-      const cmdCwd =
+      // I4: Recognize Gemini CLI `dir_path` (plus `cwd`/`workdir`), resolving relative paths against rawCwd
+      const rawSubDir =
         typeof toolInput.cwd === 'string' && toolInput.cwd.trim()
           ? toolInput.cwd.trim()
           : typeof toolInput.workdir === 'string' && toolInput.workdir.trim()
             ? toolInput.workdir.trim()
-            : rawCwd;
+            : typeof toolInput.dir_path === 'string' && toolInput.dir_path.trim()
+              ? toolInput.dir_path.trim()
+              : typeof toolInput.dirPath === 'string' && toolInput.dirPath.trim()
+                ? toolInput.dirPath.trim()
+                : '';
+      const cmdCwd = rawSubDir ? resolve(rawCwd, rawSubDir) : rawCwd;
 
       const isCmdFailed =
         cmdSummary.isFailureEvent ||

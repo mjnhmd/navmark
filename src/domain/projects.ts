@@ -467,19 +467,49 @@ export function syncFastProjectCache(db: Db, projectKey: string): void {
   const openItems = db
     .prepare<{
       id: string;
+      kind: string;
       title: string;
       status: string;
+      tracker_type: string | null;
       latest_progress: string | null;
       next_step: string | null;
       blocked_reason: string | null;
     }>(
-      `SELECT i.id, i.title, i.status, i.latest_progress, i.next_step, i.blocked_reason
+      `SELECT i.id, i.kind, i.title, i.status, i.tracker_type, i.latest_progress, i.next_step, i.blocked_reason
          FROM item_project ip JOIN item i ON i.id = ip.item_id
         WHERE ip.project_id = ? AND i.status <> 'released'
         ORDER BY i.updated_at DESC
         LIMIT 25`,
     )
     .all(project.id);
+
+  // B1-2: Identify externally sourced items (promoted from Inbox or external tracker) so raw
+  // untrusted external titles NEVER leak into fast project caches or passive session/compaction hooks.
+  const externalItemIds = new Set<string>();
+  for (const row of openItems) {
+    if (row.tracker_type?.trim()) externalItemIds.add(row.id);
+  }
+  if (openItems.length > 0) {
+    try {
+      const placeholders = openItems.map(() => '?').join(',');
+      const ids = openItems.map((i) => i.id);
+      const extRows = db
+        .prepare<{ item_id: string }>(
+          `SELECT linked_item_id AS item_id FROM inbox_event WHERE linked_item_id IN (${placeholders})
+           UNION
+           SELECT item_id FROM inbox_event_link WHERE item_id IN (${placeholders})`,
+        )
+        .all(...ids, ...ids);
+      for (const r of extRows) externalItemIds.add(r.item_id);
+    } catch {
+      // ignore on minimal fixtures without inbox tables
+    }
+  }
+
+  const safeCacheTitle = (row: (typeof openItems)[number]): string =>
+    externalItemIds.has(row.id)
+      ? `[external ${row.kind || 'item'}]`
+      : clipCacheField(row.title, 100);
 
   const staleChecksByItem = new Map<string, string[]>();
   if (openItems.length > 0) {
@@ -508,7 +538,7 @@ export function syncFastProjectCache(db: Db, projectKey: string): void {
 
   const toItemSummary = (row: (typeof openItems)[number]) => ({
     id: row.id,
-    title: clipCacheField(row.title, 100),
+    title: safeCacheTitle(row),
     status: row.status,
     latestProgress: row.latest_progress ? clipCacheField(row.latest_progress, 120) : null,
     nextStep: row.next_step ? clipCacheField(row.next_step, 120) : null,
@@ -637,7 +667,7 @@ export function syncFastProjectCache(db: Db, projectKey: string): void {
           projectKey: project.projectKey,
           cwd: resolve(co.path),
           activeItemId: activeItem?.id ?? null,
-          activeItemTitle: activeItem?.title ? clipCacheField(activeItem.title, 120) : null,
+          activeItemTitle: activeItem ? safeCacheTitle(activeItem) : null,
           ...(activeItemSummary ? { activeItemSummary } : {}),
           ...(boundedBranchEntries.length > 0
             ? { branchItems: Object.fromEntries(boundedBranchEntries) }

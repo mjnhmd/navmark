@@ -102,22 +102,56 @@ function readJsonRecordSafe(filePath: string): Record<string, unknown> | null {
   return readJsoncObjectSafe(filePath);
 }
 
-function matchesGeminiOverridePattern(pattern: string, targetPath: string): boolean {
-  const normPattern = pattern.trim().replace(/\\/g, '/');
-  if (!normPattern) return false;
-  if (normPattern === '*' || normPattern === '/*' || normPattern === '**') return true;
-  const escaped = normPattern
+function normalizeDirPath(p: string): string {
+  const norm = p.replace(/\\/g, '/').replace(/\/+$/, '');
+  return norm || '/';
+}
+
+function matchesGeminiOverridePattern(pattern: string, targetPath: string, baseCwd: string): boolean {
+  const raw = pattern.trim().replace(/\\/g, '/');
+  if (!raw) return false;
+  if (raw === '*' || raw === '/*' || raw === '**') return true;
+
+  const isWin = process.platform === 'win32';
+  const eqPath = (a: string, b: string) =>
+    isWin ? a.toLowerCase() === b.toLowerCase() : a === b;
+  const isSameOrUnder = (child: string, parentDir: string) => {
+    const p = normalizeDirPath(parentDir);
+    if (p === '/') return true;
+    const c = normalizeDirPath(child);
+    if (eqPath(c, p)) return true;
+    return isWin
+      ? c.toLowerCase().startsWith(`${p.toLowerCase()}/`)
+      : c.startsWith(`${p}/`);
+  };
+
+  // Directory wildcard suffix `dir/*` or `dir/**`
+  if (raw.endsWith('/*') || raw.endsWith('/**')) {
+    const prefix = raw.replace(/\/\*+$/, '');
+    const resolvedPrefix =
+      prefix.startsWith('/') || /^[A-Za-z]:\//.test(prefix)
+        ? normalizeDirPath(prefix)
+        : normalizeDirPath(resolve(baseCwd, prefix));
+    return isSameOrUnder(targetPath, resolvedPrefix);
+  }
+
+  // Literal directory or trailing-slash path (no glob `*`): handle both absolute & relative paths
+  if (!raw.includes('*')) {
+    const resolvedPat =
+      raw.startsWith('/') || /^[A-Za-z]:\//.test(raw)
+        ? normalizeDirPath(resolve(raw))
+        : normalizeDirPath(resolve(baseCwd, raw));
+    return isSameOrUnder(targetPath, resolvedPat);
+  }
+
+  // General glob pattern: normalize trailing slash before regex match
+  const trimmed = raw.replace(/\/+$/, '');
+  const escaped = trimmed
     .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
     .replace(/\*/g, '.*');
   try {
-    const rx = new RegExp(`^${escaped}$`, process.platform === 'win32' ? 'i' : '');
-    if (rx.test(targetPath)) return true;
-    // Also match directory prefix `foo/*` against `/foo` itself
-    if (normPattern.endsWith('/*')) {
-      const prefix = normPattern.slice(0, -2);
-      if (targetPath === prefix || targetPath.startsWith(`${prefix}/`)) return true;
-    }
-    return false;
+    const rx = new RegExp(`^${escaped}$`, isWin ? 'i' : '');
+    return rx.test(targetPath);
   } catch {
     return false;
   }
@@ -127,7 +161,7 @@ function isGeminiExtensionDisabledByOverrides(
   overrides: readonly unknown[],
   cwd: string = process.cwd(),
 ): boolean {
-  const targetPath = resolve(cwd).replace(/\\/g, '/');
+  const targetPath = normalizeDirPath(resolve(cwd));
   let enabled = true;
   for (const item of overrides) {
     if (typeof item !== 'string') continue;
@@ -135,7 +169,7 @@ function isGeminiExtensionDisabledByOverrides(
     if (!rule) continue;
     const isNeg = rule.startsWith('!');
     const pattern = isNeg ? rule.slice(1).trim() : rule;
-    if (matchesGeminiOverridePattern(pattern, targetPath)) {
+    if (matchesGeminiOverridePattern(pattern, targetPath, cwd)) {
       enabled = !isNeg;
     }
   }

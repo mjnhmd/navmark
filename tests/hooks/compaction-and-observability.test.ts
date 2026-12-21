@@ -530,4 +530,53 @@ describe('Batch 1 (P0): Schema v3 metric_event, Compaction Continuity & Hook Obs
     expect(snapshot.journal.length).toBeGreaterThan(0);
     expect(elapsedMs).toBeLessThan(80);
   });
+
+  it('I1 regression: retains raw event files and refuses cursor advance when snapshot.json persistence fails', () => {
+    const navHomeFail = join(tempDir, 'i1-fail-home');
+    const repoDir = join(tempDir, 'repos', 'i1-repo');
+    initGitRepo(repoDir, 'https://github.com/acme/i1-repo.git', { 'src/a.ts': 'export const a = 1;\n' });
+
+    const sessId = 'sess-persist-fail';
+    for (let i = 0; i < 43; i += 1) {
+      appendHotSessionEvent(navHomeFail, 'claude-code', sessId, {
+        kind: 'edit',
+        path: `src/file_${i}.ts`,
+        summary: `Edited src/file_${i}.ts`,
+        nowMs: 50_000 + i,
+      });
+    }
+
+    // Force snapshot.json atomic rename to fail deterministically by placing a non-empty directory at snapshot.json
+    const dir = sessionHotStateDir(navHomeFail, 'claude-code', sessId);
+    const blockingSnapDir = join(dir, 'snapshot.json');
+    mkdirSync(blockingSnapDir, { recursive: true });
+    writeFileSync(join(blockingSnapDir, 'blocker'), 'block', 'utf8');
+
+    // Run PreCompact + SessionStart(compact) while snapshot save fails
+    processHookEvent(JSON.stringify({ session_id: sessId, cwd: repoDir }), {
+      eventOverride: 'PreCompact',
+      harnessOverride: 'claude-code',
+      navmarkHome: navHomeFail,
+      nowMs: 60_000,
+    });
+    processHookEvent(JSON.stringify({ session_id: sessId, cwd: repoDir, source: 'compact' }), {
+      eventOverride: 'SessionStart',
+      harnessOverride: 'claude-code',
+      navmarkHome: navHomeFail,
+      nowMs: 61_000,
+    });
+
+    // ALL raw event files must STILL exist on disk, cursor.json must NOT be written, and error logged
+    const remainingEvents = readdirSync(dir).filter((f) => f.startsWith('ev-') && f.endsWith('.json'));
+    expect(remainingEvents.length).toBeGreaterThanOrEqual(43);
+    expect(existsSync(join(dir, 'cursor.json'))).toBe(false);
+    expect(summarizeHookErrors(navHomeFail).totalEntries).toBeGreaterThan(0);
+
+    // Once filesystem blocker clears, next fold persists cleanly and recovers all events
+    rmSync(blockingSnapDir, { recursive: true, force: true });
+    const recovered = foldHotSessionState(navHomeFail, 'claude-code', sessId, 62_000);
+    expect(recovered.persisted).toBe(true);
+    expect(Object.keys(recovered.snapshot.editedFiles).length).toBeGreaterThan(0);
+    expect(existsSync(join(dir, 'cursor.json'))).toBe(true);
+  });
 });

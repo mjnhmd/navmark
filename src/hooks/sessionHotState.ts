@@ -416,6 +416,7 @@ export interface FoldedHotStateResult {
   cursor: SessionCompactCursorV1;
   hadNewPreCompact: boolean;
   foldedFileCount: number;
+  persisted: boolean;
 }
 
 export function foldHotSessionState(
@@ -483,6 +484,10 @@ export function foldHotSessionState(
     ? allEventFiles.filter((f) => f > cursor.foldedUpToFile!)
     : allEventFiles;
 
+  const prevFoldedUpToFile = cursor.foldedUpToFile;
+  const prevCompactEpoch = cursor.compactEpoch;
+  const prevBoundaryTsMs = cursor.boundaryTsMs;
+  const prevLastPreCompactEventId = cursor.lastPreCompactEventId;
   const existingJournalIds = new Set(snapshot.journal.map((j) => j.id));
   const actuallyReadFiles: string[] = [];
   let hadNewPreCompact = false;
@@ -624,15 +629,22 @@ export function foldHotSessionState(
     snapshot.journal = keptRev;
   }
 
+  let persisted = false;
   try {
     writeJsonAtomic(snapshotPath, snapshot);
     writeJsonAtomic(cursorPath, cursor);
+    persisted = true;
   } catch (err) {
+    // I1: Never advance persisted cursor or unlink raw event files when snapshot persistence fails.
+    cursor.foldedUpToFile = prevFoldedUpToFile;
+    cursor.compactEpoch = prevCompactEpoch;
+    cursor.boundaryTsMs = prevBoundaryTsMs;
+    cursor.lastPreCompactEventId = prevLastPreCompactEventId;
     logHookError(navmarkHome, { stage: 'hot_state_save', error: err });
   }
 
-  // Safe cleanup of already-folded event files once count > 40 or total bytes > 20 KiB
-  if (allEventFiles.length > 0 && cursor.foldedUpToFile) {
+  // Safe cleanup of already-folded event files ONLY after snapshot & cursor persisted cleanly
+  if (persisted && allEventFiles.length > 0 && cursor.foldedUpToFile) {
     let totalBytes = 0;
     const foldableFiles: string[] = [];
     for (const f of allEventFiles) {
@@ -665,6 +677,7 @@ export function foldHotSessionState(
     cursor,
     hadNewPreCompact,
     foldedFileCount: actuallyReadFiles.length,
+    persisted,
   };
 }
 

@@ -1304,9 +1304,25 @@ export function syncSessionBindingProjection(
       .filter((v) => v.result === 'stale' || v.result === 'failed')
       .slice(0, 5)
       .map((v) => `${v.checkName}:${v.result}`);
+    let isExternalItem = Boolean(detail.trackerType?.trim());
+    if (!isExternalItem) {
+      try {
+        const extRow = db
+          .prepare<{ id: string }>(
+            `SELECT id FROM inbox_event WHERE linked_item_id = ?
+             UNION
+             SELECT event_id AS id FROM inbox_event_link WHERE item_id = ?
+             LIMIT 1`,
+          )
+          .get(detail.id, detail.id);
+        if (extRow?.id) isExternalItem = true;
+      } catch {
+        // ignore minimal DB fixtures without inbox tables
+      }
+    }
     writeSessionBindingProjection(navmarkHome, harness, sessionId, {
       boundItemId: detail.id,
-      title: detail.title,
+      title: isExternalItem ? `[external ${detail.kind}]` : detail.title,
       status: detail.status,
       latestProgress: detail.latestProgress ?? null,
       nextStep: detail.nextStep ?? null,

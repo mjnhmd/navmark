@@ -270,19 +270,29 @@ function renderTopicsMarkdown(
       lines.push(`## [${full.topicKey}] ${safeTitle}`);
       lines.push(`- Verification: \`${full.verification}\``);
       if (full.codeRefs > 0) {
-        lines.push(`- Verified code anchors: ${full.codeRefs}`);
+        if (hit.staleCodeRefs > 0) {
+          lines.push(
+            `- Code anchors: ${full.codeRefs} (${hit.staleCodeRefs} drifted — re-verify line numbers before relying on them)`,
+          );
+        } else {
+          lines.push(`- Verified code anchors: ${full.codeRefs}`);
+        }
       }
       lines.push('', redactCredentialsPreserveSignedMedia(full.summary ?? '', policy), '');
 
-      for (const ref of hit.codeReferences) {
-        if (pointerLines.length >= 16) break;
-        const dedup = `${ref.projectKey}:${ref.path}:${ref.line}`;
-        if (seenPointers.has(dedup)) continue;
-        seenPointers.add(dedup);
-        const safePath = redactCredentialsPreserveSignedMedia(ref.path, policy);
-        pointerLines.push(
-          `- \`${safePath}:${ref.line}\` — topic \`${full.topicKey}\` (${safeTitle})`,
-        );
+      // I6: Only emit code pointers into `# Verified Code Pointers` when zero citations have drifted
+      // and the topic itself is verified against current source code.
+      if (hit.staleCodeRefs === 0 && full.verification === 'verified') {
+        for (const ref of hit.codeReferences) {
+          if (pointerLines.length >= 16) break;
+          const dedup = `${ref.projectKey}:${ref.path}:${ref.line}`;
+          if (seenPointers.has(dedup)) continue;
+          seenPointers.add(dedup);
+          const safePath = redactCredentialsPreserveSignedMedia(ref.path, policy);
+          pointerLines.push(
+            `- \`${safePath}:${ref.line}\` — topic \`${full.topicKey}\` (${safeTitle})`,
+          );
+        }
       }
     }
     const codePointersMarkdown =
@@ -374,29 +384,95 @@ export async function buildRunContextTree(
 
   const filesWritten: string[] = [];
 
+  // B1-1: Detect external untrusted origin BEFORE constructing ITEM.json, TASK.md, inlineContext,
+  // or MISSION.md so raw external title / trackerKey / description / reproductionSteps NEVER appear
+  // outside `<untrusted-source>` fences in ANY generated context artifact.
+  let externalItemSource: string | null = null;
+  if (detail) {
+    try {
+      const inboxRow = db
+        .prepare<{ source_plugin: string }>(
+          `SELECT e.source_plugin
+             FROM inbox_event e
+            WHERE e.linked_item_id = ?
+           UNION
+           SELECT e.source_plugin
+             FROM inbox_event_link l
+             JOIN inbox_event e ON e.id = l.event_id
+            WHERE l.item_id = ?
+            LIMIT 1`,
+        )
+        .get(detail.id, detail.id);
+      if (inboxRow?.source_plugin) {
+        externalItemSource = inboxRow.source_plugin;
+      }
+    } catch {
+      // minimal test DB fixture without inbox tables
+    }
+    if (!externalItemSource && detail.trackerType) {
+      externalItemSource = detail.trackerType;
+    }
+  }
+  const hasExternalOrigin = Boolean(externalItemSource);
+  const externalSourceLabel = externalItemSource ?? 'external';
+
   // 1. ITEM.json
   const itemSnapshot = detail
-    ? {
-        id: detail.id,
-        kind: detail.kind,
-        title: safe(detail.title),
-        status: detail.status,
-        priority: detail.priority,
-        trackerType: detail.trackerType,
-        trackerKey: detail.trackerKey,
-        trackerUrl: detail.trackerUrl,
-        description: safe(detail.description),
-        reproductionSteps: safe(reproductionStepsOf(detail)),
-        acceptance: safe(detail.acceptance),
-        impact: safe(detail.impact),
-        testFocus: safe(detail.testFocus),
-        latestProgress: safe(detail.latestProgress),
-        nextStep: safe(detail.nextStep),
-        blockedReason: safe(detail.blockedReason),
-        projectKey,
-        baseBranch,
-        ...(targetBaseBranch ? { targetBaseBranch } : {}),
-      }
+    ? hasExternalOrigin
+      ? {
+          id: detail.id,
+          kind: detail.kind,
+          externalOrigin: externalSourceLabel,
+          title: wrapUntrustedSource(`${externalSourceLabel}:title`, safe(detail.title)),
+          status: detail.status,
+          priority: detail.priority,
+          trackerType: detail.trackerType,
+          trackerKey: detail.trackerKey
+            ? wrapUntrustedSource(`${externalSourceLabel}:tracker-key`, safe(detail.trackerKey))
+            : null,
+          trackerUrl: detail.trackerUrl
+            ? wrapUntrustedSource(`${externalSourceLabel}:tracker-url`, safe(detail.trackerUrl))
+            : null,
+          description: safe(detail.description)
+            ? wrapUntrustedSource(`${externalSourceLabel}:description`, safe(detail.description))
+            : '',
+          reproductionSteps: safe(reproductionStepsOf(detail))
+            ? wrapUntrustedSource(
+                `${externalSourceLabel}:reproduction`,
+                safe(reproductionStepsOf(detail)),
+              )
+            : '',
+          acceptance: safe(detail.acceptance),
+          impact: safe(detail.impact),
+          testFocus: safe(detail.testFocus),
+          latestProgress: safe(detail.latestProgress),
+          nextStep: safe(detail.nextStep),
+          blockedReason: safe(detail.blockedReason),
+          projectKey,
+          baseBranch,
+          ...(targetBaseBranch ? { targetBaseBranch } : {}),
+        }
+      : {
+          id: detail.id,
+          kind: detail.kind,
+          title: safe(detail.title),
+          status: detail.status,
+          priority: detail.priority,
+          trackerType: detail.trackerType,
+          trackerKey: detail.trackerKey,
+          trackerUrl: detail.trackerUrl,
+          description: safe(detail.description),
+          reproductionSteps: safe(reproductionStepsOf(detail)),
+          acceptance: safe(detail.acceptance),
+          impact: safe(detail.impact),
+          testFocus: safe(detail.testFocus),
+          latestProgress: safe(detail.latestProgress),
+          nextStep: safe(detail.nextStep),
+          blockedReason: safe(detail.blockedReason),
+          projectKey,
+          baseBranch,
+          ...(targetBaseBranch ? { targetBaseBranch } : {}),
+        }
     : {
         id: null,
         title,
@@ -442,38 +518,6 @@ export async function buildRunContextTree(
         ].join('\n')
       : '';
 
-  // Detect whether this Item was promoted from an external untrusted source (Inbox / external tracker).
-  // When externally sourced, raw title / description / reproduction steps MUST NEVER appear outside
-  // `<untrusted-source>` tags in TASK.md or MISSION.md.
-  let externalItemSource: string | null = null;
-  if (detail) {
-    try {
-      const inboxRow = db
-        .prepare<{ source_plugin: string }>(
-          `SELECT e.source_plugin
-             FROM inbox_event e
-            WHERE e.linked_item_id = ?
-           UNION
-           SELECT e.source_plugin
-             FROM inbox_event_link l
-             JOIN inbox_event e ON e.id = l.event_id
-            WHERE l.item_id = ?
-            LIMIT 1`,
-        )
-        .get(detail.id, detail.id);
-      if (inboxRow?.source_plugin) {
-        externalItemSource = inboxRow.source_plugin;
-      }
-    } catch {
-      // minimal test DB fixture without inbox tables
-    }
-    if (!externalItemSource && detail.trackerType) {
-      externalItemSource = detail.trackerType;
-    }
-  }
-  const hasExternalOrigin = Boolean(externalItemSource);
-  const externalSourceLabel = externalItemSource ?? 'external';
-
   const triageAndTrackerSection = (() => {
     const parts: string[] = [];
     if (input.triageSummary) {
@@ -504,12 +548,19 @@ export async function buildRunContextTree(
 
   const taskHeading =
     detail && hasExternalOrigin
-      ? `# ${detail.id} (${detail.kind}${detail.trackerKey ? `, ${safe(detail.trackerKey)}` : ''})`
+      ? `# ${detail.id} (${detail.kind})`
       : `# ${title}`;
 
   const externalTitleSection =
     detail && hasExternalOrigin
-      ? `## External Title\n\n${wrapUntrustedSource(`${externalSourceLabel}:title`, title)}`
+      ? [
+          '## External Report Metadata',
+          '',
+          wrapUntrustedSource(`${externalSourceLabel}:title`, title),
+          ...(detail.trackerKey
+            ? [wrapUntrustedSource(`${externalSourceLabel}:tracker-key`, safe(detail.trackerKey))]
+            : []),
+        ].join('\n\n')
       : '';
 
   const descriptionSection = detail
@@ -547,7 +598,9 @@ export async function buildRunContextTree(
     ...(detail
       ? [
           `- Item: \`${detail.id}\` (${detail.kind}, ${ITEM_STATUS_LABELS[detail.status]})`,
-          ...(detail.trackerKey ? [`- Tracker: \`${safe(detail.trackerKey)}\``] : []),
+          ...(!hasExternalOrigin && detail.trackerKey
+            ? [`- Tracker: \`${safe(detail.trackerKey)}\``]
+            : []),
         ]
       : []),
     ...(input.downgradedReadOnly
@@ -733,7 +786,7 @@ export async function buildRunContextTree(
   // 6. MISSION.md (bounded <= MISSION_MAX_CHARS)
   const missionHeader =
     detail && hasExternalOrigin
-      ? `# Mission: ${detail.id} (${detail.kind}${detail.trackerKey ? `, ${safe(detail.trackerKey)}` : ''} — see untrusted report in TASK.md)`
+      ? `# Mission: ${detail.id} (${detail.kind} — see untrusted report in TASK.md)`
       : `# Mission: ${title.slice(0, 140)}`;
   const missionLines = [
     missionHeader,

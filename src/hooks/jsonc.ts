@@ -41,18 +41,28 @@ export function stripJsoncCommentsAndTrailingCommas(raw: string): string {
     }
 
     if (ch === '/' && next === '/') {
+      withoutComments.push(' ');
       i += 2;
       while (i < raw.length && raw[i] !== '\n') i += 1;
       continue;
     }
 
     if (ch === '/' && next === '*') {
+      withoutComments.push(' ');
       i += 2;
-      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) {
+      let closed = false;
+      while (i < raw.length) {
+        if (raw[i] === '*' && raw[i + 1] === '/') {
+          i += 2;
+          closed = true;
+          break;
+        }
         if (raw[i] === '\n') withoutComments.push('\n');
         i += 1;
       }
-      if (i < raw.length) i += 2;
+      if (!closed) {
+        throw new ValidationError('Unterminated block comment (/* ... */) in JSONC config.');
+      }
       continue;
     }
 
