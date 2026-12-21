@@ -30,6 +30,7 @@ import {
   startAutomationRun,
 } from '../domain/automationAudit.js';
 import {
+  confirmWrongRepoSample,
   consolidatePluginLearningRules,
   consolidateWrongRepoPolicies,
   markWrongRepoSampleDisputed,
@@ -933,6 +934,7 @@ export async function runAgentPipeline(
           title: item?.title ?? runTitle,
           reason: effectiveReport.reason,
           evidenceVerified,
+          pendingReroute: willAutoReroute,
           skipConsolidate: deferConsolidation,
         });
         correctionSampleId = corr.sample.id;
@@ -975,6 +977,7 @@ export async function runAgentPipeline(
         runContextDir: runCtx.runContextDir,
       });
       mainSessionSettled = true;
+      notifyMainSessionStarted(settledSid);
 
       if (workspace.managedWorktree) {
         db.prepare(
@@ -1115,6 +1118,7 @@ export async function runAgentPipeline(
                 `Ping-pong disputed: target ${resolvedTarget.projectKey} also reported wrong_repo`,
               );
             } else {
+              confirmWrongRepoSample(db, correctionSampleId);
               consolidateWrongRepoPolicies(db);
               if (registeredConsolidationRules.length > 0) {
                 consolidatePluginLearningRules(db, registeredConsolidationRules);
@@ -2636,6 +2640,8 @@ export interface StartManagedRuntimeSessionInput {
   inboxEventId?: string | null;
   inboxEventRef?: string | null;
   untrustedBlocks?: readonly UntrustedSourceBlock[];
+  /** Override the 15s wait before returning a fallback `queued` session (primarily for tests). */
+  startTimeoutMs?: number;
 }
 
 export interface StartManagedRuntimeSessionResult {
@@ -2735,6 +2741,7 @@ export async function startManagedRuntimeSession(
 
   let initialSessionId: string | null = null;
   let activeSessionId: string | null = null;
+  let fallbackQueuedSessionId: string | null = null;
   let capturedWorkspace: AcquiredExecutionWorkspace | null = null;
   let callerReturned = false;
   let resolveStarted!: (sid: string) => void;
@@ -2742,9 +2749,41 @@ export async function startManagedRuntimeSession(
     resolveStarted = r;
   });
 
+  const effectiveInboxEventId = opts.inboxEventId ?? inboxEventRef;
+  const settleFallbackQueuedSession = (
+    nextStatus: 'superseded' | 'failed',
+    message?: string,
+    supersededBySessionId?: string,
+  ) => {
+    const qSid = fallbackQueuedSessionId;
+    if (!qSid) return;
+    fallbackQueuedSessionId = null;
+    try {
+      if (supersededBySessionId && effectiveInboxEventId) {
+        updateInboxEventDispatchedSessionIfMatches(db, effectiveInboxEventId, {
+          previousSessionId: qSid,
+          nextSessionId: supersededBySessionId,
+        });
+      }
+      const existingQ = getAgentSession(db, qSid);
+      if (existingQ && !existingQ.settled) {
+        updateAgentSessionStatus(db, qSid, {
+          status: nextStatus,
+          settled: true,
+          ...(message ? { lastAssistantMessage: message } : {}),
+        });
+      }
+    } catch {
+      // ignore if DB was closed on server shutdown
+    }
+  };
+
   const recordActiveMainSession = (sid: string) => {
     if (!sid) return;
     activeSessionId = sid;
+    if (fallbackQueuedSessionId && fallbackQueuedSessionId !== sid) {
+      settleFallbackQueuedSession('superseded', `Superseded by session ${sid}`, sid);
+    }
     if (!initialSessionId) {
       initialSessionId = sid;
       resolveStarted(sid);
@@ -2797,48 +2836,64 @@ export async function startManagedRuntimeSession(
     },
   });
 
-  // Prevent unhandled rejections when background execution finishes minutes later
-  pipelinePromise.catch((err) => {
-    if (!callerReturned) return;
-    try {
-      const msg = redactText(err instanceof Error ? err.message : String(err)).slice(0, 280);
-      if (activeSessionId) {
-        const existing = getAgentSession(db, activeSessionId);
-        if (existing && !existing.settled) {
-          updateAgentSessionStatus(db, activeSessionId, {
-            status: 'failed',
-            settled: true,
-            lastAssistantMessage: msg,
-          });
+  // Reconcile any timeout fallback `queued` session when background execution settles
+  pipelinePromise
+    .then((res) => {
+      if (!fallbackQueuedSessionId) return;
+      settleFallbackQueuedSession(
+        res.status === 'circuit_broken' ? 'failed' : 'superseded',
+        res.editSummary ?? `Pipeline finished (${res.status})`,
+        res.sessionId ?? undefined,
+      );
+    })
+    .catch((err) => {
+      if (!callerReturned) return;
+      try {
+        const msg = redactText(err instanceof Error ? err.message : String(err)).slice(0, 280);
+        if (fallbackQueuedSessionId) {
+          settleFallbackQueuedSession('failed', msg);
         }
+        if (activeSessionId) {
+          const existing = getAgentSession(db, activeSessionId);
+          if (existing && !existing.settled) {
+            updateAgentSessionStatus(db, activeSessionId, {
+              status: 'failed',
+              settled: true,
+              lastAssistantMessage: msg,
+            });
+          }
+        }
+        recordAutomationStep(db, {
+          stage: 'guard',
+          module: 'agent_execution',
+          action: 'background_pipeline_failed',
+          targetKind: itemId ? 'item' : 'agent_runtime',
+          targetId: itemId ?? opts.runtime.id,
+          title: `Background session execution failed (${opts.runtime.id})`,
+          reason: msg,
+          status: 'warning',
+        });
+      } catch {
+        // ignore if DB was already closed on server shutdown
       }
-      recordAutomationStep(db, {
-        stage: 'guard',
-        module: 'agent_execution',
-        action: 'background_pipeline_failed',
-        targetKind: itemId ? 'item' : 'agent_runtime',
-        targetId: itemId ?? opts.runtime.id,
-        title: `Background session execution failed (${opts.runtime.id})`,
-        reason: msg,
-        status: 'warning',
-      });
-    } catch {
-      // ignore if DB was already closed on server shutdown
-    }
-  });
+    });
 
   type RaceWinner =
     | { kind: 'started'; sessionId: string }
     | { kind: 'settled'; result: PipelineRunResult }
     | { kind: 'timeout' };
 
+  const startTimeoutMs =
+    typeof opts.startTimeoutMs === 'number' && opts.startTimeoutMs > 0
+      ? opts.startTimeoutMs
+      : 15_000;
   let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
   try {
     const winner: RaceWinner = await Promise.race([
       startedPromise.then((sessionId): RaceWinner => ({ kind: 'started', sessionId })),
       pipelinePromise.then((result): RaceWinner => ({ kind: 'settled', result })),
       new Promise<RaceWinner>((resolveTimeout) => {
-        timeoutTimer = setTimeout(() => resolveTimeout({ kind: 'timeout' }), 15_000);
+        timeoutTimer = setTimeout(() => resolveTimeout({ kind: 'timeout' }), startTimeoutMs);
         timeoutTimer.unref?.();
       }),
     ]);
@@ -2906,7 +2961,9 @@ export async function startManagedRuntimeSession(
       };
     }
 
-    return createFallbackQueuedSession();
+    const fallback = createFallbackQueuedSession();
+    fallbackQueuedSessionId = fallback.session.sessionId;
+    return fallback;
   } finally {
     callerReturned = true;
     if (timeoutTimer) clearTimeout(timeoutTimer);

@@ -254,6 +254,12 @@ export function listNegativeSamples(
            AND (tn.status = 'dismissed' OR tn.inject_to_ai = 0)
         )`,
     );
+    clauses.push(
+      `COALESCE(json_extract(context_snapshot, '$.disputed'), 0) = 0`,
+    );
+    clauses.push(
+      `COALESCE(json_extract(context_snapshot, '$.pendingReroute'), 0) = 0`,
+    );
   }
   const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
   const rows = db
@@ -375,8 +381,28 @@ export interface RecordWrongRepoCorrectionInput {
   title?: string | null;
   reason?: string | null;
   evidenceVerified?: boolean;
+  pendingReroute?: boolean;
   skipConsolidate?: boolean;
   userTag?: string | null;
+}
+
+export function confirmWrongRepoSample(db: Db, sampleId: number): void {
+  const row = db
+    .prepare<{ context_snapshot: string }>(
+      'SELECT context_snapshot FROM negative_sample WHERE id = ?',
+    )
+    .get(sampleId);
+  if (!row) return;
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = JSON.parse(row.context_snapshot || '{}') as Record<string, unknown>;
+  } catch {
+    parsed = {};
+  }
+  parsed.pendingReroute = false;
+  db.prepare(
+    'UPDATE negative_sample SET context_snapshot = ?, updated_at = ? WHERE id = ?',
+  ).run(JSON.stringify(parsed), nowIso(), sampleId);
 }
 
 export function markWrongRepoSampleDisputed(db: Db, sampleId: number, detail?: string): void {
@@ -393,6 +419,7 @@ export function markWrongRepoSampleDisputed(db: Db, sampleId: number, detail?: s
     parsed = {};
   }
   parsed.evidenceVerified = false;
+  parsed.pendingReroute = false;
   parsed.disputed = true;
   if (detail) parsed.disputedDetail = redactText(detail).slice(0, 220);
   db.prepare(
@@ -495,7 +522,7 @@ export function consolidateWrongRepoPolicies(
     } catch {
       parsedSnapshot = {};
     }
-    if (parsedSnapshot.disputed === true) continue;
+    if (parsedSnapshot.disputed === true || parsedSnapshot.pendingReroute === true) continue;
     const key = `${r.ai_wrong_action}\u0000${r.human_right_action}`;
     const bucket = groups.get(key) ?? {
       aiWrongAction: r.ai_wrong_action,
@@ -516,8 +543,8 @@ export function consolidateWrongRepoPolicies(
 
     const slug = `auto_route_${createHash('sha256').update(`${fromKey}->${toKey}`).digest('hex').slice(0, 12)}`;
     const existing = db
-      .prepare<{ id: number; status: string; inject_to_ai: number }>(
-        'SELECT id, status, inject_to_ai FROM tuning_note WHERE slug = ?',
+      .prepare<{ id: number; status: string; inject_to_ai: number; answered_at: string | null }>(
+        'SELECT id, status, inject_to_ai, answered_at FROM tuning_note WHERE slug = ?',
       )
       .get(slug);
 
@@ -561,15 +588,15 @@ export function consolidateWrongRepoPolicies(
           `INSERT INTO tuning_note (
              slug, category, module, priority, title, context_text, question,
              suggested_options_json, evidence_json, status, user_answer, inject_to_ai, answered_at, created_at, updated_at
-           ) VALUES (?, 'project_mapping', 'inbox', 'high', ?, ?, 'Auto-learned repository routing boundary from verified misrouting corrections', '[]', '[]', 'applied', ?, 1, ?, ?, ?)`,
+           ) VALUES (?, 'project_mapping', 'inbox', 'high', ?, ?, 'Auto-learned repository routing boundary from verified misrouting corrections', '[]', '[]', 'applied', ?, 1, NULL, ?, ?)`,
         )
-        .run(slug, title, contextText, policyAnswer, now, now, now);
+        .run(slug, title, contextText, policyAnswer, now, now);
       noteId = Number(res.lastInsertRowid);
       touched += 1;
     } else if (existing.status === 'dismissed' || existing.inject_to_ai === 0) {
       // Respect user dismissal / opt-out, only record sample linkage below
-    } else if (existing.status === 'answered') {
-      // Preserve human-authored answer & title; only refresh context evidence
+    } else if (existing.status === 'answered' || existing.answered_at !== null) {
+      // Preserve human-authored answer & title (including UI Apply which writes status='applied' + answered_at); only refresh context evidence
       db.prepare(
         `UPDATE tuning_note
             SET context_text = ?,
@@ -642,6 +669,7 @@ export function recordWrongRepoCorrection(
       title: cleanTitle || null,
       reason: cleanReason || null,
       evidenceVerified: Boolean(input.evidenceVerified),
+      ...(input.pendingReroute ? { pendingReroute: true } : {}),
     },
     counterExample,
     userTag:
@@ -698,8 +726,8 @@ export function upsertLearnedTuningPolicy(
   const now = nowIso();
 
   const existing = db
-    .prepare<{ id: number; status: string; inject_to_ai: number }>(
-      'SELECT id, status, inject_to_ai FROM tuning_note WHERE slug = ?',
+    .prepare<{ id: number; status: string; inject_to_ai: number; answered_at: string | null }>(
+      'SELECT id, status, inject_to_ai, answered_at FROM tuning_note WHERE slug = ?',
     )
     .get(slug);
 
@@ -707,7 +735,7 @@ export function upsertLearnedTuningPolicy(
     if (existing.status === 'dismissed' || existing.inject_to_ai === 0) {
       return { noteId: existing.id, created: false, skippedDismissed: true };
     }
-    if (existing.status === 'answered') {
+    if (existing.status === 'answered' || existing.answered_at !== null) {
       db.prepare(
         `UPDATE tuning_note
             SET context_text = ?,
@@ -735,7 +763,7 @@ export function upsertLearnedTuningPolicy(
       `INSERT INTO tuning_note (
          slug, category, module, priority, title, context_text, question,
          suggested_options_json, evidence_json, status, user_answer, inject_to_ai, answered_at, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '[]', 'applied', ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '[]', 'applied', ?, ?, NULL, ?, ?)`,
     )
     .run(
       slug,
@@ -747,7 +775,6 @@ export function upsertLearnedTuningPolicy(
       question,
       policyAnswer,
       draft.injectToAi === false ? 0 : 1,
-      now,
       now,
       now,
     );
@@ -817,7 +844,9 @@ export function consolidatePluginLearningRules(
 
     const minSize = Math.max(1, rule.minClusterSize ?? 2);
     for (const cluster of clusters.values()) {
-      const eligibleSamples = cluster.samples.filter((s) => s.contextSnapshot?.disputed !== true);
+      const eligibleSamples = cluster.samples.filter(
+        (s) => s.contextSnapshot?.disputed !== true && s.contextSnapshot?.pendingReroute !== true,
+      );
       if (eligibleSamples.length === 0) continue;
 
       const slugHash = createHash('sha256')
@@ -1031,7 +1060,7 @@ export function consolidateNegativeSamples(
           `INSERT INTO tuning_note (
              slug, category, module, priority, title, context_text, question,
              suggested_options_json, evidence_json, status, user_answer, inject_to_ai, answered_at, created_at, updated_at
-           ) VALUES (?, 'improvement', ?, 'normal', ?, ?, 'Auto-consolidated from repeated corrections', '[]', '[]', 'applied', ?, 1, ?, ?, ?)`,
+           ) VALUES (?, 'improvement', ?, 'normal', ?, ?, 'Auto-consolidated from repeated corrections', '[]', '[]', 'applied', ?, 1, NULL, ?, ?)`,
         )
         .run(
           slug,
@@ -1039,7 +1068,6 @@ export function consolidateNegativeSamples(
           `Auto-consolidated policy: ${grp.module} / ${grp.ai_wrong_action}`,
           examples.slice(0, 1000),
           policyAnswer,
-          now,
           now,
           now,
         );

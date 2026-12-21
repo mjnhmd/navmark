@@ -1489,4 +1489,267 @@ describe('Wrong-Repository Detection, Auto-Reroute & Self-Learning Routing Loop'
     expect(getAgentSession(db, 'ext-wr-1')?.status).toBe('wrong_repo');
     expect(getAgentSession(db, 'ext-wr-1')?.settled).toBe(true);
   });
+
+  it('settles timeout fallback queued session Q, rebinds Q -> A -> B, isolates pendingReroute/disputed samples, and protects human-applied tuning answers', async () => {
+    const repoA = join(tempDir, 'repos', 'timeout-a');
+    const repoB = join(tempDir, 'repos', 'timeout-b');
+    initGitRepo(repoA, 'https://github.com/acme/timeout-a.git', { 'src/a.ts': 'export const a = 1;\n' });
+    initGitRepo(repoB, 'https://github.com/acme/timeout-b.git', { 'src/b.ts': 'export const b = 1;\n' });
+
+    const projA = addProjectByRemote(db, 'https://github.com/acme/timeout-a.git');
+    const projB = addProjectByRemote(db, 'https://github.com/acme/timeout-b.git');
+    registerCheckout(db, projA.id, repoA);
+    registerCheckout(db, projB.id, repoB);
+
+    ingestInboxBatch(db, 'webhook', {
+      events: [
+        {
+          externalEventId: 'evt-timeout-1',
+          channelId: 'chan-t',
+          channelType: 'group_chat',
+          channelName: 'TimeoutRoom',
+          sender: 'qa',
+          title: 'Timeout fallback reroute test',
+          kind: 'bug',
+          firstTsMs: 1_000,
+          lastTsMs: 2_000,
+          inputFingerprint: 'fp-timeout-1',
+          payload: { description: 'slow startup' },
+        },
+      ],
+    });
+    const ev = db
+      .prepare<{ id: string }>("SELECT id FROM inbox_event WHERE external_event_id = 'evt-timeout-1'")
+      .get()!;
+    const bug = createItem(db, {
+      kind: 'bug',
+      title: 'Timeout fallback reroute test',
+      projects: [projA.projectKey],
+      actor: 'ai',
+    }).item;
+
+    let releaseStartA!: () => void;
+    const startAGate = new Promise<void>((r) => {
+      releaseStartA = r;
+    });
+    let sessionBRunningResolve!: () => void;
+    const sessionBRunning = new Promise<void>((r) => {
+      sessionBRunningResolve = r;
+    });
+    let releaseB!: () => void;
+    const finishBGate = new Promise<void>((r) => {
+      releaseB = r;
+    });
+
+    const slowRt: AgentRuntimePlugin = {
+      id: 'mock-slow-start',
+      displayName: 'Mock Slow Start',
+      capabilities: {
+        structuredOutput: 'cli_json_schema',
+        supportsResume: true,
+        enforcesReadOnlySandbox: false,
+        openDesktopApp: false,
+        archiveQuotaRelease: false,
+        subSessionRoles: false,
+        externalSessionSync: true,
+      },
+      async probeStatus() {
+        return { installed: true, reachable: true };
+      },
+      async executeStage<T>(req: StageExecutionRequest) {
+        if (req.projectKey === projA.projectKey) {
+          await startAGate;
+          req.onStreamEvent?.({
+            kind: 'status',
+            text: 'Started mock-slow-start session slow-sess-a',
+            timestamp: '2026-12-21T00:00:00.000Z',
+          });
+          return {
+            externalSessionId: 'slow-sess-a',
+            structured: {
+              summary: 'Wrong repo: belongs to timeout-b',
+              rootCauseMechanism: 'wrong repo',
+              touchedFiles: [],
+              openedRuleIds: [],
+              detours: [],
+              wrongRepository: {
+                detected: true,
+                suggestedProjectKey: projB.projectKey,
+                reason: 'Confirmed file lives in acme/timeout-b rather than acme/timeout-a.',
+              },
+            } as unknown as T,
+            rawLastMessage: 'wrong repo',
+            usage: { promptTokens: 40, completionTokens: 15, cachedTokens: 0, estimated: false },
+          };
+        }
+        req.onStreamEvent?.({
+          kind: 'status',
+          text: 'Started mock-slow-start session slow-sess-b',
+          timestamp: '2026-12-21T00:00:01.000Z',
+        });
+        sessionBRunningResolve();
+        await finishBGate;
+        return {
+          externalSessionId: 'slow-sess-b',
+          structured: {
+            summary: 'Ping-pong: actually belongs to timeout-a',
+            rootCauseMechanism: 'ping-pong',
+            touchedFiles: [],
+            openedRuleIds: [],
+            detours: [],
+            wrongRepository: {
+              detected: true,
+              suggestedProjectKey: projA.projectKey,
+              reason: 'Confirmed file actually lives in acme/timeout-a rather than acme/timeout-b.',
+            },
+          } as unknown as T,
+          rawLastMessage: 'ping-pong',
+          usage: { promptTokens: 40, completionTokens: 15, cachedTokens: 0, estimated: false },
+        };
+      },
+    };
+
+    // 1. Timeout returns fallback queued session Q
+    const launched = await startManagedRuntimeSession(db, {
+      runtime: slowRt,
+      projectKey: projA.projectKey,
+      cwd: repoA,
+      itemId: bug.id,
+      inboxEventId: ev.id,
+      inboxEventRef: ev.id,
+      origin: 'navmark_auto',
+      title: bug.title,
+      enableForensic: false,
+      enableReview: false,
+      startTimeoutMs: 25,
+    });
+    const qSid = launched.session.sessionId;
+    expect(launched.session.status).toBe('queued');
+    expect(launched.session.settled).toBe(false);
+
+    // Caller binds inbox_event to Q
+    updateInboxEventStatus(db, ev.id, {
+      handlingStatus: 'processed',
+      handlingSource: 'ai',
+      dispatchedSessionId: qSid,
+    });
+
+    // Release A -> A starts (superseding Q and rebinding Q -> A), detects wrong repo, starts B (rebinding A -> B)
+    releaseStartA();
+    await sessionBRunning;
+
+    expect(getAgentSession(db, qSid)?.status).toBe('superseded');
+    expect(getAgentSession(db, qSid)?.settled).toBe(true);
+    expect(getInboxEvent(db, ev.id)?.dispatchedSessionId).toBe('slow-sess-b');
+
+    // 2. While B is still running, A's sample is `pendingReroute=true`:
+    // global consolidation MUST NOT prematurely promote A->B, and prompt injection MUST NOT expose it!
+    consolidateWrongRepoPolicies(db);
+    expect(listTuningNotes(db, { category: 'project_mapping' })).toHaveLength(0);
+    expect(negativeSamplesPromptBlock(db, 'inbox')).toBe('');
+
+    // Release B -> B reports ping-pong `wrong_repo` -> both samples marked `disputed=true`
+    releaseB();
+    await new Promise((r) => setTimeout(r, 80));
+
+    consolidateWrongRepoPolicies(db);
+    expect(listTuningNotes(db, { category: 'project_mapping' })).toHaveLength(0);
+    // Neither disputed sample may leak into Negative Samples prompt block!
+    expect(negativeSamplesPromptBlock(db, 'inbox')).toBe('');
+    // Both samples still exist in raw audit listing
+    expect(listNegativeSamples(db, { module: 'inbox' })).toHaveLength(2);
+
+    // 3. Startup failure after timeout MUST settle Q as `failed` so future dispatches are NOT blocked
+    const bugFail = createItem(db, {
+      kind: 'bug',
+      title: 'Timeout then fail before start',
+      projects: [projA.projectKey],
+      actor: 'ai',
+    }).item;
+    let releaseFail!: () => void;
+    const failGate = new Promise<void>((r) => {
+      releaseFail = r;
+    });
+    const failRt: AgentRuntimePlugin = {
+      ...slowRt,
+      id: 'mock-timeout-fail',
+      async executeStage() {
+        await failGate;
+        throw new Error('Runtime died before starting session');
+      },
+    };
+    const launchedFail = await startManagedRuntimeSession(db, {
+      runtime: failRt,
+      projectKey: projA.projectKey,
+      cwd: repoA,
+      itemId: bugFail.id,
+      origin: 'navmark_auto',
+      title: bugFail.title,
+      enableForensic: false,
+      enableReview: false,
+      startTimeoutMs: 25,
+    });
+    expect(launchedFail.session.status).toBe('queued');
+    releaseFail();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(getAgentSession(db, launchedFail.session.sessionId)?.status).toBe('failed');
+    expect(getAgentSession(db, launchedFail.session.sessionId)?.settled).toBe(true);
+
+    // 4. Web UI "Apply" (`answerTuningNote` with `status: 'applied'`) MUST NOT be overwritten on next consolidation
+    const cApplied = recordWrongRepoCorrection(db, {
+      fromProjectKey: 'github.com/acme/ui-a',
+      toProjectKey: 'github.com/acme/ui-b',
+      sourceRef: 'reroute:ui-applied-1',
+      title: 'UI Apply Case 1',
+      reason: 'Confirmed code belongs to acme/ui-b rather than acme/ui-a.',
+      evidenceVerified: true,
+    });
+    expect(cApplied.consolidatedNoteId).toBeTruthy();
+    answerTuningNote(db, cApplied.consolidatedNoteId!, 'Human-applied Web UI routing policy.', {
+      status: 'applied',
+      injectToAi: true,
+    });
+    recordWrongRepoCorrection(db, {
+      fromProjectKey: 'github.com/acme/ui-a',
+      toProjectKey: 'github.com/acme/ui-b',
+      sourceRef: 'reroute:ui-applied-2',
+      title: 'UI Apply Case 2',
+      reason: 'Second confirmed misroute from ui-a to ui-b.',
+      evidenceVerified: true,
+    });
+    const uiAppliedNote = listTuningNotes(db, { status: 'applied' }).find(
+      (n) => n.id === cApplied.consolidatedNoteId,
+    );
+    expect(uiAppliedNote?.userAnswer).toBe('Human-applied Web UI routing policy.');
+    expect(uiAppliedNote?.contextText).toContain('UI Apply Case 2');
+
+    // Same guarantee for plugin-learned policies edited via UI Apply (`status: 'applied'`)
+    const pluginUpsert = upsertLearnedTuningPolicy(db, {
+      slug: 'plugin_demo_ui_applied',
+      category: 'prompt_hint',
+      module: 'agent_execution',
+      priority: 'high',
+      title: 'Auto plugin title',
+      contextText: 'Evidence v1',
+      policyAnswer: 'Auto plugin answer v1',
+    });
+    answerTuningNote(db, pluginUpsert.noteId, 'Human-edited plugin guardrail via Apply button.', {
+      status: 'applied',
+      injectToAi: true,
+    });
+    upsertLearnedTuningPolicy(db, {
+      slug: 'plugin_demo_ui_applied',
+      category: 'prompt_hint',
+      module: 'agent_execution',
+      priority: 'high',
+      title: 'Auto plugin title v2',
+      contextText: 'Evidence v2',
+      policyAnswer: 'Auto plugin answer v2 (must not overwrite)',
+    });
+    const pluginNoteAfter = listTuningNotes(db, { status: 'applied' }).find(
+      (n) => n.id === pluginUpsert.noteId,
+    );
+    expect(pluginNoteAfter?.userAnswer).toBe('Human-edited plugin guardrail via Apply button.');
+    expect(pluginNoteAfter?.contextText).toBe('Evidence v2');
+  });
 });
