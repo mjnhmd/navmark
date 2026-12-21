@@ -27,6 +27,8 @@ import { statusLabel } from '../labels';
 import { PlanetAnchor, SpaceContext } from '../universe/context';
 import { hash, itemNodeId, projectNodeId } from '../universe/model';
 import { CircuitCanvas } from '../components/pipeline/CircuitCanvas';
+import { PipelineDashboard } from '../components/pipeline/PipelineDashboard';
+import { useI18n } from '../i18n';
 import { PipelineFocusList, type FocusTab } from '../components/pipeline/PipelineFocusList';
 import {
   PipelineInspector,
@@ -61,7 +63,7 @@ export interface PipelineOverviewPageProps {
   initialSnapshot?: PipelineOverviewSnapshot;
 }
 
-type OverviewSubMode = 'circuit' | 'focus';
+type OverviewSubMode = 'overview' | 'circuit' | 'focus';
 
 interface QuickTagDockState {
   sampleId: number | null;
@@ -225,6 +227,7 @@ export function PipelineOverviewPage({
   initialSnapshot,
 }: PipelineOverviewPageProps): JSX.Element {
   const space = useContext(SpaceContext);
+  const { pick } = useI18n();
   const graphNodeIds = useMemo(
     () => (space ? new Set(space.graph.nodes.map((n) => n.id)) : null),
     [space],
@@ -234,7 +237,7 @@ export function PipelineOverviewPage({
     () => initialSnapshot ?? createEmptySnapshot(),
   );
   const [loading, setLoading] = useState(!initialSnapshot);
-  const [viewMode, setViewMode] = useState<OverviewSubMode>('circuit');
+  const [viewMode, setViewMode] = useState<OverviewSubMode>('overview');
   const [focusTab, setFocusTab] = useState<FocusTab>('all');
   const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(null);
   const [hoveredProjectKey, setHoveredProjectKey] = useState<string | null>(null);
@@ -293,7 +296,7 @@ export function PipelineOverviewPage({
   }, [loadSnapshot, refreshSignal, initialSnapshot]);
 
   // On-demand Item Detail (plainBrief + harvest + triggeredRules + agentSessions)
-  const selectedItemId = selection.type === 'item' ? selection.id : null;
+  const selectedItemId = viewMode !== 'overview' && selection.type === 'item' ? selection.id : null;
   const selectedItemSessionId = useMemo(() => {
     if (!selectedItemId) return undefined;
     const hit = snapshot.processing.allItems.find((it) => it.id === selectedItemId);
@@ -324,7 +327,7 @@ export function PipelineOverviewPage({
   }, [selectedItemId, selectedItemSessionId]);
 
   // On-demand Wiki Topic Detail (evidence list)
-  const selectedTopicId = selection.type === 'topic' ? selection.id : null;
+  const selectedTopicId = viewMode !== 'overview' && selection.type === 'topic' ? selection.id : null;
   useEffect(() => {
     if (selectedTopicId === null || typeof window === 'undefined') {
       setTopicDetail(null);
@@ -756,6 +759,23 @@ export function PipelineOverviewPage({
     [quickTagDock, quickTagSaving, loadSnapshot, onNotice],
   );
 
+  if (viewMode === 'overview') {
+    return (
+      <div data-testid="pipeline-overview-page">
+        <PipelineDashboard
+          snapshot={snapshot}
+          items={space?.data.items}
+          projects={stripProjects}
+          projectKey={selectedProjectKey}
+          onProject={key => key ? handleToggleProjectFilter(key) : handleResetProjectFilter()}
+          onView={setViewMode}
+          onOpen={onOpenItem}
+          loading={loading}
+        />
+      </div>
+    );
+  }
+
   const q = snapshot.processing.computeQuota;
   const dual = snapshot.evolution.dualTokens;
   const brainLit =
@@ -895,6 +915,15 @@ export function PipelineOverviewPage({
           ) : null}
 
           <div className="po-mode-switch" role="tablist" aria-label="产线总览视图模式">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={false}
+              className="po-mode-btn"
+              onClick={() => setViewMode('overview')}
+            >
+              {pick('Overview', '概览')}
+            </button>
             <button
               type="button"
               role="tab"
