@@ -8,32 +8,43 @@ import { migrate, openDb, type Db } from '../../src/db/index.js';
 import { openSqliteDatabase } from '../../src/db/driver.js';
 import {
   activeTuningPoliciesPromptBlock,
+  answerTuningNote,
+  listAutomationRuns,
   listAutomationSteps,
   listTuningNotes,
   updateTuningNote,
 } from '../../src/domain/automationAudit.js';
 import {
   buildInboxFeatureSignature,
+  consolidatePluginLearningRules,
+  consolidateWrongRepoPolicies,
   isBlockedByNegativeSample,
   listNegativeSamples,
+  negativeSamplesPromptBlock,
   recordImplicitNegativeSample,
   recordWrongRepoCorrection,
+  upsertLearnedTuningPolicy,
 } from '../../src/domain/correctionLoop.js';
+import { createUnifiedExternalSessionSync } from '../../src/domain/externalSessionSync.js';
+import { synthesizeCandidateRules } from '../../src/domain/experienceDistill.js';
 import { graphItemDetail } from '../../src/domain/graph.js';
 import {
   getInboxEvent,
   ingestInboxBatch,
   triagePendingInboxEvents,
+  updateInboxEventStatus,
 } from '../../src/domain/inbox.js';
 import { createItem, getItem, reassignItemProject } from '../../src/domain/items.js';
 import { addProjectByRemote } from '../../src/domain/projects.js';
+import { createRootCause } from '../../src/domain/rules.js';
 import { buildRunContextTree } from '../../src/domain/runContext.js';
 import { runSelfHealPatrol } from '../../src/domain/selfHeal.js';
-import { getAgentSession } from '../../src/domain/agentSessions.js';
+import { getAgentSession, upsertAgentSession } from '../../src/domain/agentSessions.js';
 import { checkPluginTarget, scaffoldPlugin } from '../../src/plugins/scaffolder.js';
 import type { LearningPolicyAdapter, PluginContext } from '../../src/shared/pluginSdk.js';
 import {
   runAgentPipeline,
+  startManagedRuntimeSession,
   type AgentRuntimePlugin,
   type StageExecutionRequest,
 } from '../../src/runtime/index.js';
@@ -855,5 +866,627 @@ describe('Wrong-Repository Detection, Auto-Reroute & Self-Learning Routing Loop'
     const checkRes = await checkPluginTarget(scaffoldDir, { runProbes: true });
     expect(checkRes.ok).toBe(true);
     expect(checkRes.slots.learningPolicies).toEqual(['learn-demo-learning']);
+  });
+
+  it('tracks rerouted session in startManagedRuntimeSession, settles B on failure without corrupting A, and preserves concurrent inbox edits', async () => {
+    const repoA = join(tempDir, 'repos', 'async-a');
+    const repoB = join(tempDir, 'repos', 'async-b');
+    initGitRepo(repoA, 'https://github.com/acme/async-a.git', { 'src/a.ts': 'export const a = 1;\n' });
+    initGitRepo(repoB, 'https://github.com/acme/async-b.git', { 'src/b.ts': 'export const b = 1;\n' });
+
+    const projA = addProjectByRemote(db, 'https://github.com/acme/async-a.git');
+    const projB = addProjectByRemote(db, 'https://github.com/acme/async-b.git');
+    registerCheckout(db, projA.id, repoA);
+    registerCheckout(db, projB.id, repoB);
+
+    ingestInboxBatch(db, 'webhook', {
+      events: [
+        {
+          externalEventId: 'evt-async-1',
+          channelId: 'chan-async',
+          channelType: 'group_chat',
+          channelName: 'AsyncRoom',
+          sender: 'qa',
+          title: 'Async reroute test bug',
+          kind: 'bug',
+          firstTsMs: 1_000,
+          lastTsMs: 2_000,
+          inputFingerprint: 'fp-async-1',
+          payload: { description: 'crash' },
+        },
+      ],
+    });
+    const ev = db.prepare<{ id: string }>('SELECT id FROM inbox_event LIMIT 1').get()!;
+    const bug = createItem(db, {
+      kind: 'bug',
+      title: 'Async reroute test bug',
+      projects: [projA.projectKey],
+      actor: 'ai',
+    }).item;
+
+    let releaseSessionA!: () => void;
+    const sessionAGate = new Promise<void>((r) => {
+      releaseSessionA = r;
+    });
+    let sessionBStartedResolve!: () => void;
+    const sessionBStarted = new Promise<void>((r) => {
+      sessionBStartedResolve = r;
+    });
+    let releaseSessionB!: () => void;
+    const sessionBGate = new Promise<void>((r) => {
+      releaseSessionB = r;
+    });
+
+    const asyncRt: AgentRuntimePlugin = {
+      id: 'mock-async-reroute',
+      displayName: 'Mock Async Reroute',
+      capabilities: {
+        structuredOutput: 'cli_json_schema',
+        supportsResume: true,
+        enforcesReadOnlySandbox: false,
+        openDesktopApp: false,
+        archiveQuotaRelease: false,
+        subSessionRoles: false,
+        externalSessionSync: true,
+      },
+      async probeStatus() {
+        return { installed: true, reachable: true };
+      },
+      async executeStage<T>(req: StageExecutionRequest) {
+        if (req.projectKey === projA.projectKey) {
+          req.onStreamEvent?.({
+            kind: 'status',
+            text: 'Started mock-async-reroute session async-sess-a',
+            timestamp: '2026-12-21T00:00:00.000Z',
+          });
+          await sessionAGate;
+          return {
+            externalSessionId: 'async-sess-a',
+            structured: {
+              summary: 'Code belongs to async-b',
+              rootCauseMechanism: 'wrong repo',
+              touchedFiles: [],
+              openedRuleIds: [],
+              detours: [],
+              wrongRepository: {
+                detected: true,
+                suggestedProjectKey: projB.projectKey,
+                reason: 'Confirmed target file lives in acme/async-b rather than acme/async-a.',
+              },
+            } as unknown as T,
+            rawLastMessage: 'wrong repo',
+            usage: { promptTokens: 50, completionTokens: 20, cachedTokens: 0, estimated: false },
+          };
+        }
+        req.onStreamEvent?.({
+          kind: 'status',
+          text: 'Started mock-async-reroute session async-sess-b',
+          timestamp: '2026-12-21T00:00:01.000Z',
+        });
+        sessionBStartedResolve();
+        await sessionBGate;
+        throw new Error('Simulated timeout inside rerouted session B');
+      },
+    };
+
+    const launched = await startManagedRuntimeSession(db, {
+      runtime: asyncRt,
+      projectKey: projA.projectKey,
+      cwd: repoA,
+      itemId: bug.id,
+      inboxEventId: ev.id,
+      inboxEventRef: ev.id,
+      origin: 'navmark_auto',
+      title: bug.title,
+      enableForensic: false,
+      enableReview: false,
+    });
+    expect(launched.session.sessionId).toBe('async-sess-a');
+
+    // Simulate triage marking inbox event as processed with initial session A
+    updateInboxEventStatus(db, ev.id, {
+      handlingStatus: 'processed',
+      handlingSource: 'ai',
+      dispatchedSessionId: 'async-sess-a',
+    });
+
+    // Let A detect wrong repo and start B
+    releaseSessionA();
+    await sessionBStarted;
+
+    // Immediately while B is running, inbox event is already rebound to B!
+    expect(getInboxEvent(db, ev.id)?.dispatchedSessionId).toBe('async-sess-b');
+
+    // User manually ignores the inbox event while B is still running
+    updateInboxEventStatus(db, ev.id, {
+      handlingStatus: 'ignored',
+      handlingSource: 'human',
+      handlingReason: 'User dismissed duplicate alert',
+    });
+
+    // Now B fails in background
+    releaseSessionB();
+    // Wait briefly for background catch handlers to settle
+    await new Promise((r) => setTimeout(r, 80));
+
+    // A MUST stay `wrong_repo` (settled), B MUST be `failed` (settled), outer run stays `succeeded`
+    expect(getAgentSession(db, 'async-sess-a')?.status).toBe('wrong_repo');
+    expect(getAgentSession(db, 'async-sess-a')?.settled).toBe(true);
+    expect(getAgentSession(db, 'async-sess-b')?.status).toBe('failed');
+    expect(getAgentSession(db, 'async-sess-b')?.settled).toBe(true);
+    const runs = listAutomationRuns(db, { module: 'agent_execution', limit: 10 });
+    expect(runs.some((r) => r.status === 'succeeded' && r.summary?.includes('auto-rerouted'))).toBe(true);
+    expect(runs.some((r) => r.status === 'failed' && r.errorText?.includes('Simulated timeout'))).toBe(true);
+
+    // User's manual `ignored` decision MUST NOT be overwritten back to `processed`
+    expect(getInboxEvent(db, ev.id)?.handlingStatus).toBe('ignored');
+    expect(getInboxEvent(db, ev.id)?.handlingSource).toBe('human');
+  });
+
+  it('prevents contradictory policies on ping-pong, respects explicit detected=false, re-checks wrong_repo after retry_with_directive, and protects inbox re-opened to pending', async () => {
+    const repoX = join(tempDir, 'repos', 'ping-x');
+    const repoY = join(tempDir, 'repos', 'ping-y');
+    initGitRepo(repoX, 'https://github.com/acme/ping-x.git', { 'src/x.ts': 'export const x = 1;\n' });
+    initGitRepo(repoY, 'https://github.com/acme/ping-y.git', { 'src/y.ts': 'export const y = 1;\n' });
+
+    const projX = addProjectByRemote(db, 'https://github.com/acme/ping-x.git');
+    const projY = addProjectByRemote(db, 'https://github.com/acme/ping-y.git');
+    registerCheckout(db, projX.id, repoX);
+    registerCheckout(db, projY.id, repoY);
+
+    const bugPP = createItem(db, {
+      kind: 'bug',
+      title: 'Ambiguous cross-repo ping-pong bug',
+      projects: [projX.projectKey],
+      actor: 'ai',
+    }).item;
+
+    let ppTurn = 0;
+    const pingPongRt: AgentRuntimePlugin = {
+      id: 'mock-fresh-pp',
+      displayName: 'Mock Fresh PP',
+      capabilities: {
+        structuredOutput: 'cli_json_schema',
+        supportsResume: true,
+        enforcesReadOnlySandbox: true,
+        openDesktopApp: false,
+        archiveQuotaRelease: false,
+        subSessionRoles: false,
+        externalSessionSync: false,
+      },
+      async probeStatus() {
+        return { installed: true, reachable: true };
+      },
+      async executeStage<T>(req: StageExecutionRequest) {
+        ppTurn += 1;
+        const other = req.projectKey === projX.projectKey ? projY.projectKey : projX.projectKey;
+        return {
+          externalSessionId: `fresh-pp-${ppTurn}`,
+          structured: {
+            summary: `Belongs to ${other}`,
+            rootCauseMechanism: 'ping-pong',
+            touchedFiles: [],
+            openedRuleIds: [],
+            detours: [],
+            wrongRepository: {
+              detected: true,
+              suggestedProjectKey: other,
+              reason: `Confirmed target implementation belongs to ${other}, not ${req.projectKey}.`,
+            },
+          } as unknown as T,
+          rawLastMessage: 'ping-pong',
+          usage: { promptTokens: 40, completionTokens: 20, cachedTokens: 0, estimated: false },
+        };
+      },
+    };
+
+    const ppRes = await runAgentPipeline(db, {
+      runtime: pingPongRt,
+      projectKey: projX.projectKey,
+      repoRoot: repoX,
+      itemId: bugPP.id,
+      enableForensic: false,
+      enableReview: false,
+      navmarkHome: navHome,
+      homeDir: agentHome,
+      triggerEvolution: false,
+    });
+    expect(ppRes.status).toBe('rerouted');
+    expect(ppRes.reroutedTo?.status).toBe('wrong_repo');
+    // Even after explicit consolidation, ZERO contradictory project_mapping policies are created!
+    consolidateWrongRepoPolicies(db);
+    expect(listTuningNotes(db, { category: 'project_mapping' })).toHaveLength(0);
+    expect(listNegativeSamples(db, { module: 'inbox' })).toHaveLength(2);
+
+    // Explicit `wrongRepository.detected = false` is passed verbatim (NOT null) to plugins,
+    // and retry_with_directive discovering `wrongRepository.detected = true` exits cleanly without review.
+    ingestInboxBatch(db, 'webhook', {
+      events: [
+        {
+          externalEventId: 'evt-retry-wr',
+          channelId: 'chan-r',
+          channelType: 'group_chat',
+          channelName: 'RetryRoom',
+          sender: 'qa',
+          title: 'Retry discovers wrong repo',
+          kind: 'bug',
+          firstTsMs: 1_000,
+          lastTsMs: 2_000,
+          inputFingerprint: 'fp-retry-wr',
+          payload: { description: 'check' },
+        },
+      ],
+    });
+    const evRetry = db
+      .prepare<{ id: string }>("SELECT id FROM inbox_event WHERE external_event_id = 'evt-retry-wr'")
+      .get()!;
+    upsertAgentSession(db, {
+      sessionId: 'retry-wr-a',
+      runtimePlugin: 'mock-retry-wr',
+      origin: 'navmark_auto',
+      projectKey: projX.projectKey,
+      cwd: repoX,
+      status: 'running',
+      settled: false,
+    });
+    updateInboxEventStatus(db, evRetry.id, {
+      handlingStatus: 'processed',
+      handlingSource: 'ai',
+      dispatchedSessionId: 'retry-wr-a',
+    });
+
+    const observedWrongRepoInputs: unknown[] = [];
+    let reviewCalledOnX = false;
+    const retryPolicy: LearningPolicyAdapter = {
+      id: 'retry-check-policy',
+      evaluateExecution(_ctx, input) {
+        observedWrongRepoInputs.push(input.wrongRepository);
+        if (input.stage === 'edit' && input.projectKey === projX.projectKey) {
+          return {
+            ruleId: 'double-check-ownership',
+            healAction: {
+              kind: 'retry_with_directive',
+              directive: 'Double-check whether this actually belongs to ping-y.',
+              reason: 'Need ownership confirmation',
+            },
+            reason: 'Double check',
+          };
+        }
+        return null;
+      },
+    };
+
+    const retryRt: AgentRuntimePlugin = {
+      ...pingPongRt,
+      id: 'mock-retry-wr',
+      async executeStage<T>(req: StageExecutionRequest) {
+        if (req.stage === 'review' && req.projectKey === projX.projectKey) {
+          reviewCalledOnX = true;
+        }
+        if (req.projectKey === projX.projectKey && !req.resumeExternalSessionId) {
+          return {
+            externalSessionId: 'retry-wr-a',
+            structured: {
+              summary: 'Initial check inconclusive, no edits',
+              rootCauseMechanism: '',
+              touchedFiles: [],
+              openedRuleIds: [],
+              detours: [],
+              wrongRepository: { detected: false, suggestedProjectKey: null, reason: '' },
+            } as unknown as T,
+            rawLastMessage: 'inconclusive',
+            usage: { promptTokens: 40, completionTokens: 20, cachedTokens: 0, estimated: false },
+          };
+        }
+        if (req.projectKey === projX.projectKey && req.resumeExternalSessionId === 'retry-wr-a') {
+          return {
+            externalSessionId: 'retry-wr-a',
+            structured: {
+              summary: 'Confirmed code belongs to ping-y',
+              rootCauseMechanism: 'wrong repo',
+              touchedFiles: [],
+              openedRuleIds: [],
+              detours: [],
+              wrongRepository: {
+                detected: true,
+                suggestedProjectKey: projY.projectKey,
+                reason: 'Confirmed after retry: source lives in acme/ping-y.',
+              },
+            } as unknown as T,
+            rawLastMessage: 'belongs to ping-y',
+            usage: { promptTokens: 40, completionTokens: 20, cachedTokens: 0, estimated: false },
+          };
+        }
+        if (req.projectKey === projY.projectKey && req.stage === 'edit') {
+          // Simulate new chat message arriving while Y runs, re-opening inbox event to `pending`
+          ingestInboxBatch(db, 'webhook', {
+            events: [
+              {
+                externalEventId: 'evt-retry-wr',
+                channelId: 'chan-r',
+                channelType: 'group_chat',
+                channelName: 'RetryRoom',
+                sender: 'qa',
+                title: 'Retry discovers wrong repo',
+                kind: 'bug',
+                firstTsMs: 1_000,
+                lastTsMs: 9_000,
+                inputFingerprint: 'fp-retry-wr-2',
+                payload: { description: 'new follow-up message!' },
+              },
+            ],
+          });
+          writeFileSync(join(req.cwd, 'src/y.ts'), 'export const y = 2;\n', 'utf8');
+          return {
+            externalSessionId: 'retry-wr-b',
+            structured: {
+              summary: 'Fixed in ping-y',
+              rootCauseMechanism: 'fixed',
+              touchedFiles: ['src/y.ts'],
+              openedRuleIds: [],
+              detours: [],
+              wrongRepository: { detected: false, suggestedProjectKey: null, reason: '' },
+            } as unknown as T,
+            rawLastMessage: 'fixed',
+            usage: { promptTokens: 50, completionTokens: 20, cachedTokens: 0, estimated: false },
+          };
+        }
+        return {
+          externalSessionId: 'retry-wr-rev',
+          structured: { verdict: 'pass', summary: 'ok', findings: [], openedRuleIds: [] } as unknown as T,
+          rawLastMessage: 'pass',
+          usage: { promptTokens: 20, completionTokens: 10, cachedTokens: 0, estimated: false },
+        };
+      },
+    };
+
+    const retryRes = await runAgentPipeline(db, {
+      runtime: retryRt,
+      learningPolicies: [{ pluginId: 'test-priv', adapter: retryPolicy }],
+      projectKey: projX.projectKey,
+      repoRoot: repoX,
+      inboxEventId: evRetry.id,
+      enableForensic: false,
+      enableReview: true,
+      autoCommit: 'never',
+      navmarkHome: navHome,
+      homeDir: agentHome,
+      triggerEvolution: false,
+    });
+    expect(observedWrongRepoInputs[0]).toEqual({
+      detected: false,
+      suggestedProjectKey: null,
+      reason: '',
+    });
+    expect(reviewCalledOnX).toBe(false);
+    expect(retryRes.status).toBe('rerouted');
+    expect(retryRes.reroutedTo?.projectKey).toBe(projY.projectKey);
+    // Inbox event re-opened to `pending` by newer messages MUST stay `pending` (not clobbered back to `processed`)!
+    expect(getInboxEvent(db, evRetry.id)?.handlingStatus).toBe('pending');
+    expect(getInboxEvent(db, evRetry.id)?.dispatchedSessionId).toBe('retry-wr-b');
+
+    // Prose-inferred plugin reroute without evidenceVerified=true does NOT 1-shot promote to project_mapping
+    const prosePolicy: LearningPolicyAdapter = {
+      id: 'prose-only-policy',
+      evaluateExecution(_ctx, input) {
+        if (input.wrongRepository === null && input.projectKey === projX.projectKey) {
+          return {
+            ruleId: 'prose-fallback',
+            healAction: {
+              kind: 'reroute_project',
+              targetProjectKey: projY.projectKey,
+              reason: 'Heuristic prose guess with more than twelve characters.',
+              autoRedispatch: false,
+              evidenceVerified: false,
+            },
+            reason: 'Heuristic guess',
+          };
+        }
+        return null;
+      },
+    };
+    const db2 = openDb(join(tempDir, 'prose-check.db'));
+    try {
+      const px2 = addProjectByRemote(db2, 'https://github.com/acme/ping-x.git');
+      const py2 = addProjectByRemote(db2, 'https://github.com/acme/ping-y.git');
+      registerCheckout(db2, px2.id, repoX);
+      registerCheckout(db2, py2.id, repoY);
+      const omitRt: AgentRuntimePlugin = {
+        ...pingPongRt,
+        id: 'mock-omit-wr',
+        async executeStage<T>() {
+          return {
+            externalSessionId: 'omit-1',
+            structured: {
+              summary: 'Heuristic prose mention',
+              rootCauseMechanism: '',
+              touchedFiles: [],
+              openedRuleIds: [],
+              detours: [],
+            } as unknown as T,
+            rawLastMessage: 'Heuristic prose mention',
+            usage: { promptTokens: 20, completionTokens: 10, cachedTokens: 0, estimated: false },
+          };
+        },
+      };
+      const omitRes = await runAgentPipeline(db2, {
+        runtime: omitRt,
+        learningPolicies: [{ pluginId: 'p1', adapter: prosePolicy }],
+        projectKey: px2.projectKey,
+        repoRoot: repoX,
+        enableForensic: false,
+        enableReview: false,
+        navmarkHome: navHome,
+        homeDir: agentHome,
+        triggerEvolution: false,
+      });
+      expect(omitRes.status).toBe('wrong_repo');
+      expect(listTuningNotes(db2, { category: 'project_mapping' })).toHaveLength(0);
+    } finally {
+      db2.close();
+    }
+  });
+
+  it('excludes dismissed policies from negative-sample prompts, preserves human answers, allows multi-rule consolidation, bridges board/experience modules, and keeps wrong_repo on external sync', async () => {
+    // 1. Preserve human user_answer & filter dismissed policy samples from negativeSamplesPromptBlock
+    const c1 = recordWrongRepoCorrection(db, {
+      fromProjectKey: 'github.com/acme/old-a',
+      toProjectKey: 'github.com/acme/new-b',
+      sourceRef: 'reroute:hum-1',
+      title: 'Case 1',
+      reason: 'Confirmed code lives in acme/new-b rather than acme/old-a.',
+      evidenceVerified: true,
+    });
+    expect(c1.consolidatedNoteId).toBeTruthy();
+
+    answerTuningNote(db, c1.consolidatedNoteId!, 'Human-curated routing boundary: only WebView issues go to new-b.');
+    recordWrongRepoCorrection(db, {
+      fromProjectKey: 'github.com/acme/old-a',
+      toProjectKey: 'github.com/acme/new-b',
+      sourceRef: 'reroute:hum-2',
+      title: 'Case 2',
+      reason: 'Second confirmed misroute from old-a to new-b.',
+      evidenceVerified: true,
+    });
+    const afterSecond = listTuningNotes(db, { status: 'answered' }).find(
+      (n) => n.id === c1.consolidatedNoteId,
+    );
+    expect(afterSecond?.userAnswer).toBe(
+      'Human-curated routing boundary: only WebView issues go to new-b.',
+    );
+    expect(afterSecond?.contextText).toContain('Case 2');
+
+    // Dismissing the policy hides BOTH the policy AND its linked samples from AI prompts
+    updateTuningNote(db, c1.consolidatedNoteId!, { status: 'dismissed', injectToAi: false });
+    expect(activeTuningPoliciesPromptBlock(db, 'inbox')).toBe('');
+    expect(negativeSamplesPromptBlock(db, 'inbox')).toBe('');
+
+    // 2. Multi-plugin / multi-rule consolidation: two overlapping rules BOTH consolidate the same samples
+    recordImplicitNegativeSample(db, {
+      module: 'agent_execution',
+      projectKey: 'github.com/acme/app',
+      sourceKind: 'review_block',
+      sourceRef: 'rev:overlap:1',
+      targetKind: 'item',
+      targetId: 'BUG-1',
+      aiWrongAction: 'Initial patch blocked by adversarial review',
+      humanRightAction: 'Revert stray submodule pointer',
+      counterExample: 'Review block: stray submodule pointer drift #1',
+    });
+    recordImplicitNegativeSample(db, {
+      module: 'agent_execution',
+      projectKey: 'github.com/acme/app',
+      sourceKind: 'review_block',
+      sourceRef: 'rev:overlap:2',
+      targetKind: 'item',
+      targetId: 'BUG-2',
+      aiWrongAction: 'Initial patch blocked by adversarial review',
+      humanRightAction: 'Revert stray submodule pointer',
+      counterExample: 'Review block: stray submodule pointer drift #2',
+    });
+    const touched = consolidatePluginLearningRules(db, [
+      {
+        pluginId: 'plugin-a',
+        adapterId: 'adapter-a',
+        rule: {
+          id: 'submodule-rule',
+          module: 'agent_execution',
+          sourceKinds: ['review_block'],
+          matchPattern: /submodule/i,
+          minClusterSize: 1,
+          targetCategory: 'prompt_hint',
+          targetModule: 'agent_execution',
+        },
+      },
+      {
+        pluginId: 'plugin-b',
+        adapterId: 'adapter-b',
+        rule: {
+          id: 'all-review-blocks',
+          module: 'agent_execution',
+          sourceKinds: ['review_block'],
+          minClusterSize: 2,
+          targetCategory: 'prompt_hint',
+          targetModule: 'agent_execution',
+        },
+      },
+    ]);
+    expect(touched).toBe(2);
+    const execNotes = listTuningNotes(db, { module: 'agent_execution' });
+    expect(execNotes.some((n) => n.question.includes('plugin-a/adapter-a:submodule-rule'))).toBe(true);
+    expect(execNotes.some((n) => n.question.includes('plugin-b/adapter-b:all-review-blocks'))).toBe(true);
+
+    // 3. SDK `board` targetModule is visible when boardIntelligence queries `board_lifecycle`
+    upsertLearnedTuningPolicy(db, {
+      slug: 'plugin_demo_board_rule',
+      category: 'lifecycle_rule',
+      module: 'board',
+      priority: 'high',
+      title: 'Board status rule from SDK targetModule=board',
+      contextText: 'board context',
+      policyAnswer: 'Never auto-close bugs without QA signoff.',
+    });
+    expect(activeTuningPoliciesPromptBlock(db, 'board_lifecycle')).toContain(
+      'Never auto-close bugs without QA signoff.',
+    );
+
+    // 4. `experience` plugin guidance is injected into `synthesizeCandidateRules`
+    const projExp = addProjectByRemote(db, 'https://github.com/acme/exp-repo.git');
+    const eb1 = createItem(db, { kind: 'bug', title: 'Thread crash 1', projects: [projExp.projectKey] }).item;
+    const eb2 = createItem(db, { kind: 'bug', title: 'Thread crash 2', projects: [projExp.projectKey] }).item;
+    createRootCause(db, {
+      bugItemId: eb1.id,
+      category: 'concurrency',
+      mechanism: 'UI mutated on background thread',
+      avoidance: 'Dispatch to main thread',
+    });
+    createRootCause(db, {
+      bugItemId: eb2.id,
+      category: 'concurrency',
+      mechanism: 'State callback ran off main thread',
+      avoidance: 'Assert main looper',
+    });
+    let capturedExpPrompt = '';
+    await synthesizeCandidateRules(db, {
+      projectKey: projExp.projectKey,
+      resolvePluginGuidance: async (pk) => `Custom Experience Guide for ${pk}: enforce thread checks.`,
+      transport: async (req) => {
+        capturedExpPrompt = req.messages.find((m) => m.role === 'user')?.content ?? '';
+        return { model: 'mock', text: JSON.stringify({ rules: [] }) };
+      },
+    });
+    expect(capturedExpPrompt).toContain(
+      `Custom Experience Guide for ${projExp.projectKey}: enforce thread checks.`,
+    );
+
+    // 5. External runtime sync preserves settled `wrong_repo` status
+    upsertAgentSession(db, {
+      sessionId: 'ext-wr-1',
+      runtimePlugin: 'kettu',
+      origin: 'navmark_auto',
+      projectKey: projExp.projectKey,
+      cwd: tempDir,
+      status: 'wrong_repo',
+      settled: true,
+    });
+    const mockCtx: PluginContext = {
+      pluginId: 'kettu',
+      navmarkHome: navHome,
+      kv: { get: () => null, set: () => {}, delete: () => {}, list: () => [] },
+      audit: { recordStep: () => ({ id: 1 }), hasStepForTarget: () => false },
+      llm: { enabled: false, async complete() { throw new Error('disabled'); } },
+      inbox: { queryRecentSignals: () => [], getCursor: () => null, setCursor: () => {} },
+      git: { collectProjectSignals: async () => [] },
+    };
+    const syncCtx = createUnifiedExternalSessionSync(db, mockCtx, { runtimeId: 'kettu' });
+    syncCtx.upsertExternalSession({
+      sessionId: 'ext-wr-1',
+      title: 'Wrong repo session',
+      cwd: tempDir,
+      status: 'idle',
+      settled: true,
+    });
+    expect(getAgentSession(db, 'ext-wr-1')?.status).toBe('wrong_repo');
+    expect(getAgentSession(db, 'ext-wr-1')?.settled).toBe(true);
   });
 });

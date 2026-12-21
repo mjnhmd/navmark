@@ -300,6 +300,7 @@ export function createUnifiedExternalSessionSync(
         }
       }
 
+      const preserveWrongRepo = existing?.status === 'wrong_repo' && existing.settled;
       upsertAgentSession(db, {
         ...extInput,
         projectKey: extInput.projectKey ?? scope.projectKey ?? null,
@@ -307,6 +308,7 @@ export function createUnifiedExternalSessionSync(
         branch: extInput.branch ?? scope.branch ?? null,
         runtimePlugin: options.runtimeId,
         origin: effectiveOrigin,
+        ...(preserveWrongRepo ? { status: 'wrong_repo', settled: true } : {}),
         ...(resolvedPreRunmark !== undefined ? { preRunmark: resolvedPreRunmark } : {}),
         ...(nextMetadata ? { metadata: nextMetadata } : {}),
       });

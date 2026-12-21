@@ -6,7 +6,6 @@
 
 import type { Db } from '../db/index.js';
 import { runCodeSurvivalPatrol } from '../domain/codeSurvival.js';
-import { distillExperienceBatch } from '../domain/experienceDistill.js';
 import { ensureInboxAutoDispatchCutoverMs } from '../domain/inbox.js';
 import { defaultEvalConfig, readInstallation } from '../domain/installation.js';
 import {
@@ -19,6 +18,7 @@ import { pruneExpiredRunContexts } from '../domain/runContext.js';
 import { drainPendingBlindEvaluations } from '../domain/sessionEval.js';
 import {
   createPluginContext,
+  distillExperienceWithPlugins,
   drainHookSpoolSafe,
   evolveBoardWithPlugins,
   getActivePluginSurface,
@@ -225,7 +225,7 @@ export function startMaintenanceScheduler(
 
       if (!stopped && aiEnabled && Date.now() - lastExperienceMs >= experienceIntervalMs) {
         lastExperienceMs = Date.now();
-        await distillExperienceBatch(db, {
+        await distillExperienceWithPlugins(db, {
           triggerSource: 'poll',
           limit: 15,
         });

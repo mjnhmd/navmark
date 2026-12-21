@@ -982,6 +982,16 @@ CREATE INDEX IF NOT EXISTS negative_sample_lookup_idx
 CREATE INDEX IF NOT EXISTS negative_sample_sig_idx
   ON negative_sample(module, feature_signature) WHERE active = 1;
 
+CREATE TABLE IF NOT EXISTS negative_sample_consolidation (
+  sample_id   INTEGER NOT NULL REFERENCES negative_sample(id) ON DELETE CASCADE,
+  policy_slug TEXT NOT NULL,
+  note_id     INTEGER NOT NULL REFERENCES tuning_note(id) ON DELETE CASCADE,
+  created_at  TEXT NOT NULL,
+  PRIMARY KEY (sample_id, policy_slug)
+);
+CREATE INDEX IF NOT EXISTS negative_sample_consolidation_note_idx
+  ON negative_sample_consolidation(note_id);
+
 CREATE TABLE IF NOT EXISTS scheduler_state (
   id            INTEGER PRIMARY KEY CHECK (id = 1),
   time          TEXT NOT NULL,

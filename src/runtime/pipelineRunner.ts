@@ -31,6 +31,8 @@ import {
 } from '../domain/automationAudit.js';
 import {
   consolidatePluginLearningRules,
+  consolidateWrongRepoPolicies,
+  markWrongRepoSampleDisputed,
   persistPluginLearningDrafts,
   recordImplicitNegativeSample,
   recordWrongRepoCorrection,
@@ -42,6 +44,7 @@ import { getItem, reassignItemProject, updateItem } from '../domain/items.js';
 import {
   getInboxEvent,
   promoteInboxEventToItem,
+  updateInboxEventDispatchedSessionIfMatches,
   updateInboxEventStatus,
 } from '../domain/inbox.js';
 import { nowIso } from '../domain/ids.js';
@@ -173,6 +176,7 @@ export interface RunAgentPipelineOptions {
   rerouteDepth?: number;
   abortSignal?: AbortSignal;
   onWorkspaceAcquired?: (workspace: AcquiredExecutionWorkspace) => void;
+  onMainSessionStarted?: (sessionId: string) => void;
   onStreamEvent?: (ev: PipelineStreamNotification) => void;
   execTrustedCommandImpl?: TrustedCommandExecFn;
 }
@@ -604,6 +608,16 @@ export async function runAgentPipeline(
           userHome: options.homeDir,
         });
 
+  let mainSessionId: string | null = null;
+  let mainSessionSettled = false;
+  let runFinished = false;
+  let lastNotifiedMainSessionId: string | null = null;
+  const notifyMainSessionStarted = (sid: string) => {
+    if (!sid || lastNotifiedMainSessionId === sid) return;
+    lastNotifiedMainSessionId = sid;
+    options.onMainSessionStarted?.(sid);
+  };
+
   try {
     // Reclaim external control-plane quota before dispatch when near cap
     if (runtime.getQuotaSummary && runtime.reclaimQuota) {
@@ -714,7 +728,6 @@ export async function runAgentPipeline(
     const autoCommitMode =
       options.autoCommit ?? (workspace.isManagedWorktree ? 'on_pass' : 'never');
 
-    let mainSessionId: string | null = null;
     let forensicSessionId: string | null = null;
     let reviewSessionId: string | null = null;
     const childSessionIds: string[] = [];
@@ -866,6 +879,7 @@ export async function runAgentPipeline(
       preRunmark?: BuiltRunContextTree['preRunmark'];
       baseBranchOverride?: string | null;
       autoRedispatchOverride?: boolean;
+      evidenceVerifiedOverride?: boolean;
     }): Promise<PipelineRunResult> => {
       const resolvedTarget = resolveSuggestedTargetProject(
         db,
@@ -882,9 +896,24 @@ export async function runAgentPipeline(
           `Task does not belong to ${options.projectKey}`,
       };
 
-      const evidenceVerified = Boolean(
-        resolvedTarget && effectiveReport.reason.trim().length >= 12,
+      const rerouteDepth = options.rerouteDepth ?? 0;
+      const allowAutoReroute =
+        params.autoRedispatchOverride !== undefined
+          ? params.autoRedispatchOverride
+          : (options.allowAutoReroute ?? true);
+      const willAutoReroute = Boolean(
+        allowAutoReroute && rerouteDepth < MAX_WRONG_REPO_REROUTES && resolvedTarget?.repoRoot,
       );
+
+      // Disputed reroute targets (rerouteDepth > 0) never qualify as verified 1-shot evidence.
+      // Plugin-inferred reroutes must opt in explicitly via `evidenceVerified: true`.
+      const evidenceVerified =
+        rerouteDepth > 0
+          ? false
+          : params.evidenceVerifiedOverride !== undefined
+            ? Boolean(resolvedTarget && params.evidenceVerifiedOverride)
+            : Boolean(resolvedTarget && effectiveReport.reason.trim().length >= 12);
+
       detours.push({
         kind: 'wrong_hypothesis',
         detail: `Wrong repository (${options.projectKey}${resolvedTarget ? ` -> ${resolvedTarget.projectKey}` : ''}): ${effectiveReport.reason.slice(0, 220)}`,
@@ -893,6 +922,7 @@ export async function runAgentPipeline(
       let correctionSampleId: number | null = null;
       let consolidatedNoteId: number | null = null;
       try {
+        const deferConsolidation = willAutoReroute || rerouteDepth > 0;
         const corr = recordWrongRepoCorrection(db, {
           fromProjectKey: options.projectKey,
           toProjectKey: resolvedTarget?.projectKey ?? null,
@@ -903,10 +933,17 @@ export async function runAgentPipeline(
           title: item?.title ?? runTitle,
           reason: effectiveReport.reason,
           evidenceVerified,
+          skipConsolidate: deferConsolidation,
         });
         correctionSampleId = corr.sample.id;
         consolidatedNoteId = corr.consolidatedNoteId;
-        if (registeredConsolidationRules.length > 0) {
+        if (rerouteDepth > 0) {
+          markWrongRepoSampleDisputed(
+            db,
+            corr.sample.id,
+            `Target repo ${options.projectKey} also reported wrong repository after reroute`,
+          );
+        } else if (!deferConsolidation && registeredConsolidationRules.length > 0) {
           consolidatePluginLearningRules(db, registeredConsolidationRules);
         }
       } catch {
@@ -937,6 +974,7 @@ export async function runAgentPipeline(
         preRunmark: params.preRunmark ?? runCtx.preRunmark,
         runContextDir: runCtx.runContextDir,
       });
+      mainSessionSettled = true;
 
       if (workspace.managedWorktree) {
         db.prepare(
@@ -990,12 +1028,7 @@ export async function runAgentPipeline(
         status: 'warning',
       });
 
-      const rerouteDepth = options.rerouteDepth ?? 0;
-      const allowAutoReroute =
-        params.autoRedispatchOverride !== undefined
-          ? params.autoRedispatchOverride
-          : (options.allowAutoReroute ?? true);
-      if (allowAutoReroute && rerouteDepth < MAX_WRONG_REPO_REROUTES && resolvedTarget?.repoRoot) {
+      if (willAutoReroute && resolvedTarget?.repoRoot) {
         if (item) {
           try {
             reassignItemProject(db, item.id, {
@@ -1036,6 +1069,22 @@ export async function runAgentPipeline(
           totalTokens: totalRuntimeTokens,
           summary: `Wrong repository (${options.projectKey}); auto-rerouted to ${resolvedTarget.projectKey}`,
         });
+        runFinished = true;
+
+        let inboxBoundToRerouted = false;
+        const bindInboxToReroutedSession = (nextSid: string) => {
+          if (!options.inboxEventId || !nextSid || inboxBoundToRerouted) return;
+          try {
+            updateInboxEventDispatchedSessionIfMatches(db, options.inboxEventId, {
+              previousSessionId: settledSid,
+              nextSessionId: nextSid,
+              handlingReason: `Auto-rerouted from ${options.projectKey} to ${resolvedTarget.projectKey} (${nextSid})`,
+            });
+            inboxBoundToRerouted = true;
+          } catch {
+            // ignore if inboxEventId was an external ref rather than local event id
+          }
+        };
 
         const reroutedResult = await runAgentPipeline(db, {
           ...options,
@@ -1044,19 +1093,35 @@ export async function runAgentPipeline(
           baseBranch: params.baseBranchOverride ?? null,
           rerouteDepth: rerouteDepth + 1,
           allowAutoReroute: false,
+          onMainSessionStarted: (nextSid) => {
+            bindInboxToReroutedSession(nextSid);
+            options.onMainSessionStarted?.(nextSid);
+          },
         });
 
-        if (options.inboxEventId && reroutedResult.sessionId) {
+        if (reroutedResult.sessionId) {
+          bindInboxToReroutedSession(reroutedResult.sessionId);
+        }
+
+        // Only promote the initial wrong-repo sample once the target repo accepted the task.
+        // If the target repo ALSO reports `wrong_repo` (ping-pong), mark the sample disputed
+        // instead of emitting contradictory routing policies.
+        if (correctionSampleId !== null) {
           try {
-            updateInboxEventStatus(db, options.inboxEventId, {
-              handlingStatus: 'processed',
-              handlingSource: origin === 'navmark_auto' ? 'ai' : 'human',
-              handlingReason: `Auto-rerouted from ${options.projectKey} to ${resolvedTarget.projectKey} (${reroutedResult.sessionId})`,
-              ...(item ? { linkedItemId: item.id } : {}),
-              dispatchedSessionId: reroutedResult.sessionId,
-            });
+            if (reroutedResult.status === 'wrong_repo') {
+              markWrongRepoSampleDisputed(
+                db,
+                correctionSampleId,
+                `Ping-pong disputed: target ${resolvedTarget.projectKey} also reported wrong_repo`,
+              );
+            } else {
+              consolidateWrongRepoPolicies(db);
+              if (registeredConsolidationRules.length > 0) {
+                consolidatePluginLearningRules(db, registeredConsolidationRules);
+              }
+            }
           } catch {
-            // ignore if inboxEventId was an external ref rather than local event id
+            // non-fatal
           }
         }
 
@@ -1100,6 +1165,7 @@ export async function runAgentPipeline(
         totalTokens: totalRuntimeTokens,
         summary: `Wrong repository (${options.projectKey})${effectiveReport.suggestedProjectKey ? ` -> suggested ${effectiveReport.suggestedProjectKey} (not auto-rerouted)` : ''}`,
       });
+      runFinished = true;
 
       return {
         runId,
@@ -1238,6 +1304,7 @@ export async function runAgentPipeline(
                         updatedAt: now,
                       };
                     }
+                    notifyMainSessionStarted(earlyStartedSid);
                   } else {
                     upsertAgentSession(db, {
                       sessionId: earlyStartedSid,
@@ -1365,6 +1432,7 @@ export async function runAgentPipeline(
             fromStage: 'forensic',
             baseBranchOverride: forensicHeal.baseBranch ?? null,
             autoRedispatchOverride: forensicHeal.autoRedispatch,
+            evidenceVerifiedOverride: forensicHeal.evidenceVerified === true,
           });
         }
         if (forensicHeal?.kind === 'mark_item_blocked' && item) {
@@ -1404,6 +1472,8 @@ export async function runAgentPipeline(
           preRunmark: runCtx.preRunmark,
           runContextDir: runCtx.runContextDir,
         });
+        mainSessionSettled = true;
+        notifyMainSessionStarted(mainSessionId);
         linkRunContextToSession(db, {
           sessionId: mainSessionId,
           runContextDir: runCtx.runContextDir,
@@ -1448,6 +1518,7 @@ export async function runAgentPipeline(
           dispatchedCount: 1,
           summary: `Completed read-only forensic diagnosis (${workspace.downgradeReason ?? 'read-only'})`,
         });
+        runFinished = true;
 
         return {
           runId,
@@ -1528,14 +1599,25 @@ export async function runAgentPipeline(
         editSummary = parsed.summary;
         for (const rid of parsed.openedRuleIds) openedRuleIds.add(rid);
         detours.push(...editDetoursToTrajectory(parsed.detours));
-        if (parsed.wrongRepository?.detected) {
-          editWrongRepo = parsed.wrongRepository;
-        }
+        editWrongRepo = parsed.wrongRepository ?? null;
       } else if (rawText.trim()) {
         editSummary = rawText.trim().slice(0, 400);
+        editWrongRepo = null;
       }
     };
     consumeEditOutput(editRes.structured, editRes.rawLastMessage);
+
+    const maybeExitWrongRepoAfterEdit = async (): Promise<PipelineRunResult | null> => {
+      if (!editWrongRepo?.detected || !mainSessionId) return null;
+      const latestDiff = getCleanWorkspaceDiff(db, mainSessionId, { securityPolicy });
+      if (latestDiff.changedFiles.length > 0) return null;
+      return handleWrongRepositoryExit({
+        report: editWrongRepo,
+        sessionId: mainSessionId,
+        fromStage: 'edit',
+        preRunmark: effectivePreRunmark,
+      });
+    };
 
     upsertAgentSession(db, {
       sessionId: mainSessionId,
@@ -1574,6 +1656,7 @@ export async function runAgentPipeline(
         workspace.managedWorktree.id,
       );
     }
+    notifyMainSessionStarted(mainSessionId);
 
     if (forensicSessionId && forensicSessionId !== mainSessionId) {
       childSessionIds.push(forensicSessionId);
@@ -1611,15 +1694,12 @@ export async function runAgentPipeline(
       });
     }
 
-    const preCheckDiff = getCleanWorkspaceDiff(db, mainSessionId, { securityPolicy });
-    if (editWrongRepo && preCheckDiff.changedFiles.length === 0) {
-      return handleWrongRepositoryExit({
-        report: editWrongRepo,
-        sessionId: mainSessionId,
-        fromStage: 'edit',
-        preRunmark: effectivePreRunmark,
-      });
+    const initialWrongRepoExit = await maybeExitWrongRepoAfterEdit();
+    if (initialWrongRepoExit) {
+      return initialWrongRepoExit;
     }
+
+    const preCheckDiff = getCleanWorkspaceDiff(db, mainSessionId, { securityPolicy });
 
     if (learningPolicies.length > 0) {
       const editHeal = await evaluateLearningPoliciesForStage({
@@ -1644,6 +1724,7 @@ export async function runAgentPipeline(
           preRunmark: effectivePreRunmark,
           baseBranchOverride: editHeal.baseBranch ?? null,
           autoRedispatchOverride: editHeal.autoRedispatch,
+          evidenceVerifiedOverride: editHeal.evidenceVerified === true,
         });
       }
       if (editHeal?.kind === 'retry_with_directive' && runtime.capabilities.supportsResume) {
@@ -1663,6 +1744,10 @@ export async function runAgentPipeline(
           modelOverride: options.model,
         });
         consumeEditOutput(healRetryRes.structured, healRetryRes.rawLastMessage);
+        const retryWrongRepoExit = await maybeExitWrongRepoAfterEdit();
+        if (retryWrongRepoExit) {
+          return retryWrongRepoExit;
+        }
       } else if (editHeal?.kind === 'mark_item_blocked' && item) {
         try {
           updateItem(
@@ -1790,6 +1875,10 @@ export async function runAgentPipeline(
         modelOverride: options.model,
       });
       consumeEditOutput(retryRes.structured, retryRes.rawLastMessage);
+      const verifyWrongRepoExit = await maybeExitWrongRepoAfterEdit();
+      if (verifyWrongRepoExit) {
+        return verifyWrongRepoExit;
+      }
 
       invalidateStaleVerificationsOnEdit(db, {
         ...(item ? { itemId: item.id } : {}),
@@ -1987,6 +2076,10 @@ export async function runAgentPipeline(
           modelOverride: options.model,
         });
         consumeEditOutput(reworkEditRes.structured, reworkEditRes.rawLastMessage);
+        const reworkWrongRepoExit = await maybeExitWrongRepoAfterEdit();
+        if (reworkWrongRepoExit) {
+          return reworkWrongRepoExit;
+        }
 
         invalidateStaleVerificationsOnEdit(db, {
           ...(item ? { itemId: item.id } : {}),
@@ -2125,6 +2218,7 @@ export async function runAgentPipeline(
       settled: true,
       lastAssistantMessage: editSummary,
     });
+    mainSessionSettled = true;
 
     if (openedRuleIds.size > 0) {
       recordRuleInjections(db, {
@@ -2189,6 +2283,7 @@ export async function runAgentPipeline(
       totalTokens: totalRuntimeTokens,
       summary: `Session ${mainSessionId}: ${pipelineStatus} (verifyRetries=${verifyRetriesUsed}, reworkRounds=${reworkRoundsUsed}${commitSha ? `, commit=${commitSha.slice(0, 8)}` : ''})`,
     });
+    runFinished = true;
 
     return {
       runId,
@@ -2215,31 +2310,46 @@ export async function runAgentPipeline(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const redactedMsg = redactText(msg).slice(0, 320);
-    try {
-      recordAutomationStep(db, {
-        runId,
-        stage: 'dispatch',
-        module: 'agent_execution',
-        action: 'pipeline_failed',
-        targetKind: options.itemId ? 'item' : options.inboxEventId ? 'inbox_event' : 'agent_runtime',
-        targetId: options.itemId ?? options.inboxEventId ?? runtime.id,
-        title: `Pipeline failed (${runtime.id})${options.itemId ? ` on ${options.itemId}` : ''}`,
-        reason: redactedMsg,
-        outputJson: {
-          itemId: options.itemId ?? null,
-          inboxEventId: options.inboxEventId ?? null,
-          runtimeId: runtime.id,
-        },
-        status: 'failed',
-      });
-    } catch {
-      // keep original error propagation intact
+    if (mainSessionId && !mainSessionSettled) {
+      try {
+        updateAgentSessionStatus(db, mainSessionId, {
+          status: 'failed',
+          settled: true,
+          lastAssistantMessage: redactedMsg,
+        });
+        mainSessionSettled = true;
+      } catch {
+        // ignore session settle error
+      }
     }
-    finishAutomationRun(db, runId, {
-      status: 'failed',
-      errorText: msg,
-      summary: `Pipeline failed: ${msg.slice(0, 200)}`,
-    });
+    if (!runFinished) {
+      try {
+        recordAutomationStep(db, {
+          runId,
+          stage: 'dispatch',
+          module: 'agent_execution',
+          action: 'pipeline_failed',
+          targetKind: options.itemId ? 'item' : options.inboxEventId ? 'inbox_event' : 'agent_runtime',
+          targetId: options.itemId ?? options.inboxEventId ?? runtime.id,
+          title: `Pipeline failed (${runtime.id})${options.itemId ? ` on ${options.itemId}` : ''}`,
+          reason: redactedMsg,
+          outputJson: {
+            itemId: options.itemId ?? null,
+            inboxEventId: options.inboxEventId ?? null,
+            runtimeId: runtime.id,
+          },
+          status: 'failed',
+        });
+      } catch {
+        // keep original error propagation intact
+      }
+      finishAutomationRun(db, runId, {
+        status: 'failed',
+        errorText: msg,
+        summary: `Pipeline failed: ${msg.slice(0, 200)}`,
+      });
+      runFinished = true;
+    }
     throw err;
   }
 }
@@ -2623,13 +2733,23 @@ export async function startManagedRuntimeSession(
       !opts.runtime.capabilities.enforcesReadOnlySandbox,
   );
 
-  let capturedSessionId: string | null = null;
+  let initialSessionId: string | null = null;
+  let activeSessionId: string | null = null;
   let capturedWorkspace: AcquiredExecutionWorkspace | null = null;
   let callerReturned = false;
   let resolveStarted!: (sid: string) => void;
   const startedPromise = new Promise<string>((r) => {
     resolveStarted = r;
   });
+
+  const recordActiveMainSession = (sid: string) => {
+    if (!sid) return;
+    activeSessionId = sid;
+    if (!initialSessionId) {
+      initialSessionId = sid;
+      resolveStarted(sid);
+    }
+  };
 
   const enableForensic =
     opts.enableForensic !== undefined
@@ -2661,15 +2781,17 @@ export async function startManagedRuntimeSession(
     onWorkspaceAcquired: (ws) => {
       capturedWorkspace = ws;
     },
+    onMainSessionStarted: (sid) => {
+      recordActiveMainSession(sid);
+    },
     onStreamEvent: (ev) => {
-      if (!capturedSessionId && ev.kind === 'status' && typeof ev.text === 'string') {
+      if (ev.kind === 'status' && typeof ev.text === 'string') {
         const match = /^Started\s+\S+\s+session\s+(\S+)/i.exec(ev.text.trim());
         const isMainStage =
           ev.stage === 'edit' ||
           (ev.stage === 'forensic' && Boolean(capturedWorkspace?.downgradedReadOnly));
         if (match?.[1] && isMainStage) {
-          capturedSessionId = match[1];
-          resolveStarted(capturedSessionId);
+          recordActiveMainSession(match[1]);
         }
       }
     },
@@ -2680,11 +2802,15 @@ export async function startManagedRuntimeSession(
     if (!callerReturned) return;
     try {
       const msg = redactText(err instanceof Error ? err.message : String(err)).slice(0, 280);
-      if (capturedSessionId) {
-        updateAgentSessionStatus(db, capturedSessionId, {
-          status: 'failed',
-          settled: true,
-        });
+      if (activeSessionId) {
+        const existing = getAgentSession(db, activeSessionId);
+        if (existing && !existing.settled) {
+          updateAgentSessionStatus(db, activeSessionId, {
+            status: 'failed',
+            settled: true,
+            lastAssistantMessage: msg,
+          });
+        }
       }
       recordAutomationStep(db, {
         stage: 'guard',

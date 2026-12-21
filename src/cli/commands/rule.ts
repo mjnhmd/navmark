@@ -4,8 +4,8 @@
 
 import { openDb } from '../../db/index.js';
 import { ValidationError } from '../../domain/errors.js';
-import { distillExperienceBatch } from '../../domain/experienceDistill.js';
 import { searchExperience } from '../../domain/experienceSearch.js';
+import { distillExperienceWithPlugins } from '../../server/wave2Bridge.js';
 import { configuredDbPath } from '../../domain/installation.js';
 import {
   confirmRule,
@@ -145,7 +145,7 @@ export async function runRuleCommand(parsed: ParsedArgs, io: CliIo): Promise<num
     }
 
     if (sub === 'distill') {
-      const res = await distillExperienceBatch(db, {
+      const res = await distillExperienceWithPlugins(db, {
         limit: getNumberFlag(parsed, 'limit', 20) ?? 20,
         includeOpenFixed: hasFlag(parsed, 'include-open'),
       });

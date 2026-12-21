@@ -471,6 +471,50 @@ export function queryRecentSignals(
   return rows.map(mapInboxSignalRow);
 }
 
+export function updateInboxEventDispatchedSessionIfMatches(
+  db: Db,
+  eventId: string,
+  params: {
+    previousSessionId?: string | null;
+    nextSessionId: string;
+    handlingReason?: string | null;
+  },
+): boolean {
+  const nextSid = params.nextSessionId.trim();
+  if (!eventId.trim() || !nextSid) return false;
+  const cleanReason = params.handlingReason ? redactText(params.handlingReason).slice(0, 400) : null;
+  const now = nowIso();
+  const prevSid = params.previousSessionId?.trim() || null;
+  const res = prevSid
+    ? db
+        .prepare(
+          `UPDATE inbox_event
+              SET dispatched_session_id = ?,
+                  handling_reason = CASE
+                    WHEN handling_status = 'processed' AND ? IS NOT NULL THEN ?
+                    ELSE handling_reason
+                  END,
+                  updated_at = ?
+            WHERE id = ?
+              AND (dispatched_session_id = ? OR dispatched_session_id IS NULL)`,
+        )
+        .run(nextSid, cleanReason, cleanReason, now, eventId, prevSid)
+    : db
+        .prepare(
+          `UPDATE inbox_event
+              SET dispatched_session_id = ?,
+                  handling_reason = CASE
+                    WHEN handling_status = 'processed' AND ? IS NOT NULL THEN ?
+                    ELSE handling_reason
+                  END,
+                  updated_at = ?
+            WHERE id = ?
+              AND dispatched_session_id IS NULL`,
+        )
+        .run(nextSid, cleanReason, cleanReason, now, eventId);
+  return res.changes > 0;
+}
+
 export function updateInboxEventStatus(
   db: Db,
   eventId: string,

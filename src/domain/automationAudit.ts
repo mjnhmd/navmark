@@ -963,18 +963,25 @@ export function updateTuningNote(
     throw new ValidationError(`Invalid tuning status: ${patch.status}`);
   }
   const now = nowIso();
+  const hasManualAnswerEdit =
+    typeof patch.userAnswer === 'string' && patch.userAnswer.trim().length > 0;
+  const effectiveStatus =
+    patch.status ?? (hasManualAnswerEdit && String(row.status) === 'applied' ? 'answered' : null);
   db.prepare(
     `UPDATE tuning_note
         SET status = COALESCE(?, status),
             inject_to_ai = COALESCE(?, inject_to_ai),
             user_answer = CASE WHEN ? THEN ? ELSE user_answer END,
+            answered_at = CASE WHEN ? THEN ? ELSE answered_at END,
             updated_at = ?
       WHERE id = ?`,
   ).run(
-    patch.status ?? null,
+    effectiveStatus,
     patch.injectToAi === undefined ? null : patch.injectToAi ? 1 : 0,
     patch.userAnswer !== undefined ? 1 : 0,
     patch.userAnswer ? redactText(patch.userAnswer).slice(0, 2000) : null,
+    hasManualAnswerEdit ? 1 : 0,
+    now,
     now,
     id,
   );
@@ -987,15 +994,28 @@ export function seedInitialTuningNotes(_db: Db): number {
   return 0;
 }
 
+function resolveTuningPromptModules(module: string): string[] {
+  const trimmed = module.trim();
+  if (trimmed === 'board' || trimmed === 'board_lifecycle') {
+    return ['board', 'board_lifecycle'];
+  }
+  return [trimmed];
+}
+
 export function activeTuningPoliciesPromptBlock(db: Db, module?: string): string {
+  const targetModules = module ? resolveTuningPromptModules(module) : [];
+  const moduleClause =
+    targetModules.length > 0
+      ? `AND (module IN (${targetModules.map(() => '?').join(', ')}) OR module = 'general')`
+      : '';
   const rows = db
     .prepare<{ title: string; user_answer: string; module: string }>(
       `SELECT title, user_answer, module FROM tuning_note
         WHERE status IN ('answered', 'applied') AND inject_to_ai = 1 AND user_answer IS NOT NULL
-          ${module ? 'AND (module = ? OR module = \'general\')' : ''}
+          ${moduleClause}
         ORDER BY updated_at DESC LIMIT 8`,
     )
-    .all(...(module ? [module] : []));
+    .all(...targetModules);
   if (rows.length === 0) return '';
   return [
     '## User Tuning Policies',

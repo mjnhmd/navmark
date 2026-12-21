@@ -221,6 +221,7 @@ export function listNegativeSamples(
     module?: NegativeSampleModule | null;
     projectKey?: string | null;
     activeOnly?: boolean;
+    excludeSuppressedPolicies?: boolean;
     limit?: number;
   } = {},
 ): NegativeSample[] {
@@ -236,6 +237,23 @@ export function listNegativeSamples(
   }
   if (opts.activeOnly !== false) {
     clauses.push('active = 1');
+  }
+  if (opts.excludeSuppressedPolicies) {
+    clauses.push(
+      `(consolidated_note_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM tuning_note tn
+           WHERE tn.id = negative_sample.consolidated_note_id
+             AND (tn.status = 'dismissed' OR tn.inject_to_ai = 0)
+        ))`,
+    );
+    clauses.push(
+      `NOT EXISTS (
+          SELECT 1 FROM negative_sample_consolidation nsc
+          JOIN tuning_note tn ON tn.id = nsc.note_id
+         WHERE nsc.sample_id = negative_sample.id
+           AND (tn.status = 'dismissed' OR tn.inject_to_ai = 0)
+        )`,
+    );
   }
   const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
   const rows = db
@@ -334,6 +352,7 @@ export function negativeSamplesPromptBlock(
     module,
     projectKey: projectKey ?? null,
     activeOnly: true,
+    excludeSuppressedPolicies: true,
     limit: maxItems,
   });
   if (samples.length === 0) return '';
@@ -356,7 +375,29 @@ export interface RecordWrongRepoCorrectionInput {
   title?: string | null;
   reason?: string | null;
   evidenceVerified?: boolean;
+  skipConsolidate?: boolean;
   userTag?: string | null;
+}
+
+export function markWrongRepoSampleDisputed(db: Db, sampleId: number, detail?: string): void {
+  const row = db
+    .prepare<{ context_snapshot: string }>(
+      'SELECT context_snapshot FROM negative_sample WHERE id = ?',
+    )
+    .get(sampleId);
+  if (!row) return;
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = JSON.parse(row.context_snapshot || '{}') as Record<string, unknown>;
+  } catch {
+    parsed = {};
+  }
+  parsed.evidenceVerified = false;
+  parsed.disputed = true;
+  if (detail) parsed.disputedDetail = redactText(detail).slice(0, 220);
+  db.prepare(
+    'UPDATE negative_sample SET context_snapshot = ?, updated_at = ? WHERE id = ?',
+  ).run(JSON.stringify(parsed), nowIso(), sampleId);
 }
 
 export interface WrongRepoCorrectionResult {
@@ -377,43 +418,100 @@ function shortRepoLabel(projectKey: string): string {
  * Triggers immediately for source-verified agent detours (`evidenceVerified = true`) or once
  * `>= minClusterSize` (default 2) active samples confirm the same `(from -> to)` pair.
  */
+function loadConsolidatedSampleIdsForSlug(db: Db, policySlug: string): Set<number> {
+  const rows = db
+    .prepare<{ sample_id: number }>(
+      'SELECT sample_id FROM negative_sample_consolidation WHERE policy_slug = ?',
+    )
+    .all(policySlug);
+  return new Set(rows.map((r) => Number(r.sample_id)));
+}
+
+function recordConsolidatedSamplesForSlug(
+  db: Db,
+  params: {
+    sampleIds: readonly number[];
+    policySlug: string;
+    noteId: number;
+    now: string;
+  },
+): void {
+  if (params.sampleIds.length === 0) return;
+  const insertStmt = db.prepare(
+    `INSERT OR IGNORE INTO negative_sample_consolidation (sample_id, policy_slug, note_id, created_at)
+     VALUES (?, ?, ?, ?)`,
+  );
+  for (const sid of params.sampleIds) {
+    insertStmt.run(sid, params.policySlug, params.noteId, params.now);
+  }
+  const placeholders = params.sampleIds.map(() => '?').join(', ');
+  db.prepare(
+    `UPDATE negative_sample
+        SET consolidated_note_id = COALESCE(consolidated_note_id, ?),
+            updated_at = ?
+      WHERE id IN (${placeholders})`,
+  ).run(params.noteId, params.now, ...params.sampleIds);
+}
+
 export function consolidateWrongRepoPolicies(
   db: Db,
   options: { minClusterSize?: number } = {},
 ): number {
   const minClusterSize = Math.max(1, options.minClusterSize ?? 2);
-  const groups = db
+  const rows = db
     .prepare<{
+      id: number;
+      source_kind: string;
       ai_wrong_action: string;
       human_right_action: string;
-      total_cnt: number;
-      unconsolidated_cnt: number;
-      verified_cnt: number;
+      counter_example: string;
+      context_snapshot: string;
+      consolidated_note_id: number | null;
     }>(
-      `SELECT ai_wrong_action,
-              human_right_action,
-              COUNT(*) AS total_cnt,
-              SUM(CASE WHEN consolidated_note_id IS NULL THEN 1 ELSE 0 END) AS unconsolidated_cnt,
-              SUM(CASE WHEN source_kind = 'wrong_repo_reroute' AND COALESCE(json_extract(context_snapshot, '$.evidenceVerified'), 0) = 1 THEN 1 ELSE 0 END) AS verified_cnt
+      `SELECT id, source_kind, ai_wrong_action, human_right_action,
+              counter_example, context_snapshot, consolidated_note_id
          FROM negative_sample
         WHERE module = 'inbox'
           AND active = 1
           AND source_kind IN ('wrong_repo_reroute', 'manual_project_reassign')
           AND ai_wrong_action LIKE 'route_to:%'
           AND human_right_action LIKE 'route_to:%'
-        GROUP BY ai_wrong_action, human_right_action
-       HAVING unconsolidated_cnt > 0`,
+        ORDER BY updated_at DESC, id DESC`,
     )
     .all();
+
+  type WrongRepoGroupRow = (typeof rows)[number] & {
+    parsedSnapshot: Record<string, unknown>;
+  };
+
+  const groups = new Map<
+    string,
+    { aiWrongAction: string; humanRightAction: string; items: WrongRepoGroupRow[] }
+  >();
+  for (const r of rows) {
+    let parsedSnapshot: Record<string, unknown> = {};
+    try {
+      parsedSnapshot = JSON.parse(r.context_snapshot || '{}') as Record<string, unknown>;
+    } catch {
+      parsedSnapshot = {};
+    }
+    if (parsedSnapshot.disputed === true) continue;
+    const key = `${r.ai_wrong_action}\u0000${r.human_right_action}`;
+    const bucket = groups.get(key) ?? {
+      aiWrongAction: r.ai_wrong_action,
+      humanRightAction: r.human_right_action,
+      items: [],
+    };
+    bucket.items.push({ ...r, parsedSnapshot });
+    groups.set(key, bucket);
+  }
 
   let touched = 0;
   const now = nowIso();
 
-  for (const grp of groups) {
-    if (grp.total_cnt < minClusterSize && grp.verified_cnt === 0) continue;
-
-    const fromKey = grp.ai_wrong_action.slice('route_to:'.length).trim();
-    const toKey = grp.human_right_action.slice('route_to:'.length).trim();
+  for (const grp of groups.values()) {
+    const fromKey = grp.aiWrongAction.slice('route_to:'.length).trim();
+    const toKey = grp.humanRightAction.slice('route_to:'.length).trim();
     if (!fromKey || !toKey || fromKey === toKey) continue;
 
     const slug = `auto_route_${createHash('sha256').update(`${fromKey}->${toKey}`).digest('hex').slice(0, 12)}`;
@@ -423,30 +521,27 @@ export function consolidateWrongRepoPolicies(
       )
       .get(slug);
 
-    const members = db
-      .prepare<{ id: number; counter_example: string; context_snapshot: string }>(
-        `SELECT id, counter_example, context_snapshot
-           FROM negative_sample
-          WHERE module = 'inbox'
-            AND active = 1
-            AND source_kind IN ('wrong_repo_reroute', 'manual_project_reassign')
-            AND ai_wrong_action = ?
-            AND human_right_action = ?
-          ORDER BY updated_at DESC, id DESC
-          LIMIT 5`,
-      )
-      .all(grp.ai_wrong_action, grp.human_right_action);
+    const alreadyConsolidated = loadConsolidatedSampleIdsForSlug(db, slug);
+    const unconsolidated = grp.items.filter(
+      (m) =>
+        !alreadyConsolidated.has(Number(m.id)) &&
+        !(existing && m.consolidated_note_id === existing.id),
+    );
+    if (unconsolidated.length === 0) continue;
 
-    const evidenceBullets = members
+    const verifiedCount = grp.items.filter(
+      (m) =>
+        m.source_kind === 'wrong_repo_reroute' &&
+        m.parsedSnapshot.evidenceVerified === true &&
+        m.parsedSnapshot.disputed !== true,
+    ).length;
+    if (grp.items.length < minClusterSize && verifiedCount === 0) continue;
+
+    const evidenceBullets = grp.items
+      .slice(0, 5)
       .map((m) => {
-        let parsed: Record<string, unknown> = {};
-        try {
-          parsed = JSON.parse(m.context_snapshot || '{}') as Record<string, unknown>;
-        } catch {
-          parsed = {};
-        }
-        const title = typeof parsed.title === 'string' ? parsed.title.trim() : '';
-        const reason = typeof parsed.reason === 'string' ? parsed.reason.trim() : '';
+        const title = typeof m.parsedSnapshot.title === 'string' ? m.parsedSnapshot.title.trim() : '';
+        const reason = typeof m.parsedSnapshot.reason === 'string' ? m.parsedSnapshot.reason.trim() : '';
         if (title && reason) return `${title.slice(0, 60)} (${reason.slice(0, 110)})`;
         return m.counter_example.slice(0, 150);
       })
@@ -455,7 +550,7 @@ export function consolidateWrongRepoPolicies(
     const joinedEvidence = evidenceBullets.join('; ');
     const title = `Routing correction: prefer ${shortRepoLabel(toKey)} over ${shortRepoLabel(fromKey)}`;
     const policyAnswer = redactText(
-      `Do NOT route matching issues to ${fromKey}; assign them to ${toKey} instead. Verified cases (${grp.total_cnt}): ${joinedEvidence}`,
+      `Do NOT route matching issues to ${fromKey}; assign them to ${toKey} instead. Verified cases (${grp.items.length}): ${joinedEvidence}`,
     ).slice(0, 900);
     const contextText = redactText(evidenceBullets.map((b) => `- ${b}`).join('\n')).slice(0, 1200);
 
@@ -471,7 +566,18 @@ export function consolidateWrongRepoPolicies(
         .run(slug, title, contextText, policyAnswer, now, now, now);
       noteId = Number(res.lastInsertRowid);
       touched += 1;
-    } else if (existing.status !== 'dismissed' && existing.inject_to_ai === 1) {
+    } else if (existing.status === 'dismissed' || existing.inject_to_ai === 0) {
+      // Respect user dismissal / opt-out, only record sample linkage below
+    } else if (existing.status === 'answered') {
+      // Preserve human-authored answer & title; only refresh context evidence
+      db.prepare(
+        `UPDATE tuning_note
+            SET context_text = ?,
+                updated_at = ?
+          WHERE id = ?`,
+      ).run(contextText, now, existing.id);
+      touched += 1;
+    } else {
       db.prepare(
         `UPDATE tuning_note
             SET title = ?,
@@ -484,16 +590,12 @@ export function consolidateWrongRepoPolicies(
     }
 
     if (noteId !== null) {
-      db.prepare(
-        `UPDATE negative_sample
-            SET consolidated_note_id = ?, updated_at = ?
-          WHERE module = 'inbox'
-            AND active = 1
-            AND source_kind IN ('wrong_repo_reroute', 'manual_project_reassign')
-            AND ai_wrong_action = ?
-            AND human_right_action = ?
-            AND consolidated_note_id IS NULL`,
-      ).run(noteId, now, grp.ai_wrong_action, grp.human_right_action);
+      recordConsolidatedSamplesForSlug(db, {
+        sampleIds: unconsolidated.map((m) => Number(m.id)),
+        policySlug: slug,
+        noteId,
+        now,
+      });
     }
   }
 
@@ -549,7 +651,9 @@ export function recordWrongRepoCorrection(
         : 'wrong_repo'),
   });
 
-  consolidateWrongRepoPolicies(db);
+  if (!input.skipConsolidate) {
+    consolidateWrongRepoPolicies(db);
+  }
   const refreshed = db
     .prepare<{ consolidated_note_id: number | null }>(
       'SELECT consolidated_note_id FROM negative_sample WHERE id = ?',
@@ -602,6 +706,15 @@ export function upsertLearnedTuningPolicy(
   if (existing) {
     if (existing.status === 'dismissed' || existing.inject_to_ai === 0) {
       return { noteId: existing.id, created: false, skippedDismissed: true };
+    }
+    if (existing.status === 'answered') {
+      db.prepare(
+        `UPDATE tuning_note
+            SET context_text = ?,
+                updated_at = ?
+          WHERE id = ?`,
+      ).run(contextText, now, existing.id);
+      return { noteId: existing.id, created: false, skippedDismissed: false };
     }
     db.prepare(
       `UPDATE tuning_note
@@ -704,12 +817,29 @@ export function consolidatePluginLearningRules(
 
     const minSize = Math.max(1, rule.minClusterSize ?? 2);
     for (const cluster of clusters.values()) {
-      const unconsolidated = cluster.samples.filter((s) => s.consolidatedNoteId === null);
+      const eligibleSamples = cluster.samples.filter((s) => s.contextSnapshot?.disputed !== true);
+      if (eligibleSamples.length === 0) continue;
+
+      const slugHash = createHash('sha256')
+        .update(`${pluginId}:${adapterId}:${rule.id}:${cluster.aiWrongAction}->${cluster.humanRightAction}`)
+        .digest('hex')
+        .slice(0, 12);
+      const slug = `auto_plugin_${slugHash}`;
+      const existingNote = db
+        .prepare<{ id: number }>('SELECT id FROM tuning_note WHERE slug = ?')
+        .get(slug);
+      const alreadyConsolidated = loadConsolidatedSampleIdsForSlug(db, slug);
+      const unconsolidated = eligibleSamples.filter(
+        (s) =>
+          !alreadyConsolidated.has(s.id) &&
+          !(existingNote && s.consolidatedNoteId === existingNote.id),
+      );
       if (unconsolidated.length === 0) continue;
-      const hasVerified = cluster.samples.some(
+
+      const hasVerified = eligibleSamples.some(
         (s) => s.contextSnapshot?.evidenceVerified === true,
       );
-      if (cluster.samples.length < minSize && !(rule.immediateOnVerifiedEvidence && hasVerified)) {
+      if (eligibleSamples.length < minSize && !(rule.immediateOnVerifiedEvidence && hasVerified)) {
         continue;
       }
 
@@ -719,35 +849,31 @@ export function consolidatePluginLearningRules(
           formatted = rule.formatPolicy({
             aiWrongAction: cluster.aiWrongAction,
             humanRightAction: cluster.humanRightAction,
-            samples: cluster.samples,
+            samples: eligibleSamples,
           });
         } catch {
           formatted = null;
         }
       }
       if (!formatted) {
-        const examples = cluster.samples
+        const examples = eligibleSamples
           .slice(0, 5)
           .map((s) => s.counterExample)
           .join('; ');
         formatted = {
           title: `[${adapterId}/${rule.id}] ${cluster.aiWrongAction.slice(0, 64)} -> ${cluster.humanRightAction.slice(0, 64)}`,
-          policyAnswer: `Learned policy (${rule.id}, ${cluster.samples.length} case(s)): avoid "${cluster.aiWrongAction}"; prefer "${cluster.humanRightAction}". Evidence: ${examples.slice(0, 500)}`,
-          contextText: cluster.samples
+          policyAnswer: `Learned policy (${rule.id}, ${eligibleSamples.length} case(s)): avoid "${cluster.aiWrongAction}"; prefer "${cluster.humanRightAction}". Evidence: ${examples.slice(0, 500)}`,
+          contextText: eligibleSamples
             .slice(0, 5)
             .map((s) => `- ${s.counterExample}`)
             .join('\n'),
         };
       }
 
-      const slugHash = createHash('sha256')
-        .update(`${pluginId}:${adapterId}:${rule.id}:${cluster.aiWrongAction}->${cluster.humanRightAction}`)
-        .digest('hex')
-        .slice(0, 12);
       const res = upsertLearnedTuningPolicy(
         db,
         {
-          slug: `auto_plugin_${slugHash}`,
+          slug,
           category: rule.targetCategory,
           module: rule.targetModule,
           priority: rule.priority ?? 'normal',
@@ -763,13 +889,12 @@ export function consolidatePluginLearningRules(
 
       if (!res.skippedDismissed) touched += 1;
 
-      const ids = unconsolidated.map((s) => s.id);
-      const placeholders = ids.map(() => '?').join(', ');
-      db.prepare(
-        `UPDATE negative_sample
-            SET consolidated_note_id = ?, updated_at = ?
-          WHERE id IN (${placeholders}) AND consolidated_note_id IS NULL`,
-      ).run(res.noteId, now, ...ids);
+      recordConsolidatedSamplesForSlug(db, {
+        sampleIds: unconsolidated.map((s) => s.id),
+        policySlug: slug,
+        noteId: res.noteId,
+        now,
+      });
     }
   }
 

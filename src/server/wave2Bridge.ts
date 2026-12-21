@@ -42,6 +42,11 @@ import {
   evolveBoardIntelligence,
   type BoardEvolutionResult,
 } from '../domain/boardIntelligence.js';
+import {
+  distillExperienceBatch,
+  type DistillBatchResult,
+  type DistillOptions,
+} from '../domain/experienceDistill.js';
 import { ValidationError } from '../domain/errors.js';
 import { nowIso } from '../domain/ids.js';
 import {
@@ -1783,5 +1788,22 @@ export async function runSelfHealWithPlugins(
       adapter,
       createContext: (signal) => createPluginContext(db, pluginId, signal),
     })),
+  });
+}
+
+export async function distillExperienceWithPlugins(
+  db: Db,
+  opts: Omit<DistillOptions, 'resolvePluginGuidance' | 'pluginConsolidationRules'> = {},
+): Promise<DistillBatchResult> {
+  const surface = await getActivePluginSurface();
+  const pluginConsolidationRules = collectPluginConsolidationRules(surface);
+  return distillExperienceBatch(db, {
+    ...opts,
+    resolvePluginGuidance: (projectKey) =>
+      collectPluginLearningGuidance(db, surface, {
+        module: 'experience',
+        projectKey,
+      }),
+    pluginConsolidationRules,
   });
 }

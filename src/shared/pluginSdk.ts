@@ -745,6 +745,8 @@ export type SelfHealAction =
       baseBranch?: string | null;
       /** Default true; Host enforces hard loop cap (max 1 auto-reroute). */
       autoRedispatch?: boolean;
+      /** Default false for plugin-inferred reroutes (requires cluster confirmation); set true only when backed by verified structural/file evidence. */
+      evidenceVerified?: boolean;
     }
   | {
       kind: 'retry_with_directive';

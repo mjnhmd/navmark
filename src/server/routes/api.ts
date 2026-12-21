@@ -54,7 +54,6 @@ import {
 import { AppError, ConflictError, ValidationError } from '../../domain/errors.js';
 import { listExecutions } from '../../domain/executions.js';
 import {
-  distillExperienceBatch,
   EXPERIENCE_PROMPT_MAX_CHARS,
   EXPERIENCE_PROMPT_MAX_RULES,
 } from '../../domain/experienceDistill.js';
@@ -219,6 +218,7 @@ import { isLocalRequest, isOwnMachineRequest } from '../access.js';
 import {
   collectItemExternalOrigins,
   createPluginContext,
+  distillExperienceWithPlugins,
   getActivePluginSurface,
   getPrimaryRuntimeQuota,
   launchWithPlugins,
@@ -1944,7 +1944,7 @@ export function createApiRoutes(db: Db): Hono {
     const limit =
       typeof body.limit === 'number' && Number.isSafeInteger(body.limit) ? body.limit : 25;
     const includeOpenFixed = body.includeOpenFixed === true;
-    const result = await distillExperienceBatch(db, { limit, includeOpenFixed });
+    const result = await distillExperienceWithPlugins(db, { limit, includeOpenFixed });
     return c.json(result);
   });
 

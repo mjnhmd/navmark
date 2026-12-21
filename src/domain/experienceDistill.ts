@@ -23,7 +23,11 @@ import {
   todayBrainTokensUsed,
 } from './automationAudit.js';
 import { parseCodeCitations, resolveCodeCitationsIn } from './codeProbe.js';
-import { consolidateNegativeSamples, negativeSamplesPromptBlock } from './correctionLoop.js';
+import {
+  consolidateNegativeSamples,
+  negativeSamplesPromptBlock,
+  type RegisteredConsolidationRule,
+} from './correctionLoop.js';
 import { nowIso } from './ids.js';
 import { readInstallation } from './installation.js';
 import { getItemDetail } from './items.js';
@@ -67,6 +71,9 @@ export interface DistillOptions {
   includeOpenFixed?: boolean;
   triggerSource?: 'manual' | 'poll' | 'worker';
   reviewExistingCandidates?: boolean;
+  extraPromptGuidance?: string | null;
+  resolvePluginGuidance?: (projectKey: string) => Promise<string | null> | string | null;
+  pluginConsolidationRules?: readonly RegisteredConsolidationRule[];
 }
 
 export interface DistillBatchResult {
@@ -709,6 +716,24 @@ export async function synthesizeCandidateRules(
     );
     const counterExamples = negativeSamplesPromptBlock(db, 'experience', projectKey);
     const tuningGuidance = activeTuningPoliciesPromptBlock(db, 'experience');
+    const resolvedGuidanceParts: string[] = [];
+    if (options.extraPromptGuidance?.trim()) {
+      resolvedGuidanceParts.push(options.extraPromptGuidance.trim());
+    }
+    if (options.resolvePluginGuidance) {
+      try {
+        const dynamicGuide = await options.resolvePluginGuidance(projectKey);
+        if (typeof dynamicGuide === 'string' && dynamicGuide.trim()) {
+          resolvedGuidanceParts.push(dynamicGuide.trim());
+        }
+      } catch {
+        // plugin guidance errors are isolated from rule synthesis
+      }
+    }
+    const pluginGuidanceBlock =
+      resolvedGuidanceParts.length > 0
+        ? `### Plugin Experience Guidance\n${redactText(resolvedGuidanceParts.join('\n\n')).slice(0, 1800)}`
+        : '';
     const projRow = db
       .prepare<{ id: number }>('SELECT id FROM project WHERE project_key = ?')
       .get(projectKey);
@@ -751,6 +776,7 @@ export async function synthesizeCandidateRules(
               ...(retiredLines ? ['', '### Retired Tombstones', retiredLines] : []),
               ...(counterExamples ? ['', counterExamples] : []),
               ...(tuningGuidance ? ['', tuningGuidance] : []),
+              ...(pluginGuidanceBlock ? ['', pluginGuidanceBlock] : []),
               '',
               `### Project Bug Root Causes (${projectCauses.length})`,
               causeLines,
@@ -1132,7 +1158,7 @@ export async function distillExperienceBatch(
         autoRetiredRules.push(...darwin.autoRetired);
       }
       if (hasConsolidatableNegatives || triggerSource !== 'poll') {
-        consolidateNegativeSamples(db);
+        consolidateNegativeSamples(db, 3, options.pluginConsolidationRules ?? []);
       }
     } catch (err) {
       if (err instanceof TokenBudgetExceededError) budgetExceeded = true;

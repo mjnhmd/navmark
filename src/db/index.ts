@@ -78,6 +78,21 @@ export function migrate(db: Db): void {
 
   retrofitTuningNoteCategories(db);
   retrofitNegativeSampleSourceKinds(db);
+  ensureNegativeSampleConsolidationTable(db);
+}
+
+function ensureNegativeSampleConsolidationTable(db: Db): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS negative_sample_consolidation (
+      sample_id   INTEGER NOT NULL REFERENCES negative_sample(id) ON DELETE CASCADE,
+      policy_slug TEXT NOT NULL,
+      note_id     INTEGER NOT NULL REFERENCES tuning_note(id) ON DELETE CASCADE,
+      created_at  TEXT NOT NULL,
+      PRIMARY KEY (sample_id, policy_slug)
+    );
+    CREATE INDEX IF NOT EXISTS negative_sample_consolidation_note_idx
+      ON negative_sample_consolidation(note_id);
+  `);
 }
 
 function retrofitNegativeSampleSourceKinds(db: Db): void {
