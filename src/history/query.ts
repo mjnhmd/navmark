@@ -10,6 +10,18 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 
 import type { Db } from '../db/index.js';
+import { recordMetricEvent } from '../domain/metrics.js';
+import { tokenizeHistoryQuery } from '../indexer/chunks.js';
+import {
+  buildFtsBooleanExpr,
+  buildTrigramMatchExpr,
+  buildVocabularyFromTexts,
+  DEFAULT_FTS_SOFT_BUDGET_MS,
+  extractTrigramSubstrings,
+  fuseRrfScores,
+  suggestFuzzyCorrectedQuery,
+  type RrfCandidateInput,
+} from '../shared/ftsRrf.js';
 import type { HistoryAdapter } from '../shared/pluginSdk.js';
 import { redactCredentials } from '../shared/redactor.js';
 import type {
@@ -115,15 +127,15 @@ function toSessionRef(row: SessionRow): HistorySessionRef {
   };
 }
 
-function buildFtsMatchQuery(rawQuery: string): string | null {
-  const tokens = rawQuery
-    .replace(/["'`*^:()[\]{}<>|\\/~!@#$%&=+?,.;]+/g, ' ')
-    .split(/\s+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length > 0)
-    .slice(0, 12);
-  if (tokens.length === 0) return null;
-  return tokens.map((tok) => `"${tok.replace(/"/g, '')}"*`).join(' AND ');
+interface NarrowHistoryCandidate {
+  msgId: number;
+  harness: string;
+  sessionId: string;
+  projectKey: string | null;
+  updatedAt: string | null;
+  rankPorter?: number;
+  rankTrigram?: number;
+  fullMatch: boolean;
 }
 
 function makeSnippet(text: string, query: string, maxLen = 220): string {
@@ -160,10 +172,13 @@ export async function searchHistory(
   historyDb: Db,
   options: HistorySearchOptions,
 ): Promise<HistorySearchResult> {
+  const startedMs = performance.now();
   const warnings = await ensureFreshIfEmpty(db, historyDb, options);
   const query = options.query.trim();
   const limit = Math.min(Math.max(options.limit ?? 20, 1), 100);
+  const candidateLimit = Math.min(Math.max(limit * 6, 120), 300);
   const includeReviews = options.includeReviews === true;
+  const harnessFilter = options.harness ?? null;
 
   let targetProjectKey = options.projectKey ?? null;
   if (!targetProjectKey && options.cwd) {
@@ -179,87 +194,419 @@ export async function searchHistory(
       )
       .get()?.n ?? 0;
 
-  const ftsExpr = buildFtsMatchQuery(query);
-  const grouped = new Map<
-    string,
-    {
-      sessionRow: SessionRow;
-      count: number;
-      snippets: string[];
-      bestScore: number;
-      tier: string;
-    }
-  >();
+  const porterTokens = tokenizeHistoryQuery(query);
+  const trigramSubs = extractTrigramSubstrings(query, 4);
+  const candidates = new Map<number, NarrowHistoryCandidate>();
   let reviewSuppressed = 0;
+  let usedPorter = false;
+  let usedTrigram = false;
+  let fuzzyCorrectedQuery: string | null = null;
 
-  if (ftsExpr) {
-    const rows = historyDb
-      .prepare<
-        SessionRow & {
-          msg_body: string;
-          msg_cmd: string | null;
-          bm25_score: number;
+  const reviewSqlFilter = includeReviews ? '' : 'AND s.is_review_replay = 0';
+
+  const porterStmt = historyDb.prepare<{
+    msg_id: number;
+    harness: string;
+    session_id: string;
+    project_key: string | null;
+    updated_at: string | null;
+    bm25_score: number;
+  }>(
+    `SELECT m.id AS msg_id, m.harness, m.session_id,
+            s.project_key, s.updated_at,
+            bm25(history_message_fts, 0.0, 0.0, 0.0, 0.0, 4.0, 1.5, 2.5) AS bm25_score
+       FROM history_message_fts f
+       CROSS JOIN history_message m ON m.id = f.rowid
+       CROSS JOIN history_session s ON s.harness = m.harness AND s.session_id = m.session_id
+      WHERE history_message_fts MATCH ?
+        AND (? IS NULL OR s.project_key = ?)
+        AND (? IS NULL OR s.harness = ?)
+        ${reviewSqlFilter}
+      ORDER BY bm25_score ASC, m.id DESC
+      LIMIT ?`,
+  );
+
+  const runPorterStage = (stageTokens: readonly string[]): { total: number; fullMatches: number } => {
+    let rank = 0;
+    let fullMatches = 0;
+    const seen = new Set<number>();
+
+    const record = (
+      rows: Array<{
+        msg_id: number;
+        harness: string;
+        session_id: string;
+        project_key: string | null;
+        updated_at: string | null;
+      }>,
+      isFull: boolean,
+    ): void => {
+      for (const row of rows) {
+        if (seen.has(row.msg_id)) continue;
+        seen.add(row.msg_id);
+        rank += 1;
+        usedPorter = true;
+        if (isFull) fullMatches += 1;
+        const existing = candidates.get(row.msg_id);
+        if (existing) {
+          if (existing.rankPorter === undefined) existing.rankPorter = rank;
+          if (isFull) existing.fullMatch = true;
+        } else {
+          candidates.set(row.msg_id, {
+            msgId: row.msg_id,
+            harness: row.harness,
+            sessionId: row.session_id,
+            projectKey: row.project_key,
+            updatedAt: row.updated_at,
+            rankPorter: rank,
+            fullMatch: isFull,
+          });
         }
-      >(
-        `SELECT s.*, m.content_redacted AS msg_body, m.command_text AS msg_cmd,
-                bm25(history_message_fts, 0.0, 0.0, 0.0, 0.0, 4.0, 1.5, 2.5) AS bm25_score
-           FROM history_message_fts f
-           JOIN history_message m ON m.id = CAST(f.message_id AS INTEGER)
-           JOIN history_session s ON s.harness = m.harness AND s.session_id = m.session_id
-          WHERE history_message_fts MATCH ?
+      }
+    };
+
+    const andExpr = buildFtsBooleanExpr(stageTokens, 'AND', { maxTokens: 16 });
+    if (andExpr) {
+      record(
+        porterStmt.all(
+          andExpr,
+          targetProjectKey,
+          targetProjectKey,
+          harnessFilter,
+          harnessFilter,
+          candidateLimit,
+        ),
+        true,
+      );
+    }
+    if (seen.size < candidateLimit && stageTokens.length > 1) {
+      const orExpr = buildFtsBooleanExpr(stageTokens, 'OR', { maxTokens: 32 });
+      if (orExpr) {
+        record(
+          porterStmt.all(
+            orExpr,
+            targetProjectKey,
+            targetProjectKey,
+            harnessFilter,
+            harnessFilter,
+            candidateLimit,
+          ),
+          false,
+        );
+      }
+    }
+
+    return { total: seen.size, fullMatches };
+  };
+
+  // Stage 1: Porter FTS5 (narrow scalar columns ONLY, zero CAST on message_id)
+  const porterStats =
+    porterTokens.length > 0 ? runPorterStage(porterTokens) : { total: 0, fullMatches: 0 };
+
+  // Stage 2: Trigram FTS5 (narrow scalar columns ONLY, within 80ms soft budget)
+  if (
+    trigramSubs.length > 0 &&
+    (performance.now() - startedMs < DEFAULT_FTS_SOFT_BUDGET_MS || porterStats.fullMatches < limit)
+  ) {
+    try {
+      const trigramStmt = historyDb.prepare<{
+        msg_id: number;
+        harness: string;
+        session_id: string;
+        project_key: string | null;
+        updated_at: string | null;
+        bm25_score: number;
+      }>(
+        `SELECT m.id AS msg_id, m.harness, m.session_id,
+                s.project_key, s.updated_at,
+                bm25(history_message_fts_trigram, 0.0, 0.0, 0.0, 0.0, 4.0, 1.5, 2.5) AS bm25_score
+           FROM history_message_fts_trigram f
+           CROSS JOIN history_message m ON m.id = f.rowid
+           CROSS JOIN history_session s ON s.harness = m.harness AND s.session_id = m.session_id
+          WHERE history_message_fts_trigram MATCH ?
             AND (? IS NULL OR s.project_key = ?)
             AND (? IS NULL OR s.harness = ?)
-          ORDER BY bm25_score ASC
-          LIMIT 300`,
-      )
-      .all(ftsExpr, targetProjectKey, targetProjectKey, options.harness ?? null, options.harness ?? null);
+            ${reviewSqlFilter}
+          ORDER BY bm25_score ASC, m.id DESC
+          LIMIT ?`,
+      );
 
-    for (const row of rows) {
-      if (!includeReviews && row.is_review_replay === 1) {
-        reviewSuppressed += 1;
-        continue;
-      }
-      const key = `${row.harness}:${row.session_id}`;
-      const score = Number.isFinite(row.bm25_score) ? Math.abs(row.bm25_score) : 1;
-      const snippetSource = row.msg_cmd ? `$ ${row.msg_cmd}\n${row.msg_body}` : row.msg_body;
-      const snippet = makeSnippet(snippetSource, query);
-
-      const existing = grouped.get(key);
-      if (existing) {
-        existing.count += 1;
-        if (existing.snippets.length < 3 && snippet && !existing.snippets.includes(snippet)) {
-          existing.snippets.push(snippet);
+      let triRank = 0;
+      const seenTri = new Set<number>();
+      const recordTri = (
+        rows: Array<{
+          msg_id: number;
+          harness: string;
+          session_id: string;
+          project_key: string | null;
+          updated_at: string | null;
+        }>,
+        isFull: boolean,
+      ): void => {
+        for (const row of rows) {
+          if (seenTri.has(row.msg_id)) continue;
+          seenTri.add(row.msg_id);
+          triRank += 1;
+          usedTrigram = true;
+          const existing = candidates.get(row.msg_id);
+          if (existing) {
+            if (existing.rankTrigram === undefined) existing.rankTrigram = triRank;
+            if (isFull) existing.fullMatch = true;
+          } else {
+            candidates.set(row.msg_id, {
+              msgId: row.msg_id,
+              harness: row.harness,
+              sessionId: row.session_id,
+              projectKey: row.project_key,
+              updatedAt: row.updated_at,
+              rankTrigram: triRank,
+              fullMatch: isFull,
+            });
+          }
         }
-        if (score > existing.bestScore) existing.bestScore = score;
-      } else {
-        grouped.set(key, {
-          sessionRow: row,
-          count: 1,
-          snippets: snippet ? [snippet] : [],
-          bestScore: score,
-          tier: 'fts5',
-        });
+      };
+
+      const triAnd = buildTrigramMatchExpr(trigramSubs, 'AND');
+      if (triAnd) {
+        recordTri(
+          trigramStmt.all(
+            triAnd,
+            targetProjectKey,
+            targetProjectKey,
+            harnessFilter,
+            harnessFilter,
+            candidateLimit,
+          ),
+          true,
+        );
+      }
+      if (seenTri.size < candidateLimit && trigramSubs.length > 1) {
+        const triOr = buildTrigramMatchExpr(trigramSubs, 'OR');
+        if (triOr) {
+          recordTri(
+            trigramStmt.all(
+              triOr,
+              targetProjectKey,
+              targetProjectKey,
+              harnessFilter,
+              harnessFilter,
+              candidateLimit,
+            ),
+            false,
+          );
+        }
+      }
+    } catch {
+      // Trigram table absent in minimal fixture; gracefully use Porter results
+    }
+  }
+
+  // Stage 3: Damerau-Levenshtein-1 Fuzzy Fallback ONLY on 0 hits within soft budget
+  if (
+    candidates.size === 0 &&
+    query.length > 0 &&
+    performance.now() - startedMs < DEFAULT_FTS_SOFT_BUDGET_MS
+  ) {
+    const titleRows = historyDb
+      .prepare<{ title: string }>(
+        `SELECT title FROM history_session
+          WHERE (? IS NULL OR project_key = ?)
+            AND (? IS NULL OR harness = ?)
+            ${includeReviews ? '' : 'AND is_review_replay = 0'}
+          ORDER BY updated_at DESC
+          LIMIT 500`,
+      )
+      .all(targetProjectKey, targetProjectKey, harnessFilter, harnessFilter);
+    const vocab = buildVocabularyFromTexts(titleRows.map((r) => r.title));
+    const suggestion = suggestFuzzyCorrectedQuery(query, vocab);
+    if (suggestion) {
+      const correctedTokens = tokenizeHistoryQuery(suggestion.correctedQuery);
+      if (correctedTokens.length > 0) {
+        const fuzzyRes = runPorterStage(correctedTokens);
+        if (fuzzyRes.total > 0) {
+          fuzzyCorrectedQuery = suggestion.correctedQuery;
+        }
       }
     }
   }
 
-  // Also include `header_only` or title-matched sessions via LIKE when FTS hits are below limit
-  if (grouped.size < limit && query.length > 0) {
+  // Track suppressed review replay matches when review replays exist in DB
+  if (!includeReviews && (porterTokens.length > 0 || trigramSubs.length > 0)) {
+    const hasReviews =
+      (historyDb
+        .prepare<{ n: number }>('SELECT COUNT(*) AS n FROM history_session WHERE is_review_replay = 1')
+        .get()?.n ?? 0) > 0;
+    if (hasReviews) {
+      const reviewExpr = buildFtsBooleanExpr(porterTokens, 'OR', { maxTokens: 16 });
+      if (reviewExpr) {
+        try {
+          reviewSuppressed += Number(
+            historyDb
+              .prepare<{ n: number }>(
+                `SELECT COUNT(*) AS n
+                   FROM history_message_fts f
+                   CROSS JOIN history_message m ON m.id = f.rowid
+                   CROSS JOIN history_session s ON s.harness = m.harness AND s.session_id = m.session_id
+                  WHERE history_message_fts MATCH ?
+                    AND s.is_review_replay = 1
+                    AND (? IS NULL OR s.project_key = ?)
+                    AND (? IS NULL OR s.harness = ?)`,
+              )
+              .get(reviewExpr, targetProjectKey, targetProjectKey, harnessFilter, harnessFilter)?.n ?? 0,
+          );
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  // RRF fusion across Porter, Trigram, Recency, and Project Match
+  const byRecency = [...candidates.values()].sort(
+    (a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '') || b.msgId - a.msgId,
+  );
+  const recencyRankById = new Map<number, number>();
+  for (let i = 0; i < byRecency.length; i += 1) {
+    recencyRankById.set(byRecency[i]!.msgId, i + 1);
+  }
+
+  const rrfInputs = new Map<number, RrfCandidateInput>();
+  for (const [msgId, cand] of candidates.entries()) {
+    rrfInputs.set(msgId, {
+      rankPorter: cand.rankPorter,
+      rankTrigram: cand.rankTrigram,
+      rankRecency: recencyRankById.get(msgId),
+      fullMatch: cand.fullMatch,
+      bonus: targetProjectKey && cand.projectKey === targetProjectKey ? 0.004 : 0,
+    });
+  }
+  const fusedMessages = fuseRrfScores(rrfInputs);
+
+  // Group fused messages by `(harness, session_id)`, retaining Top 3 message_ids per session
+  const sessionGroups = new Map<
+    string,
+    {
+      harness: string;
+      sessionId: string;
+      count: number;
+      topMessageIds: number[];
+      bestScore: number;
+      tier: string;
+    }
+  >();
+  const ftsTier = fuzzyCorrectedQuery
+    ? 'fts5_fuzzy'
+    : usedTrigram && !usedPorter
+      ? 'fts5_trigram'
+      : 'fts5';
+
+  for (const entry of fusedMessages) {
+    const cand = candidates.get(entry.key);
+    if (!cand) continue;
+    const key = `${cand.harness}:${cand.sessionId}`;
+    const existing = sessionGroups.get(key);
+    if (existing) {
+      existing.count += 1;
+      if (existing.topMessageIds.length < 3) {
+        existing.topMessageIds.push(cand.msgId);
+      }
+      if (entry.score > existing.bestScore) existing.bestScore = entry.score;
+    } else {
+      sessionGroups.set(key, {
+        harness: cand.harness,
+        sessionId: cand.sessionId,
+        count: 1,
+        topMessageIds: [cand.msgId],
+        bestScore: entry.score,
+        tier: ftsTier,
+      });
+    }
+  }
+
+  const rankedGroups = [...sessionGroups.values()].sort((a, b) => b.bestScore - a.bestScore);
+  const topGroups = rankedGroups.slice(0, limit);
+
+  // Single hydration for Top `limit` sessions and their Top 3 message_ids ONLY
+  const hydratedSessions = new Map<string, SessionRow>();
+  if (topGroups.length > 0) {
+    const sessionRowStmt = historyDb.prepare<SessionRow>(
+      'SELECT * FROM history_session WHERE harness = ? AND session_id = ?',
+    );
+    for (const grp of topGroups) {
+      const row = sessionRowStmt.get(grp.harness, grp.sessionId);
+      if (row) hydratedSessions.set(`${grp.harness}:${grp.sessionId}`, row);
+    }
+  }
+
+  const selectedMsgIds = topGroups.flatMap((g) => g.topMessageIds);
+  const hydratedMessages = new Map<
+    number,
+    { id: number; content_redacted: string; command_text: string | null }
+  >();
+  if (selectedMsgIds.length > 0) {
+    const placeholders = selectedMsgIds.map(() => '?').join(',');
+    const msgRows = historyDb
+      .prepare<{ id: number; content_redacted: string; command_text: string | null }>(
+        `SELECT id, content_redacted, command_text FROM history_message WHERE id IN (${placeholders})`,
+      )
+      .all(...selectedMsgIds);
+    for (const row of msgRows) {
+      hydratedMessages.set(row.id, row);
+    }
+  }
+
+  const effectiveQuery = fuzzyCorrectedQuery ?? query;
+  const finalHits: HistorySearchHit[] = [];
+  const includedSessionKeys = new Set<string>();
+
+  for (const grp of topGroups) {
+    const key = `${grp.harness}:${grp.sessionId}`;
+    const sRow = hydratedSessions.get(key);
+    if (!sRow) continue;
+    includedSessionKeys.add(key);
+
+    const snippets: string[] = [];
+    for (const msgId of grp.topMessageIds) {
+      const mRow = hydratedMessages.get(msgId);
+      if (!mRow) continue;
+      const snippetSource = mRow.command_text
+        ? `$ ${mRow.command_text}\n${mRow.content_redacted}`
+        : mRow.content_redacted;
+      const snippet = makeSnippet(snippetSource, effectiveQuery);
+      if (snippet && !snippets.includes(snippet)) snippets.push(snippet);
+    }
+    const ref = toSessionRef(sRow);
+    finalHits.push({
+      session: ref,
+      title: ref.title,
+      count: grp.count,
+      snippets,
+      score: Number(grp.bestScore.toFixed(4)),
+      tier: grp.tier,
+      messagesTotal: sRow.message_count,
+      messagesCapped: grp.count > snippets.length,
+    });
+  }
+
+  // Preserve `header_only` (unindexed message_count = 0) title-matched sessions via LIKE
+  let titleAddedTotal = 0;
+  if (finalHits.length < limit && effectiveQuery.length > 0) {
     const likeRows = historyDb
       .prepare<SessionRow>(
         `SELECT * FROM history_session
-          WHERE title LIKE ?
+          WHERE message_count = 0
+            AND title LIKE ?
             AND (? IS NULL OR project_key = ?)
             AND (? IS NULL OR harness = ?)
           ORDER BY updated_at DESC
           LIMIT ?`,
       )
       .all(
-        `%${query}%`,
+        `%${effectiveQuery}%`,
         targetProjectKey,
         targetProjectKey,
-        options.harness ?? null,
-        options.harness ?? null,
+        harnessFilter,
+        harnessFilter,
         limit * 2,
       );
 
@@ -269,45 +616,58 @@ export async function searchHistory(
         continue;
       }
       const key = `${row.harness}:${row.session_id}`;
-      if (!grouped.has(key)) {
-        grouped.set(key, {
-          sessionRow: row,
+      if (includedSessionKeys.has(key) || sessionGroups.has(key)) continue;
+      includedSessionKeys.add(key);
+      titleAddedTotal += 1;
+      if (finalHits.length < limit) {
+        const ref = toSessionRef(row);
+        finalHits.push({
+          session: ref,
+          title: ref.title,
           count: 1,
-          snippets: [makeSnippet(row.title, query)],
-          bestScore: 0.5,
+          snippets: [makeSnippet(row.title, effectiveQuery)],
+          score: 0.005,
           tier: 'title',
+          messagesTotal: row.message_count,
+          messagesCapped: false,
         });
       }
     }
   }
 
-  const allHits: HistorySearchHit[] = [...grouped.values()]
-    .sort((a, b) => b.bestScore - a.bestScore)
-    .map((entry) => {
-      const ref = toSessionRef(entry.sessionRow);
-      return {
-        session: ref,
-        title: ref.title,
-        count: entry.count,
-        snippets: entry.snippets,
-        score: Number(entry.bestScore.toFixed(4)),
-        tier: entry.tier,
-        messagesTotal: entry.sessionRow.message_count,
-        messagesCapped: entry.count > entry.snippets.length,
-      };
-    });
+  const totalMatches = rankedGroups.length + titleAddedTotal;
+  const durationMs = Math.round(performance.now() - startedMs);
+
+  // Record history_query observability metric when main DB is available
+  if (db !== null && query.length > 0) {
+    try {
+      recordMetricEvent(db, {
+        kind: 'history_query',
+        projectKey: targetProjectKey,
+        valueInt: 1,
+        meta: {
+          hitCount: finalHits.length,
+          durationMs,
+          fuzzy: Boolean(fuzzyCorrectedQuery),
+        },
+      });
+    } catch {
+      // Non-fatal if main DB is read-only or lacks metric_event table
+    }
+  }
 
   return {
     query,
     backend: 'builtin',
     scope: 'local_device',
     trust: 'untrusted_history',
-    tier: ftsExpr ? 'fts5' : 'title',
-    total: allHits.length,
-    capped: allHits.length > limit,
+    tier: porterTokens.length > 0 || trigramSubs.length > 0 ? ftsTier : 'title',
+    total: totalMatches,
+    capped: totalMatches > limit,
     indexObservedAt: readHistoryObservedAt(historyDb),
     backfillPendingCount,
-    hits: allHits.slice(0, limit),
+    ...(fuzzyCorrectedQuery ? { fuzzyCorrectedQuery } : {}),
+    hits: finalHits,
     reviewSuppressed,
     warnings,
   };
@@ -484,33 +844,99 @@ export async function historyInsight(
   }
 
   if (options.mode === 'fix') {
-    const ftsExpr = query ? buildFtsMatchQuery(query) : null;
-    const errorRows = ftsExpr
-      ? historyDb
-          .prepare<MessageRow & { title: string; project_key: string | null }>(
-            `SELECT m.*, s.title, s.project_key
-               FROM history_message_fts f
-               JOIN history_message m ON m.id = CAST(f.message_id AS INTEGER)
-               JOIN history_session s ON s.harness = m.harness AND s.session_id = m.session_id
-              WHERE history_message_fts MATCH ?
+    let errorRows: Array<MessageRow & { title: string; project_key: string | null }> = [];
+    if (query) {
+      const candidateIds = new Set<number>();
+      const fixTokens = tokenizeHistoryQuery(query);
+      const fixTriSubs = extractTrigramSubstrings(query, 4);
+      const idCap = Math.max(limit * 4, 48);
+
+      const porterIdStmt = historyDb.prepare<{ id: number }>(
+        `SELECT m.id
+           FROM history_message_fts f
+           CROSS JOIN history_message m ON m.id = f.rowid
+           CROSS JOIN history_session s ON s.harness = m.harness AND s.session_id = m.session_id
+          WHERE history_message_fts MATCH ?
+            AND s.is_review_replay = 0
+            AND (? IS NULL OR s.project_key = ?)
+          ORDER BY CASE WHEN m.kind = 'error_fix' THEN 0 ELSE 1 END, m.id DESC
+          LIMIT ?`,
+      );
+      const porterAnd = buildFtsBooleanExpr(fixTokens, 'AND', { maxTokens: 16 });
+      if (porterAnd) {
+        for (const r of porterIdStmt.all(porterAnd, targetProjectKey, targetProjectKey, idCap)) {
+          candidateIds.add(r.id);
+        }
+      }
+      if (candidateIds.size < limit && fixTokens.length > 1) {
+        const porterOr = buildFtsBooleanExpr(fixTokens, 'OR', { maxTokens: 32 });
+        if (porterOr) {
+          for (const r of porterIdStmt.all(porterOr, targetProjectKey, targetProjectKey, idCap)) {
+            candidateIds.add(r.id);
+          }
+        }
+      }
+
+      if (fixTriSubs.length > 0) {
+        try {
+          const triIdStmt = historyDb.prepare<{ id: number }>(
+            `SELECT m.id
+               FROM history_message_fts_trigram f
+               CROSS JOIN history_message m ON m.id = f.rowid
+               CROSS JOIN history_session s ON s.harness = m.harness AND s.session_id = m.session_id
+              WHERE history_message_fts_trigram MATCH ?
                 AND s.is_review_replay = 0
                 AND (? IS NULL OR s.project_key = ?)
               ORDER BY CASE WHEN m.kind = 'error_fix' THEN 0 ELSE 1 END, m.id DESC
               LIMIT ?`,
-          )
-          .all(ftsExpr, targetProjectKey, targetProjectKey, limit)
-      : historyDb
+          );
+          const triAnd = buildTrigramMatchExpr(fixTriSubs, 'AND');
+          if (triAnd) {
+            for (const r of triIdStmt.all(triAnd, targetProjectKey, targetProjectKey, idCap)) {
+              candidateIds.add(r.id);
+            }
+          }
+          if (candidateIds.size < limit && fixTriSubs.length > 1) {
+            const triOr = buildTrigramMatchExpr(fixTriSubs, 'OR');
+            if (triOr) {
+              for (const r of triIdStmt.all(triOr, targetProjectKey, targetProjectKey, idCap)) {
+                candidateIds.add(r.id);
+              }
+            }
+          }
+        } catch {
+          // Trigram table absent; keep Porter matches
+        }
+      }
+
+      if (candidateIds.size > 0) {
+        const ids = [...candidateIds];
+        const placeholders = ids.map(() => '?').join(',');
+        errorRows = historyDb
           .prepare<MessageRow & { title: string; project_key: string | null }>(
             `SELECT m.*, s.title, s.project_key
                FROM history_message m
                JOIN history_session s ON s.harness = m.harness AND s.session_id = m.session_id
-              WHERE m.kind = 'error_fix'
-                AND s.is_review_replay = 0
-                AND (? IS NULL OR s.project_key = ?)
-              ORDER BY m.id DESC
+              WHERE m.id IN (${placeholders})
+              ORDER BY CASE WHEN m.kind = 'error_fix' THEN 0 ELSE 1 END, m.id DESC
               LIMIT ?`,
           )
-          .all(targetProjectKey, targetProjectKey, limit);
+          .all(...ids, limit);
+      }
+    } else {
+      errorRows = historyDb
+        .prepare<MessageRow & { title: string; project_key: string | null }>(
+          `SELECT m.*, s.title, s.project_key
+             FROM history_message m
+             JOIN history_session s ON s.harness = m.harness AND s.session_id = m.session_id
+            WHERE m.kind = 'error_fix'
+              AND s.is_review_replay = 0
+              AND (? IS NULL OR s.project_key = ?)
+            ORDER BY m.id DESC
+            LIMIT ?`,
+        )
+        .all(targetProjectKey, targetProjectKey, limit);
+    }
 
     const fixes = errorRows.map((row) => {
       const followUp = historyDb

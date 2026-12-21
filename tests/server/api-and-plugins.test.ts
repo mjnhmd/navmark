@@ -6,11 +6,13 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { openDb, type Db } from '../../src/db/index.js';
+import { SCHEMA_VERSION } from '../../src/db/schema.js';
 import { upsertAgentSession } from '../../src/domain/agentSessions.js';
 import { recordAutomationStep } from '../../src/domain/automationAudit.js';
 import {
   getInboxEvent,
   ingestInboxBatch,
+  promoteInboxEventToItem,
   triagePendingInboxEvents,
 } from '../../src/domain/inbox.js';
 import { readInstallation, writeInstallation } from '../../src/domain/installation.js';
@@ -97,7 +99,7 @@ describe('src/server HTTP API, plugin boundary fault-isolation & SPA serving', (
       expect(healthRes.status).toBe(200);
       const healthJson = (await healthRes.json()) as { ok: boolean; schemaVersion: number };
       expect(healthJson.ok).toBe(true);
-      expect(healthJson.schemaVersion).toBe(2);
+      expect(healthJson.schemaVersion).toBe(SCHEMA_VERSION);
 
       const bootRes = await fetch(`${base}/api/bootstrap`);
       expect(bootRes.status).toBe(200);
@@ -1144,5 +1146,161 @@ describe('src/server HTTP API, plugin boundary fault-isolation & SPA serving', (
       lastDispatchFailure?: { error: string } | null;
     };
     expect(wbClearedJson.lastDispatchFailure ?? null).toBeNull();
+  });
+
+  it('marks reopened linked inbox events back to processed with updated triage reason on promote', async () => {
+    const existing = createItem(db!, {
+      kind: 'bug',
+      title: 'Report page Flutter init failure',
+      actor: 'human',
+    }).item;
+
+    const t1 = Date.now() - 120_000;
+    ingestInboxBatch(db!, 'chat-im', {
+      events: [
+        {
+          externalEventId: 'ev-reopen-linked',
+          channelId: 'group-ai',
+          channelType: 'group_chat',
+          channelName: 'AI Homework 1.2',
+          sender: 'qa-user',
+          title: 'Cannot view report on new build',
+          kind: 'question',
+          firstTsMs: t1,
+          lastTsMs: t1,
+          messageCount: 1,
+          inputFingerprint: 'fp-reopen-1',
+        },
+      ],
+    });
+
+    const eventRow = db!
+      .prepare<{ id: string }>(
+        "SELECT id FROM inbox_event WHERE external_event_id = 'ev-reopen-linked'",
+      )
+      .get();
+    const eventId = eventRow!.id;
+
+    let llmCalls = 0;
+
+    // 1. Initial AI triage merges event into existing item
+    const first = await triagePendingInboxEvents(db!, {
+      triggerSource: 'poll',
+      transport: async () => {
+        llmCalls += 1;
+        return {
+          text: JSON.stringify({
+            decisions: [
+              {
+                eventId,
+                action: 'duplicate',
+                confidence: 'high',
+                duplicateItemId: existing.id,
+                reason: 'Initial duplicate merge into existing bug',
+              },
+            ],
+          }),
+          model: 'test-brain',
+        };
+      },
+    });
+    expect(first.linkedDuplicates).toBe(1);
+    expect(getInboxEvent(db!, eventId)?.handlingStatus).toBe('processed');
+    expect(getInboxEvent(db!, eventId)?.linkedItemId).toBe(existing.id);
+
+    // 2. Follow-up message reopens the AI-handled event back to pending while keeping linkedItemId
+    const t2 = t1 + 60_000;
+    ingestInboxBatch(db!, 'chat-im', {
+      events: [
+        {
+          externalEventId: 'ev-reopen-linked',
+          channelId: 'group-ai',
+          channelType: 'group_chat',
+          channelName: 'AI Homework 1.2',
+          sender: 'qa-user',
+          title: 'Cannot view report on new build',
+          kind: 'question',
+          firstTsMs: t1,
+          lastTsMs: t2,
+          messageCount: 2,
+          inputFingerprint: 'fp-reopen-2',
+        },
+      ],
+    });
+    expect(getInboxEvent(db!, eventId)?.handlingStatus).toBe('pending');
+    expect(getInboxEvent(db!, eventId)?.linkedItemId).toBe(existing.id);
+
+    // 3. Re-triage returns promote_bug (medium confidence) -> must close back to processed & update reason
+    const second = await triagePendingInboxEvents(db!, {
+      triggerSource: 'poll',
+      transport: async () => {
+        llmCalls += 1;
+        return {
+          text: JSON.stringify({
+            decisions: [
+              {
+                eventId,
+                action: 'promote_bug',
+                confidence: 'medium',
+                reason: 'Follow-up adds account info; still tracked under existing bug',
+              },
+            ],
+          }),
+          model: 'test-brain',
+        };
+      },
+    });
+    expect(second.promoted).toHaveLength(0);
+    expect(second.linkedDuplicates).toBe(1);
+
+    const afterSecond = getInboxEvent(db!, eventId);
+    expect(afterSecond?.handlingStatus).toBe('processed');
+    expect(afterSecond?.linkedItemId).toBe(existing.id);
+    expect(afterSecond?.handlingReason).toBe(
+      'Follow-up adds account info; still tracked under existing bug',
+    );
+
+    // 4. Subsequent poll must not loop LLM calls
+    const third = await triagePendingInboxEvents(db!, {
+      triggerSource: 'poll',
+      transport: async () => {
+        llmCalls += 1;
+        return { text: '{"decisions":[]}', model: 'test-brain' };
+      },
+    });
+    expect(third.scanned).toBe(0);
+    expect(llmCalls).toBe(2);
+
+    // 5. Idempotent promote on already-processed linked event preserves existing handlingReason
+    const idempotent = promoteInboxEventToItem(db!, eventId, { actor: 'human' });
+    expect(idempotent.created).toBe(false);
+    expect(idempotent.event.handlingStatus).toBe('processed');
+    expect(idempotent.event.handlingReason).toBe(
+      'Follow-up adds account info; still tracked under existing bug',
+    );
+
+    // 6. Reopen again -> explicit human promote marks back to processed
+    ingestInboxBatch(db!, 'chat-im', {
+      events: [
+        {
+          externalEventId: 'ev-reopen-linked',
+          channelId: 'group-ai',
+          channelType: 'group_chat',
+          channelName: 'AI Homework 1.2',
+          sender: 'qa-user',
+          title: 'Cannot view report on new build',
+          kind: 'question',
+          firstTsMs: t1,
+          lastTsMs: t2 + 60_000,
+          messageCount: 3,
+          inputFingerprint: 'fp-reopen-3',
+        },
+      ],
+    });
+    expect(getInboxEvent(db!, eventId)?.handlingStatus).toBe('pending');
+    const humanPromoted = promoteInboxEventToItem(db!, eventId, { actor: 'human' });
+    expect(humanPromoted.created).toBe(false);
+    expect(humanPromoted.event.handlingStatus).toBe('processed');
+    expect(humanPromoted.event.handlingReason).toBe(`Promoted to ${existing.id}`);
   });
 });

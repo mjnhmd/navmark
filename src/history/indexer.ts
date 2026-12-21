@@ -15,6 +15,7 @@ import { homedir } from 'node:os';
 import type { Db } from '../db/index.js';
 import { withTx } from '../db/index.js';
 import { nowIso } from '../domain/ids.js';
+import { tokenizeHistoryForIndex } from '../indexer/chunks.js';
 import type {
   HistoryAdapter,
   NormalizedHistoryEntry,
@@ -486,9 +487,16 @@ export function indexSingleSessionFile(
 
     withTx(historyDb, () => {
       if (!canAppend) {
-        // Delete existing message + FTS rows on full re-index
+        // Delete existing message + dual FTS rows on full re-index
         historyDb
-          .prepare('DELETE FROM history_message_fts WHERE harness = ? AND session_id = ?')
+          .prepare(
+            'DELETE FROM history_message_fts WHERE rowid IN (SELECT id FROM history_message WHERE harness = ? AND session_id = ?)',
+          )
+          .run(adapter.harness, sessionId);
+        historyDb
+          .prepare(
+            'DELETE FROM history_message_fts_trigram WHERE rowid IN (SELECT id FROM history_message WHERE harness = ? AND session_id = ?)',
+          )
           .run(adapter.harness, sessionId);
         historyDb
           .prepare('DELETE FROM history_message WHERE harness = ? AND session_id = ?')
@@ -559,8 +567,13 @@ export function indexSingleSessionFile(
       );
       const insertFts = historyDb.prepare(
         `INSERT INTO history_message_fts (
-           message_id, harness, session_id, project_key, title_tokens, body_tokens, command_tokens
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+           rowid, message_id, harness, session_id, project_key, title_tokens, body_tokens, command_tokens
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insertFtsTrigram = historyDb.prepare(
+        `INSERT INTO history_message_fts_trigram (
+           rowid, message_id, harness, session_id, project_key, title, body, command
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       );
 
       for (const entry of rawEntries) {
@@ -587,15 +600,28 @@ export function indexSingleSessionFile(
           truncated,
         );
         const msgId = Number(res.lastInsertRowid);
+        const titleRaw = ordinal === 1 ? redactedTitle : '';
+        const cmdRaw = redactedCmd ?? '';
 
         insertFts.run(
+          msgId,
           String(msgId),
           adapter.harness,
           sessionId,
           resolved.projectKey ?? '',
-          ordinal === 1 ? redactedTitle : '',
+          tokenizeHistoryForIndex(titleRaw).join(' '),
+          tokenizeHistoryForIndex(redactedBody).join(' '),
+          tokenizeHistoryForIndex(cmdRaw).join(' '),
+        );
+        insertFtsTrigram.run(
+          msgId,
+          String(msgId),
+          adapter.harness,
+          sessionId,
+          resolved.projectKey ?? '',
+          titleRaw,
           redactedBody,
-          redactedCmd ?? '',
+          cmdRaw,
         );
 
         if (entry.kind === 'message') {

@@ -47,7 +47,9 @@ import {
   getProjectTrustedCommands,
   listCheckouts,
   requireProject,
+  syncFastProjectCache,
 } from './projects.js';
+import { recordMetricEvent } from './metrics.js';
 import { confirmRootCause, createRootCause } from './rules.js';
 import type {
   Actor,
@@ -315,6 +317,12 @@ export function recordAttestedVerification(
     now,
   );
 
+  try {
+    syncFastProjectCache(db, input.projectKey);
+  } catch {
+    // non-fatal fast cache refresh
+  }
+
   const detail = graphItemDetail(db, item.id);
   return (detail.verificationChecks ?? []).find(
     (c) =>
@@ -334,14 +342,27 @@ export function invalidateStaleVerificationsOnEdit(
   params: {
     itemId?: string;
     workspaceDir: string;
+    projectKey?: string | null;
     currentCodeFingerprint?: string;
     forceInvalidate?: boolean;
   },
 ): number {
   const now = nowIso();
+  let affectedItems: string[] = [];
+  let changes = 0;
 
   if (params.forceInvalidate) {
     if (params.itemId) {
+      affectedItems = db
+        .prepare<{ item_id: string }>(
+          `SELECT DISTINCT item_id
+             FROM item_verification
+            WHERE item_id = ?
+              AND result = 'passed'
+              AND attestation_tier IN ('hook_attested', 'host_attested')`,
+        )
+        .all(params.itemId)
+        .map((r) => r.item_id);
       const res = db
         .prepare(
           `UPDATE item_verification
@@ -353,54 +374,159 @@ export function invalidateStaleVerificationsOnEdit(
               AND attestation_tier IN ('hook_attested', 'host_attested')`,
         )
         .run(now, params.itemId);
-      return res.changes;
+      changes = res.changes;
+    } else {
+      affectedItems = db
+        .prepare<{ item_id: string }>(
+          `SELECT DISTINCT item_id
+             FROM item_verification
+            WHERE result = 'passed'
+              AND attestation_tier IN ('hook_attested', 'host_attested')`,
+        )
+        .all()
+        .map((r) => r.item_id);
+      const res = db
+        .prepare(
+          `UPDATE item_verification
+              SET result = 'stale',
+                  invalidated_reason = 'superseded_by_edit',
+                  updated_at = ?
+            WHERE result = 'passed'
+              AND attestation_tier IN ('hook_attested', 'host_attested')`,
+        )
+        .run(now);
+      changes = res.changes;
     }
-    const res = db
-      .prepare(
-        `UPDATE item_verification
-            SET result = 'stale',
-                invalidated_reason = 'superseded_by_edit',
-                updated_at = ?
-          WHERE result = 'passed'
-            AND attestation_tier IN ('hook_attested', 'host_attested')`,
-      )
-      .run(now);
-    return res.changes;
+  } else {
+    const currentFp =
+      params.currentCodeFingerprint ??
+      captureWorkspaceRunmark(params.workspaceDir).codeFingerprint ??
+      '';
+
+    if (params.itemId) {
+      affectedItems = db
+        .prepare<{ item_id: string }>(
+          `SELECT DISTINCT item_id
+             FROM item_verification
+            WHERE item_id = ?
+              AND result = 'passed'
+              AND code_fingerprint IS NOT NULL
+              AND code_fingerprint <> ?`,
+        )
+        .all(params.itemId, currentFp)
+        .map((r) => r.item_id);
+      const res = db
+        .prepare(
+          `UPDATE item_verification
+              SET result = 'stale',
+                  invalidated_reason = 'superseded_by_edit',
+                  updated_at = ?
+            WHERE item_id = ?
+              AND result = 'passed'
+              AND code_fingerprint IS NOT NULL
+              AND code_fingerprint <> ?`,
+        )
+        .run(now, params.itemId, currentFp);
+      changes = res.changes;
+    } else {
+      affectedItems = db
+        .prepare<{ item_id: string }>(
+          `SELECT DISTINCT item_id
+             FROM item_verification
+            WHERE result = 'passed'
+              AND code_fingerprint IS NOT NULL
+              AND code_fingerprint <> ?`,
+        )
+        .all(currentFp)
+        .map((r) => r.item_id);
+      const res = db
+        .prepare(
+          `UPDATE item_verification
+              SET result = 'stale',
+                  invalidated_reason = 'superseded_by_edit',
+                  updated_at = ?
+            WHERE result = 'passed'
+              AND code_fingerprint IS NOT NULL
+              AND code_fingerprint <> ?`,
+        )
+        .run(now, currentFp);
+      changes = res.changes;
+    }
   }
 
-  const currentFp =
-    params.currentCodeFingerprint ??
-    captureWorkspaceRunmark(params.workspaceDir).codeFingerprint ??
-    '';
+  if (changes > 0) {
+    const projectKeys = new Set<string>();
+    if (affectedItems.length > 0) {
+      try {
+        const placeholders = affectedItems.map(() => '?').join(',');
+        const rows = db
+          .prepare<{ project_key: string }>(
+            `SELECT DISTINCT p.project_key
+               FROM item_project ip
+               JOIN project p ON p.id = ip.project_id
+              WHERE ip.item_id IN (${placeholders})`,
+          )
+          .all(...affectedItems);
+        for (const r of rows) projectKeys.add(r.project_key);
+      } catch {
+        // ignore minimal DB fixtures
+      }
+    }
 
-  if (params.itemId) {
-    const res = db
-      .prepare(
-        `UPDATE item_verification
-            SET result = 'stale',
-                invalidated_reason = 'superseded_by_edit',
-                updated_at = ?
-          WHERE item_id = ?
-            AND result = 'passed'
-            AND code_fingerprint IS NOT NULL
-            AND code_fingerprint <> ?`,
-      )
-      .run(now, params.itemId, currentFp);
-    return res.changes;
+    // Resolve the single project where the edit actually occurred so multi-repo items never
+    // double-count global `stale_intercept` metrics.
+    let editedProjectKey: string | null = params.projectKey?.trim() || null;
+    if (!editedProjectKey && params.workspaceDir) {
+      const normWs = resolve(params.workspaceDir);
+      try {
+        const coRow = db
+          .prepare<{ project_key: string }>(
+            `SELECT p.project_key
+               FROM checkout c
+               JOIN project p ON p.id = c.project_id
+              WHERE c.path = ?
+              LIMIT 1`,
+          )
+          .get(normWs);
+        if (coRow?.project_key) {
+          editedProjectKey = coRow.project_key;
+        } else {
+          const wtRow = db
+            .prepare<{ project_key: string }>(
+              'SELECT project_key FROM managed_worktree WHERE worktree_path = ? LIMIT 1',
+            )
+            .get(normWs);
+          if (wtRow?.project_key) editedProjectKey = wtRow.project_key;
+        }
+      } catch {
+        // ignore minimal DB fixtures
+      }
+    }
+    if (!editedProjectKey && projectKeys.size === 1) {
+      editedProjectKey = [...projectKeys][0] ?? null;
+    }
+
+    recordMetricEvent(db, {
+      kind: 'stale_intercept',
+      projectKey: editedProjectKey,
+      valueInt: changes,
+      meta: {
+        itemIds: affectedItems.slice(0, 10),
+        ...(projectKeys.size > 0 ? { projectKeys: [...projectKeys] } : {}),
+      },
+      createdAt: now,
+    });
+
+    for (const pk of projectKeys) {
+      try {
+        syncFastProjectCache(db, pk);
+      } catch {
+        // non-fatal fast cache refresh
+      }
+    }
   }
 
-  const res = db
-    .prepare(
-      `UPDATE item_verification
-          SET result = 'stale',
-              invalidated_reason = 'superseded_by_edit',
-              updated_at = ?
-        WHERE result = 'passed'
-          AND code_fingerprint IS NOT NULL
-          AND code_fingerprint <> ?`,
-    )
-    .run(now, currentFp);
-  return res.changes;
+  return changes;
 }
 
 export function changeItemLinks(

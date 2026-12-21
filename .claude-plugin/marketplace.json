@@ -1,0 +1,19 @@
+{
+  "name": "navmark-marketplace",
+  "owner": {
+    "name": "NavMark Contributors"
+  },
+  "metadata": {
+    "description": "Local-first multi-repo engineering memory, anti-hallucination verification ledger, and session continuity hooks.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "navmark",
+      "source": "./plugins/navmark",
+      "description": "Zero-Prompt local engineering memory: 6 token-budgeted MCP tools + <50ms compaction & verification lifecycle hooks.",
+      "version": "0.1.0",
+      "license": "Apache-2.0"
+    }
+  ]
+}

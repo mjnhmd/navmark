@@ -1190,6 +1190,7 @@ export interface HistorySearchResult {
   capped: boolean;
   indexObservedAt: string | null;
   backfillPendingCount?: number;
+  fuzzyCorrectedQuery?: string | null;
   hits: HistorySearchHit[];
   reviewSuppressed: number;
   warnings: string[];

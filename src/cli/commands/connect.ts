@@ -22,6 +22,7 @@ import {
   CONNECTABLE_AGENTS,
   connectAgentHooks,
   disconnectAgentHooks,
+  parseRequestedAgents,
   type ConnectableAgent,
 } from '../../hooks/index.js';
 import { getListFlag, getStringFlag, hasFlag, type ParsedArgs } from '../args.js';
@@ -44,8 +45,8 @@ export async function runConnectCommand(parsed: ParsedArgs, io: CliIo): Promise<
     : undefined;
   const home = agentHome();
 
-  const requested = getListFlag(parsed, 'agents', 'agent').filter((a): a is SupportedAgent =>
-    (SUPPORTED_AGENTS as readonly string[]).includes(a),
+  const requested: SupportedAgent[] = parseRequestedAgents(
+    getListFlag(parsed, 'agents', 'agent'),
   );
 
   if (doctorOnly) {

@@ -1,0 +1,55 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${extensionPath}/plugins/navmark/dist/hook-entry.mjs\" SessionStart"
+          }
+        ]
+      }
+    ],
+    "BeforeAgent": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${extensionPath}/plugins/navmark/dist/hook-entry.mjs\" BeforeAgent"
+          }
+        ]
+      }
+    ],
+    "AfterTool": [
+      {
+        "matcher": "run_shell_command|write_file|replace|read_file|grep_search|glob|mcp_context-mode_ctx_execute|mcp__context-mode__ctx_execute",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${extensionPath}/plugins/navmark/dist/hook-entry.mjs\" AfterTool"
+          }
+        ]
+      }
+    ],
+    "PreCompress": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${extensionPath}/plugins/navmark/dist/hook-entry.mjs\" PreCompress"
+          }
+        ]
+      }
+    ],
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${extensionPath}/plugins/navmark/dist/hook-entry.mjs\" AfterAgent"
+          }
+        ]
+      }
+    ]
+  }
+}

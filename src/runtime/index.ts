@@ -73,6 +73,7 @@ export {
 
 export {
   dispatchInboxEventToRuntime,
+  resolveEffectiveBaseBranch,
   runAgentPipeline,
   startManagedRuntimeSession,
   syncExternalRuntimeSessions,

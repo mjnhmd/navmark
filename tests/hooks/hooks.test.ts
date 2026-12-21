@@ -494,7 +494,13 @@ describe('Zero-Prompt Passive Lifecycle Hooks (<50ms Standalone Bundle & Anti-Ha
     const doctorClean = runAgentSurfaceDoctor({ home: agentHome });
     expect(doctorClean.ok).toBe(true);
     expect(doctorClean.issues).toEqual([]);
-    expect(doctorClean.currentAgents).toEqual(['claude-code', 'codex', 'cursor', 'windsurf']);
+    expect(doctorClean.currentAgents).toEqual([
+      'claude-code',
+      'codex',
+      'gemini-cli',
+      'cursor',
+      'windsurf',
+    ]);
 
     // Manually injecting unsupported PostToolUseFailure into Codex hooks.json must still fail doctor
     writeFileSync(

@@ -78,13 +78,33 @@ export interface UntrustedSourceBlock {
   content: string;
 }
 
+export interface TriageSummaryInput {
+  sourceLabel?: string | null;
+  sender?: string | null;
+  reason?: string | null;
+  confidence?: 'high' | 'medium' | 'low' | null;
+}
+
+export interface TrackerSummaryInput {
+  trackerId: string;
+  key: string;
+  title: string;
+  status: string;
+  assignee?: string | null;
+  url?: string | null;
+}
+
 export interface BuildRunContextInput {
   itemId?: string | null;
   projectKey?: string | null;
   cwd: string;
   baseBranch?: string | null;
+  /** Target base branch to branch from (kept distinct from primary checkout branch when external runtime creates worktree). */
+  targetBaseBranch?: string | null;
   title?: string | null;
   rawPrompt?: string | null;
+  triageSummary?: TriageSummaryInput | null;
+  trackerSummary?: TrackerSummaryInput | null;
   untrustedBlocks?: readonly UntrustedSourceBlock[];
   downgradedReadOnly?: boolean;
   downgradeReason?: string | null;
@@ -178,16 +198,48 @@ function extractUntrustedBlocksFromPrompt(rawPrompt: string): {
   };
 }
 
+function stripUrlsForSearch(raw: string): string {
+  return raw.replace(/https?:\/\/\S+/gi, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function truncateUntrustedSafe(markdown: string, maxChars: number, suffix: string): string {
+  if (markdown.length <= maxChars) return markdown;
+  const budget = Math.max(80, maxChars - suffix.length);
+  let slice = markdown.slice(0, budget);
+  const openTag = '<untrusted-source';
+  const closeTag = '</untrusted-source>';
+  const lastOpen = slice.lastIndexOf(openTag);
+  const lastClose = slice.lastIndexOf(closeTag);
+  if (lastOpen > lastClose) {
+    const headerEnd = slice.indexOf('>', lastOpen);
+    if (headerEnd > lastOpen && headerEnd + 24 < slice.length) {
+      const closingTrailer = `\n...(truncated)\n${closeTag}`;
+      const bodyEnd = Math.max(headerEnd + 1, budget - closingTrailer.length);
+      slice = `${slice.slice(0, bodyEnd).trimEnd()}${closingTrailer}`;
+    } else {
+      slice = slice.slice(0, lastOpen).trimEnd();
+    }
+  }
+  return `${slice}${suffix}`;
+}
+
 function renderTopicsMarkdown(
   db: Db,
   projectKey: string | null,
   queryText: string,
   policy?: PluginSecurityPolicy,
-): { markdown: string; topicIds: number[] } {
+): {
+  markdown: string;
+  topicIds: number[];
+  codePointersMarkdown: string | null;
+  codePointerCount: number;
+} {
   if (!projectKey || !queryText.trim()) {
     return {
       markdown: '# Matched Project Knowledge Topics\n\n_(No matching compiled topics.)_\n',
       topicIds: [],
+      codePointersMarkdown: null,
+      codePointerCount: 0,
     };
   }
   try {
@@ -195,28 +247,65 @@ function renderTopicsMarkdown(
       projectKey,
       query: queryText.slice(0, 240),
       limit: 4,
+      minScore: 45,
+      requireStrongMatch: true,
     });
     const topicIds: number[] = [];
     const lines = ['# Matched Project Knowledge Topics', ''];
+    const pointerLines: string[] = [];
+    const seenPointers = new Set<string>();
     if (search.hits.length === 0) {
       lines.push('_(No matching compiled topics.)_', '');
-      return { markdown: lines.join('\n'), topicIds };
+      return {
+        markdown: lines.join('\n'),
+        topicIds,
+        codePointersMarkdown: null,
+        codePointerCount: 0,
+      };
     }
     for (const hit of search.hits) {
       topicIds.push(hit.topicId);
       const full = showTopic(db, hit.topicId);
-      lines.push(`## [${full.topicKey}] ${redactCredentialsPreserveSignedMedia(full.title, policy)}`);
+      const safeTitle = redactCredentialsPreserveSignedMedia(full.title, policy);
+      lines.push(`## [${full.topicKey}] ${safeTitle}`);
       lines.push(`- Verification: \`${full.verification}\``);
       if (full.codeRefs > 0) {
         lines.push(`- Verified code anchors: ${full.codeRefs}`);
       }
       lines.push('', redactCredentialsPreserveSignedMedia(full.summary ?? '', policy), '');
+
+      for (const ref of hit.codeReferences) {
+        if (pointerLines.length >= 16) break;
+        const dedup = `${ref.projectKey}:${ref.path}:${ref.line}`;
+        if (seenPointers.has(dedup)) continue;
+        seenPointers.add(dedup);
+        const safePath = redactCredentialsPreserveSignedMedia(ref.path, policy);
+        pointerLines.push(
+          `- \`${safePath}:${ref.line}\` — topic \`${full.topicKey}\` (${safeTitle})`,
+        );
+      }
     }
-    return { markdown: lines.join('\n'), topicIds };
+    const codePointersMarkdown =
+      pointerLines.length > 0
+        ? [
+            '# Verified Code Pointers (from Matched Knowledge Topics)',
+            '',
+            ...pointerLines,
+            '',
+          ].join('\n')
+        : null;
+    return {
+      markdown: lines.join('\n'),
+      topicIds,
+      codePointersMarkdown,
+      codePointerCount: pointerLines.length,
+    };
   } catch {
     return {
       markdown: '# Matched Project Knowledge Topics\n\n_(Topic lookup unavailable.)_\n',
       topicIds: [],
+      codePointersMarkdown: null,
+      codePointerCount: 0,
     };
   }
 }
@@ -233,11 +322,13 @@ export async function buildRunContextTree(
   const detail: ItemDetail | null = input.itemId ? graphItemDetail(db, input.itemId) : null;
   let projectKey = input.projectKey?.trim() || null;
   let baseBranch = input.baseBranch?.trim() || null;
+  const targetBaseBranch = input.targetBaseBranch?.trim() || null;
   if (detail && detail.projects.length > 0) {
     const picked = pickProjectAndBranch(detail);
     if (!projectKey) projectKey = picked.project.projectKey;
     if (!baseBranch && picked.branchLink) baseBranch = picked.branchLink.branchName;
   }
+  const displayBranch = targetBaseBranch || baseBranch;
 
   const title =
     safe(input.title) || (detail ? `${detail.id}: ${safe(detail.title)}` : 'Engineering session');
@@ -248,15 +339,19 @@ export async function buildRunContextTree(
   ];
 
   const trustedCommands = projectKey ? getProjectTrustedCommands(db, projectKey) : [];
-  const queryText = [
-    title,
-    detail?.description ?? '',
-    detail?.impact ?? '',
-    detail?.testFocus ?? '',
-    extracted.strippedTaskNote,
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const queryText = stripUrlsForSearch(
+    [
+      title,
+      detail?.description ?? '',
+      detail?.impact ?? '',
+      detail?.testFocus ?? '',
+      input.triageSummary?.reason ?? '',
+      input.trackerSummary?.title ?? '',
+      extracted.strippedTaskNote,
+    ]
+      .filter(Boolean)
+      .join('\n'),
+  );
 
   const ruleSelection = selectRulesForRunContext(db, {
     projectKey,
@@ -300,6 +395,7 @@ export async function buildRunContextTree(
         blockedReason: safe(detail.blockedReason),
         projectKey,
         baseBranch,
+        ...(targetBaseBranch ? { targetBaseBranch } : {}),
       }
     : {
         id: null,
@@ -307,6 +403,7 @@ export async function buildRunContextTree(
         projectKey,
         cwd,
         baseBranch,
+        ...(targetBaseBranch ? { targetBaseBranch } : {}),
       };
   writeReadOnlyFile(
     runContextDir,
@@ -345,12 +442,108 @@ export async function buildRunContextTree(
         ].join('\n')
       : '';
 
+  // Detect whether this Item was promoted from an external untrusted source (Inbox / external tracker).
+  // When externally sourced, raw title / description / reproduction steps MUST NEVER appear outside
+  // `<untrusted-source>` tags in TASK.md or MISSION.md.
+  let externalItemSource: string | null = null;
+  if (detail) {
+    try {
+      const inboxRow = db
+        .prepare<{ source_plugin: string }>(
+          `SELECT e.source_plugin
+             FROM inbox_event e
+            WHERE e.linked_item_id = ?
+           UNION
+           SELECT e.source_plugin
+             FROM inbox_event_link l
+             JOIN inbox_event e ON e.id = l.event_id
+            WHERE l.item_id = ?
+            LIMIT 1`,
+        )
+        .get(detail.id, detail.id);
+      if (inboxRow?.source_plugin) {
+        externalItemSource = inboxRow.source_plugin;
+      }
+    } catch {
+      // minimal test DB fixture without inbox tables
+    }
+    if (!externalItemSource && detail.trackerType) {
+      externalItemSource = detail.trackerType;
+    }
+  }
+  const hasExternalOrigin = Boolean(externalItemSource);
+  const externalSourceLabel = externalItemSource ?? 'external';
+
+  const triageAndTrackerSection = (() => {
+    const parts: string[] = [];
+    if (input.triageSummary) {
+      const ts = input.triageSummary;
+      const triageLines: string[] = [];
+      if (ts.sourceLabel?.trim()) triageLines.push(`Source: ${safe(ts.sourceLabel).slice(0, 60)}`);
+      if (ts.sender?.trim()) triageLines.push(`Sender: ${safe(ts.sender).slice(0, 60)}`);
+      if (ts.confidence) triageLines.push(`Confidence: ${ts.confidence}`);
+      if (ts.reason?.trim()) triageLines.push(`Triage reason: ${safe(ts.reason).slice(0, 240)}`);
+      if (triageLines.length > 0) {
+        parts.push(wrapUntrustedSource('triage-summary', triageLines.join('\n')));
+      }
+    }
+    if (input.trackerSummary) {
+      const tr = input.trackerSummary;
+      const trackerLines: string[] = [
+        `Tracker: ${safe(tr.trackerId).slice(0, 40)} ${safe(tr.key).slice(0, 40)}`,
+        `Title: ${safe(tr.title).slice(0, 160)}`,
+        `Status: ${safe(tr.status).slice(0, 40)}`,
+      ];
+      if (tr.assignee?.trim()) trackerLines.push(`Assignee: ${safe(tr.assignee).slice(0, 60)}`);
+      if (tr.url?.trim()) trackerLines.push(`URL: ${safe(tr.url).slice(0, 200)}`);
+      parts.push(wrapUntrustedSource('tracker-summary', trackerLines.join('\n')));
+    }
+    if (parts.length === 0) return '';
+    return ['## Triage & Tracker Summary', '', ...parts].join('\n');
+  })();
+
+  const taskHeading =
+    detail && hasExternalOrigin
+      ? `# ${detail.id} (${detail.kind}${detail.trackerKey ? `, ${safe(detail.trackerKey)}` : ''})`
+      : `# ${title}`;
+
+  const externalTitleSection =
+    detail && hasExternalOrigin
+      ? `## External Title\n\n${wrapUntrustedSource(`${externalSourceLabel}:title`, title)}`
+      : '';
+
+  const descriptionSection = detail
+    ? hasExternalOrigin
+      ? `## Description\n\n${
+          safe(detail.description)
+            ? wrapUntrustedSource(`${externalSourceLabel}:description`, safe(detail.description))
+            : '(empty)'
+        }`
+      : `## Description\n\n${safe(detail.description) || '(empty)'}`
+    : '';
+
+  const reproText = detail ? safe(reproductionStepsOf(detail)) : '';
+  const reproSection = reproText
+    ? hasExternalOrigin
+      ? `## Reproduction Steps\n\n${wrapUntrustedSource(`${externalSourceLabel}:reproduction`, reproText)}`
+      : `## Reproduction Steps\n\n${reproText}`
+    : '';
+
   const taskMarkdown = [
-    `# ${title}`,
+    taskHeading,
     '',
     `- Working directory: \`${cwd}\``,
     ...(projectKey ? [`- Project key: \`${projectKey}\``] : []),
-    ...(baseBranch ? [`- Target branch: \`${baseBranch}\``] : []),
+    ...(targetBaseBranch
+      ? [
+          `- Target base branch: \`${targetBaseBranch}\``,
+          ...(baseBranch && baseBranch !== targetBaseBranch
+            ? [`- Primary checkout branch: \`${baseBranch}\``]
+            : []),
+        ]
+      : baseBranch
+        ? [`- Target branch: \`${baseBranch}\``]
+        : []),
     ...(detail
       ? [
           `- Item: \`${detail.id}\` (${detail.kind}, ${ITEM_STATUS_LABELS[detail.status]})`,
@@ -364,10 +557,10 @@ export async function buildRunContextTree(
         ]
       : []),
     '',
-    detail ? `## Description\n\n${safe(detail.description) || '(empty)'}` : '',
-    detail && reproductionStepsOf(detail)
-      ? `## Reproduction Steps\n\n${safe(reproductionStepsOf(detail))}`
-      : '',
+    externalTitleSection,
+    triageAndTrackerSection,
+    descriptionSection,
+    reproSection,
     detail?.acceptance ? `## Acceptance Criteria\n\n${safe(detail.acceptance)}` : '',
     extracted.strippedTaskNote ? `## Session Instructions\n\n${safe(extracted.strippedTaskNote)}` : '',
     trustedCommandsLines,
@@ -378,8 +571,16 @@ export async function buildRunContextTree(
     .join('\n\n');
   writeReadOnlyFile(runContextDir, 'TASK.md', `${taskMarkdown}\n`, filesWritten);
 
-  // 3. TOPICS.md
+  // 3. TOPICS.md & optional CODE_POINTERS.md
   writeReadOnlyFile(runContextDir, 'TOPICS.md', topicsBundle.markdown, filesWritten);
+  if (topicsBundle.codePointersMarkdown) {
+    writeReadOnlyFile(
+      runContextDir,
+      'CODE_POINTERS.md',
+      topicsBundle.codePointersMarkdown,
+      filesWritten,
+    );
+  }
 
   // 4. RULES_INDEX.md & rules/RULE-<id>.md
   writeReadOnlyFile(runContextDir, 'RULES_INDEX.md', ruleSelection.indexMarkdown, filesWritten);
@@ -421,10 +622,11 @@ export async function buildRunContextTree(
   const inlineSections: string[] = [];
   const trimmedTask = taskMarkdown.trim();
   if (trimmedTask) {
-    const taskSnippet =
-      trimmedTask.length <= INLINE_TASK_MAX_CHARS
-        ? trimmedTask
-        : `${trimmedTask.slice(0, INLINE_TASK_MAX_CHARS - 64)}\n...(truncated; full file at TASK.md)`;
+    const taskSnippet = truncateUntrustedSafe(
+      trimmedTask,
+      INLINE_TASK_MAX_CHARS,
+      '\n...(truncated; full file at TASK.md)',
+    );
     inlineSections.push('## Inline Task Details (from TASK.md)', '', taskSnippet);
   }
   if (untrustedInlineParts.length > 0) {
@@ -433,72 +635,6 @@ export async function buildRunContextTree(
       '',
       ...untrustedInlineParts,
     );
-  }
-
-  // Provide compact registered sibling / dependency repo keys so agents can report exact
-  // `wrongRepository.suggestedProjectKey` if codebase inspection shows this task belongs elsewhere.
-  if (projectKey) {
-    try {
-      const currentProj = db
-        .prepare<{ id: number }>('SELECT id FROM project WHERE project_key = ?')
-        .get(projectKey);
-      const relatedLines: string[] = [];
-      const seenKeys = new Set<string>([projectKey]);
-      if (currentProj) {
-        const linked = db
-          .prepare<{
-            project_key: string;
-            alias: string | null;
-            display_name: string;
-            rel_note: string;
-          }>(
-            `SELECT p.project_key, p.alias, p.display_name,
-                    CASE WHEN r.source_project_id = ? THEN r.kind ELSE 'parent_' || r.kind END AS rel_note
-               FROM project_relation r
-               JOIN project p ON p.id = CASE WHEN r.source_project_id = ? THEN r.target_project_id ELSE r.source_project_id END
-              WHERE (r.source_project_id = ? OR r.target_project_id = ?)
-                AND p.archived = 0
-                AND EXISTS (SELECT 1 FROM checkout c WHERE c.project_id = p.id AND c.state = 'ok')
-              LIMIT 8`,
-          )
-          .all(currentProj.id, currentProj.id, currentProj.id, currentProj.id);
-        for (const r of linked) {
-          if (seenKeys.has(r.project_key)) continue;
-          seenKeys.add(r.project_key);
-          const label = safe(r.alias || r.display_name).slice(0, 64);
-          relatedLines.push(`- \`${r.project_key}\` (${label}) [${r.rel_note}]`);
-        }
-      }
-      if (relatedLines.length < 10) {
-        const others = db
-          .prepare<{ project_key: string; alias: string | null; display_name: string }>(
-            `SELECT p.project_key, p.alias, p.display_name
-               FROM project p
-              WHERE p.archived = 0
-                AND p.project_key <> ?
-                AND EXISTS (SELECT 1 FROM checkout c WHERE c.project_id = p.id AND c.state = 'ok')
-              ORDER BY p.pinned DESC, p.updated_at DESC
-              LIMIT 12`,
-          )
-          .all(projectKey);
-        for (const o of others) {
-          if (seenKeys.has(o.project_key)) continue;
-          seenKeys.add(o.project_key);
-          const label = safe(o.alias || o.display_name).slice(0, 64);
-          relatedLines.push(`- \`${o.project_key}\` (${label})`);
-          if (relatedLines.length >= 10) break;
-        }
-      }
-      if (relatedLines.length > 0) {
-        inlineSections.push(
-          '## Related Registered Local Repositories (For Wrong-Repo Detection Only)',
-          '',
-          ...relatedLines,
-        );
-      }
-    } catch {
-      // ignore minimal test schemas without project_relation / checkout
-    }
   }
 
   // Inject learned `agent_execution` tuning policies & plugin execution guardrails
@@ -521,12 +657,87 @@ export async function buildRunContextTree(
       ...learnedExecParts,
     );
   }
+
+  // Provide compact registered sibling / dependency repo keys at the tail so agents can report
+  // exact `wrongRepository.suggestedProjectKey` without crowding primary task context.
+  if (projectKey) {
+    try {
+      const currentProj = db
+        .prepare<{ id: number }>('SELECT id FROM project WHERE project_key = ?')
+        .get(projectKey);
+      const relatedLines: string[] = [];
+      const seenKeys = new Set<string>([projectKey]);
+      if (currentProj) {
+        const linked = db
+          .prepare<{
+            project_key: string;
+            alias: string | null;
+            display_name: string;
+            rel_note: string;
+          }>(
+            `SELECT p.project_key, p.alias, p.display_name,
+                    CASE WHEN r.source_project_id = ? THEN r.kind ELSE 'parent_' || r.kind END AS rel_note
+               FROM project_relation r
+               JOIN project p ON p.id = CASE WHEN r.source_project_id = ? THEN r.target_project_id ELSE r.source_project_id END
+              WHERE (r.source_project_id = ? OR r.target_project_id = ?)
+                AND p.archived = 0
+                AND EXISTS (SELECT 1 FROM checkout c WHERE c.project_id = p.id AND c.state = 'ok')
+              LIMIT 5`,
+          )
+          .all(currentProj.id, currentProj.id, currentProj.id, currentProj.id);
+        for (const r of linked) {
+          if (seenKeys.has(r.project_key)) continue;
+          seenKeys.add(r.project_key);
+          const label = safe(r.alias || r.display_name).slice(0, 64);
+          relatedLines.push(`- \`${r.project_key}\` (${label}) [${r.rel_note}]`);
+        }
+      }
+      const allowRecentFallback =
+        relatedLines.length === 0 ||
+        Boolean(input.triageSummary?.confidence && input.triageSummary.confidence !== 'high');
+      if (allowRecentFallback) {
+        const others = db
+          .prepare<{ project_key: string; alias: string | null; display_name: string }>(
+            `SELECT p.project_key, p.alias, p.display_name
+               FROM project p
+              WHERE p.archived = 0
+                AND p.project_key <> ?
+                AND EXISTS (SELECT 1 FROM checkout c WHERE c.project_id = p.id AND c.state = 'ok')
+              ORDER BY p.pinned DESC, p.updated_at DESC
+              LIMIT 6`,
+          )
+          .all(projectKey);
+        let addedFallback = 0;
+        for (const o of others) {
+          if (seenKeys.has(o.project_key)) continue;
+          seenKeys.add(o.project_key);
+          const label = safe(o.alias || o.display_name).slice(0, 64);
+          relatedLines.push(`- \`${o.project_key}\` (${label})`);
+          addedFallback += 1;
+          if (addedFallback >= 4) break;
+        }
+      }
+      if (relatedLines.length > 0) {
+        inlineSections.push(
+          '## Related Registered Local Repositories (For Wrong-Repo Detection Only)',
+          '',
+          ...relatedLines,
+        );
+      }
+    } catch {
+      // ignore minimal test schemas without project_relation / checkout
+    }
+  }
   const inlineContextBlock = inlineSections.join('\n').trim();
 
   // 6. MISSION.md (bounded <= MISSION_MAX_CHARS)
+  const missionHeader =
+    detail && hasExternalOrigin
+      ? `# Mission: ${detail.id} (${detail.kind}${detail.trackerKey ? `, ${safe(detail.trackerKey)}` : ''} — see untrusted report in TASK.md)`
+      : `# Mission: ${title.slice(0, 140)}`;
   const missionLines = [
-    `# Mission: ${title.slice(0, 140)}`,
-    `- Workspace: \`${cwd}\`${projectKey ? ` (\`${projectKey}\`)` : ''}${baseBranch ? ` [branch: \`${baseBranch}\`]` : ''}`,
+    missionHeader,
+    `- Workspace: \`${cwd}\`${projectKey ? ` (\`${projectKey}\`)` : ''}${displayBranch ? ` [${targetBaseBranch ? 'baseBranch' : 'branch'}: \`${displayBranch}\`]` : ''}`,
     ...(input.downgradedReadOnly
       ? [`- Mode: READ-ONLY (${safe(input.downgradeReason)?.slice(0, 120) || 'do not edit files'})`]
       : ['- Constraints: Edit only files required for this task. Local commits allowed; NEVER git push.']),
@@ -534,6 +745,9 @@ export async function buildRunContextTree(
     `  - Task & acceptance: \`TASK.md\` & \`ITEM.json\``,
     ...(topicsBundle.topicIds.length > 0
       ? [`  - Matched architecture topics (${topicsBundle.topicIds.length}): \`TOPICS.md\``]
+      : []),
+    ...(topicsBundle.codePointerCount > 0
+      ? [`  - Verified code pointers (${topicsBundle.codePointerCount}): \`CODE_POINTERS.md\``]
       : []),
     ...(ruleSelection.allProjectRules.length > 0
       ? [`  - On-demand guardrail index (${ruleSelection.allProjectRules.length}): \`RULES_INDEX.md\``]

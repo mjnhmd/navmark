@@ -643,15 +643,28 @@ export function promoteInboxEventToItem(
     projectKeys?: string[];
     priority?: number;
     actor?: 'human' | 'ai';
+    handlingReason?: string | null;
   } = {},
 ): { event: InboxEventRecord; item: Item; created: boolean } {
   const ev = getInboxEvent(db, eventId);
   if (!ev) throw new NotFoundError(`Inbox event ${eventId} not found`);
 
+  const actor = options.actor ?? 'human';
+  const resolvedReason = options.handlingReason?.trim() || null;
+
   if (ev.linkedItemId) {
     try {
       const existingItem = getItem(db, ev.linkedItemId);
-      return { event: ev, item: existingItem, created: false };
+      const nextEvent =
+        ev.handlingStatus !== 'processed'
+          ? updateInboxEventStatus(db, ev.id, {
+              handlingStatus: 'processed',
+              handlingSource: actor,
+              handlingReason: resolvedReason ?? `Promoted to ${existingItem.id}`,
+              linkedItemId: existingItem.id,
+            })
+          : ev;
+      return { event: nextEvent, item: existingItem, created: false };
     } catch {
       // fall through if linked item was deleted
     }
@@ -698,8 +711,8 @@ export function promoteInboxEventToItem(
 
   const updatedEvent = updateInboxEventStatus(db, ev.id, {
     handlingStatus: 'processed',
-    handlingSource: options.actor ?? 'human',
-    handlingReason: `Promoted to ${item.id}`,
+    handlingSource: actor,
+    handlingReason: resolvedReason ?? `Promoted to ${item.id}`,
     linkedItemId: item.id,
   });
 
@@ -970,6 +983,8 @@ export interface InboxTriageOptions {
     item: Item;
     projectKey: string;
     runId: string;
+    triageReason?: string | null;
+    triageConfidence?: 'high' | 'medium' | 'low' | null;
   }) => Promise<{ sessionId: string } | null>;
 }
 
@@ -1581,8 +1596,13 @@ export async function triagePendingInboxEvents(
                 ...(suggestedTitle ? { title: suggestedTitle } : {}),
                 ...(validProj ? { projectKeys: [validProj] } : {}),
                 actor: 'ai',
+                handlingReason: reason,
               });
-              if (resProm.created) promoted.push(resProm.item);
+              if (resProm.created) {
+                promoted.push(resProm.item);
+              } else {
+                linkedDuplicates += 1;
+              }
 
               const trackerAllowsAutoDispatch =
                 !ev.trackerKey ||
@@ -1637,6 +1657,8 @@ export async function triagePendingInboxEvents(
                     item: resProm.item,
                     projectKey: validProj,
                     runId: activeRunId,
+                    triageReason: reason,
+                    triageConfidence: confidence,
                   });
                   if (disp?.sessionId) {
                     dispatched += 1;

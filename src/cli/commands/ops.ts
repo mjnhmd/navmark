@@ -20,7 +20,9 @@ import {
 import { migrateFromPpm } from '../../domain/migrateFromPpm.js';
 import { runSelfHealPatrol } from '../../domain/selfHeal.js';
 import { runAgentSurfaceDoctor } from '../../domain/surfaceDoctor.js';
+import { inspectAgentConnectors } from '../../domain/systemSettings.js';
 import { resolveLocalizedText } from '../../domain/types.js';
+import { archiveHookErrorLogs, summarizeHookErrors } from '../../hooks/hookErrorLog.js';
 import {
   checkConfiguredPlugins,
   checkPluginTarget,
@@ -297,6 +299,16 @@ export async function runDoctorCommand(parsed: ParsedArgs, io: CliIo): Promise<n
       db?.driverKind ??
       (process.env.NAVMARK_SQLITE_DRIVER === 'node' ? 'node:sqlite' : 'better-sqlite3');
     const surfaceReport = runAgentSurfaceDoctor({ db, home: agentHome() });
+    const connectorStatuses = inspectAgentConnectors(agentHome(), { resolveEnv: false });
+    const brokenNativeAgents = connectorStatuses.filter(
+      (c) => c.installChannel === 'native_plugin' && !c.nativePluginHealthy,
+    );
+    const dualHealthyChannelAgents = connectorStatuses.filter(
+      (c) => c.installChannel === 'both' && c.nativePluginHealthy,
+    );
+    const brokenWithFallbackAgents = connectorStatuses.filter(
+      (c) => c.installChannel === 'both' && !c.nativePluginHealthy,
+    );
     const pluginSurface = await getActivePluginSurface(true);
     const failedPlugins = pluginSurface.summaries.filter((s) => s.status === 'failed');
     const cacheDir = fastProjectCacheDir();
@@ -311,14 +323,132 @@ export async function runDoctorCommand(parsed: ParsedArgs, io: CliIo): Promise<n
         })
       : null;
 
+    const currentHome = navmarkHome();
+    let hookErrorArchive: { archived: boolean; removedFiles: number; archivePath: string | null } | null = null;
+    if (repair) {
+      const preErrors = summarizeHookErrors(currentHome);
+      if (preErrors.totalEntries > 0) {
+        hookErrorArchive = archiveHookErrorLogs(currentHome);
+      }
+    }
+    const hookErrors = summarizeHookErrors(currentHome);
+
+    type DoctorCheckEntry = {
+      id: string;
+      status: 'PASS' | 'WARN' | 'FAIL';
+      detail: string;
+      fix?: string;
+    };
+
+    const checks: DoctorCheckEntry[] = [
+      {
+        id: 'sqlite_driver',
+        status: 'PASS',
+        detail: `${driver} · schema v${SCHEMA_VERSION}`,
+      },
+      {
+        id: 'database',
+        status: dbExists ? 'PASS' : 'WARN',
+        detail: dbExists ? dbPath : `Database not found at ${dbPath}`,
+        ...(!dbExists ? { fix: 'navmark init' } : {}),
+      },
+      {
+        id: 'fast_cache',
+        status: cachedProjects > 0 ? 'PASS' : 'WARN',
+        detail: `${cachedProjects} checkout fast-cache file(s)`,
+        ...(cachedProjects === 0 ? { fix: 'navmark scan' } : {}),
+      },
+      {
+        id: 'agent_surface',
+        status: !surfaceReport.redlineClean || brokenNativeAgents.length > 0
+          ? 'FAIL'
+          : dualHealthyChannelAgents.length > 0 || brokenWithFallbackAgents.length > 0
+            ? 'WARN'
+            : 'PASS',
+        detail: surfaceReport.summary,
+        ...(!surfaceReport.redlineClean
+          ? { fix: 'navmark connect --only-detected' }
+          : brokenNativeAgents.length > 0
+            ? {
+                fix: `navmark connect --agents ${brokenNativeAgents.map((a) => a.id).join(',')}`,
+              }
+            : dualHealthyChannelAgents.length > 0
+              ? {
+                  fix: `navmark connect --uninstall --agents ${dualHealthyChannelAgents.map((a) => a.id).join(',')}`,
+                }
+              : brokenWithFallbackAgents.length > 0
+                ? {
+                    fix: `Repair or reinstall broken native plugin(s): ${brokenWithFallbackAgents.map((a) => a.id).join(', ')} (keep direct config active)`,
+                  }
+                : {}),
+      },
+      ...(brokenNativeAgents.length > 0 ||
+      dualHealthyChannelAgents.length > 0 ||
+      brokenWithFallbackAgents.length > 0
+        ? [
+            {
+              id: 'native_plugins',
+              status: brokenNativeAgents.length > 0 ? ('FAIL' as const) : ('WARN' as const),
+              detail:
+                brokenNativeAgents.length > 0
+                  ? `Broken native plugin(s): ${brokenNativeAgents.map((a) => `${a.id} (${a.nativePluginReason ?? 'missing entrypoints'})`).join('; ')}`
+                  : dualHealthyChannelAgents.length > 0
+                    ? `Duplicate native plugin + direct config on: ${dualHealthyChannelAgents.map((a) => a.id).join(', ')}`
+                    : `Broken native plugin(s) falling back to direct config: ${brokenWithFallbackAgents.map((a) => `${a.id} (${a.nativePluginReason ?? 'missing entrypoints'})`).join('; ')}`,
+              fix:
+                brokenNativeAgents.length > 0
+                  ? `navmark connect --agents ${brokenNativeAgents.map((a) => a.id).join(',')}`
+                  : dualHealthyChannelAgents.length > 0
+                    ? `navmark connect --uninstall --agents ${dualHealthyChannelAgents.map((a) => a.id).join(',')}`
+                    : `Repair or reinstall broken native plugin(s): ${brokenWithFallbackAgents.map((a) => a.id).join(', ')} (keep direct config active)`,
+            },
+          ]
+        : []),
+      {
+        id: 'plugins',
+        status: failedPlugins.length === 0 ? 'PASS' : 'FAIL',
+        detail: `${pluginSurface.summaries.filter((p) => p.status === 'loaded').length} loaded, ${failedPlugins.length} failed`,
+        ...(failedPlugins.length > 0 ? { fix: 'navmark plugins check' } : {}),
+      },
+      {
+        id: 'hook_errors_24h',
+        status: hookErrors.recent24hCount === 0 ? 'PASS' : 'WARN',
+        detail:
+          hookErrors.recent24hCount === 0
+            ? hookErrorArchive?.archived
+              ? `0 errors in last 24h (archived ${hookErrorArchive.removedFiles} old log file(s))`
+              : '0 errors in last 24h'
+            : `${hookErrors.recent24hCount} hook error(s) in last 24h (${hookErrors.logPath})`,
+        ...(hookErrors.recent24hCount > 0 ? { fix: 'navmark doctor --repair' } : {}),
+      },
+      ...(selfHeal
+        ? [
+            {
+              id: 'self_heal',
+              status:
+                selfHeal.status === 'healthy' || selfHeal.status === 'repaired'
+                  ? ('PASS' as const)
+                  : selfHeal.status === 'escalated'
+                    ? ('FAIL' as const)
+                    : ('WARN' as const),
+              detail: `${selfHeal.status} (${selfHeal.summary})`,
+              ...(selfHeal.status !== 'healthy' && selfHeal.status !== 'repaired'
+                ? { fix: 'navmark doctor --repair' }
+                : {}),
+            },
+          ]
+        : []),
+    ];
+
     const ok =
       surfaceReport.redlineClean &&
+      brokenNativeAgents.length === 0 &&
       failedPlugins.length === 0 &&
       (!selfHeal || selfHeal.status === 'healthy' || selfHeal.status === 'repaired');
 
     const report = {
       ok,
-      home: navmarkHome(),
+      home: currentHome,
       initialized: install.initialized,
       sqliteDriver: driver,
       schemaVersion: SCHEMA_VERSION,
@@ -328,19 +458,38 @@ export async function runDoctorCommand(parsed: ParsedArgs, io: CliIo): Promise<n
       agentSurface: surfaceReport,
       pluginsLoaded: pluginSurface.summaries.filter((p) => p.status === 'loaded').length,
       pluginsFailed: failedPlugins.length,
+      hookErrors,
+      ...(hookErrorArchive ? { hookErrorArchive } : {}),
       selfHeal,
+      checks,
     };
 
-    emitOutput(io, jsonMode, report, () =>
-      [
+    emitOutput(io, jsonMode, report, () => {
+      const table = formatTable(
+        ['Check', 'Status', 'Detail'],
+        checks.map((c) => [c.id, c.status, c.detail]),
+      );
+      const fixHints = checks
+        .filter((c) => c.fix)
+        .map((c) => `  Fix (${c.id}): ${c.fix}`);
+      const latestHookLines =
+        hookErrors.latest.length > 0
+          ? [
+              'Recent Hook Errors (latest 3):',
+              ...hookErrors.latest.map(
+                (e) =>
+                  `  - [${e.ts}] ${e.stage}${e.event ? `(${e.event})` : ''}: ${e.message}`,
+              ),
+            ]
+          : [];
+      return [
         `NavMark Doctor: ${ok ? 'HEALTHY' : 'ATTENTION'}`,
         `  Home & Driver : ${report.home} · SQLite=${report.sqliteDriver} · Schema=v${report.schemaVersion}`,
-        `  Fast Caches   : ${report.fastProjectCaches} checkout cache file(s)`,
-        `  Agent Surface : ${surfaceReport.summary}`,
-        `  Plugins       : ${report.pluginsLoaded} loaded, ${report.pluginsFailed} failed`,
-        ...(selfHeal ? [`  Self-Heal     : ${selfHeal.status} (${selfHeal.summary})`] : []),
-      ].join('\n'),
-    );
+        table,
+        ...latestHookLines,
+        ...fixHints,
+      ].join('\n');
+    });
     return ok ? 0 : 1;
   } finally {
     db?.close();

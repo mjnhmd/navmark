@@ -11,25 +11,42 @@
  *    renames `0o600` spool files into `<navmarkHome>/spool/events/`.
  */
 
-if (process.env.NAVMARK_ACTIVE_PIPELINE === '1') {
+if (
+  process.env.NAVMARK_ACTIVE_PIPELINE === '1' &&
+  /(?:^|[\\/])(hook-entry\.mjs|hookEntry\.[jt]s)$/.test(process.argv[1] ?? '')
+) {
   process.exit(0);
 }
 
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
+  readSync,
   renameSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
+import { tokenizeSearchText } from '../indexer/chunks.js';
 import { redactCredentials, stripPromptControlChars } from '../shared/redactor.js';
 import { resolveGitWorkspaceFast, type FastGitWorkspaceInfo } from './gitFast.js';
+import { logHookError } from './hookErrorLog.js';
+import {
+  appendHotSessionEvent,
+  buildPostCompactionRecall,
+  computeCommandErrorKey,
+  computeEditErrorKey,
+  foldHotSessionState,
+  needsHotStateFoldForPrompt,
+  normalizeHotRelPath,
+  readSessionBindingProjection,
+  renderCompactionStateBlock,
+  saveHotSessionCursor,
+  type FastProjectActiveItemSummary,
+} from './sessionHotState.js';
 
 export type SpooledHookEventKind =
   | 'session_start'
@@ -38,13 +55,15 @@ export type SpooledHookEventKind =
   | 'file_edit'
   | 'edit_failure'
   | 'command_exec'
+  | 'pre_compact'
+  | 'session_recall'
   | 'session_stop'
   | 'git_commit';
 
 export interface SpooledHookEvent {
   version: 1;
   kind: SpooledHookEventKind;
-  harness: 'claude-code' | 'codex' | 'git' | 'generic';
+  harness: 'claude-code' | 'codex' | 'gemini-cli' | 'git' | 'generic';
   hookEventName?: string;
   sessionId: string;
   cwd?: string;
@@ -84,6 +103,8 @@ interface FastProjectCachePayload {
   cwd: string;
   activeItemId: string | null;
   activeItemTitle: string | null;
+  activeItemSummary?: FastProjectActiveItemSummary | null;
+  branchItems?: Record<string, FastProjectActiveItemSummary>;
   trustedCommands?: Array<{
     label: string;
     kind: string;
@@ -94,6 +115,9 @@ interface FastProjectCachePayload {
   inlineRules?: CachedProjectRule[];
   updatedAt?: string;
 }
+
+const HOST_SYSTEM_ENVELOPE_RE =
+  /^\s*<(task-notification|agent-message|system-reminder|teammate-message)\b[\s\S]*<\/\1>\s*$/i;
 
 const PASS_ASSERTION_RE =
   /(?:\b\d+\s+passed\b|Test Files\s+\d+\s+passed|All tests passed|BUILD SUCCESSFUL|No issues found!|0 errors|\bPASS\b\s+\S+|\bok\b\s+\S+\s+\d+(?:\.\d+)?s)/i;
@@ -106,10 +130,77 @@ const IGNORED_NOISE_TOOLS = new Set([
   'WebFetch',
   'TodoWrite',
 ]);
-const READ_PROBE_TOOLS = new Set(['Read']);
-const SEARCH_PROBE_TOOLS = new Set(['Grep', 'Glob', 'LS']);
-const FILE_EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'apply_patch']);
-const COMMAND_EXEC_TOOLS = new Set(['Bash', 'exec_command', 'shell']);
+const READ_PROBE_TOOLS = new Set(['Read', 'read_file']);
+const SEARCH_PROBE_TOOLS = new Set(['Grep', 'Glob', 'LS', 'grep_search', 'glob', 'list_directory']);
+const FILE_EDIT_TOOLS = new Set([
+  'Edit',
+  'Write',
+  'MultiEdit',
+  'NotebookEdit',
+  'apply_patch',
+  'write_file',
+  'replace',
+]);
+const COMMAND_EXEC_TOOLS = new Set([
+  'Bash',
+  'exec_command',
+  'shell',
+  'run_shell_command',
+  'mcp_context-mode_ctx_execute',
+  'mcp__context-mode__ctx_execute',
+]);
+const GEMINI_ONLY_EVENTS = new Set(['PreCompress', 'AfterTool', 'BeforeAgent', 'AfterAgent']);
+const GEMINI_ONLY_TOOLS = new Set([
+  'run_shell_command',
+  'write_file',
+  'replace',
+  'read_file',
+  'grep_search',
+  'glob',
+  'list_directory',
+  'mcp_context-mode_ctx_execute',
+]);
+
+function isContextModeExecuteTool(toolName: string): boolean {
+  return (
+    toolName === 'mcp__context-mode__ctx_execute' || toolName === 'mcp_context-mode_ctx_execute'
+  );
+}
+
+function isToolPayloadFailure(hookEventName: string, payload: Record<string, unknown>): boolean {
+  if (hookEventName === 'PostToolUseFailure') return true;
+  if (payload.error) return true;
+  const resp = payload.tool_response;
+  if (!resp || typeof resp !== 'object' || Array.isArray(resp)) return false;
+  const r = resp as Record<string, unknown>;
+  if (r.is_error === true || r.isError === true || r.interrupted === true) return true;
+  if (r.error) return true;
+  if (typeof r.status === 'string' && r.status.toLowerCase() === 'error') return true;
+  return false;
+}
+
+function normalizeIncomingHookEvent(rawEvent: string): {
+  canonicalEvent: string;
+  replyEventName: string;
+  fromGeminiEvent: boolean;
+} {
+  switch (rawEvent) {
+    case 'PreCompress':
+      return { canonicalEvent: 'PreCompact', replyEventName: 'PreCompress', fromGeminiEvent: true };
+    case 'AfterTool':
+      return { canonicalEvent: 'PostToolUse', replyEventName: 'AfterTool', fromGeminiEvent: true };
+    case 'BeforeAgent':
+      return {
+        canonicalEvent: 'UserPromptSubmit',
+        replyEventName: 'BeforeAgent',
+        fromGeminiEvent: true,
+      };
+    case 'AfterAgent':
+      return { canonicalEvent: 'Stop', replyEventName: 'AfterAgent', fromGeminiEvent: true };
+    default:
+      return { canonicalEvent: rawEvent, replyEventName: rawEvent, fromGeminiEvent: false };
+  }
+}
 
 let inProcessSpoolSeq = 0;
 
@@ -176,13 +267,17 @@ function loadFastProjectCache(
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           return parsed as FastProjectCachePayload;
         }
-      } catch {
+      } catch (err) {
+        logHookError(navHome, { stage: 'load_fast_cache', error: err });
         // try next candidate
       }
     }
   }
   return null;
 }
+
+const HOOK_INLINE_CUE_THRESHOLD = 3.5;
+const HOOK_ASCII_TECH_TOKEN_RE = /^[a-z0-9_]+$/;
 
 function scoreCachedRules(
   rules: readonly CachedProjectRule[],
@@ -192,32 +287,38 @@ function scoreCachedRules(
 ): string {
   if (!rules.length || !queryText.trim()) return '';
   const lower = queryText.toLowerCase();
-  const tokens = [
-    ...new Set(
-      lower
-        .split(/[^a-z0-9_\u4e00-\u9fa5./-]+/i)
-        .map((t) => t.trim())
-        .filter((t) => t.length >= 2),
-    ),
-  ].slice(0, 60);
+  const tokens = tokenizeSearchText(queryText).slice(0, 60);
 
   const scored: Array<{ rule: CachedProjectRule; score: number }> = [];
   for (const rule of rules) {
     let score = 0;
+    let globMatched = false;
     for (const glob of rule.cueGlobs ?? []) {
-      const g = glob.replace(/\*+/g, '').trim().toLowerCase();
-      if (g.length >= 2 && lower.includes(g)) score += 3;
+      const g = glob.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\*+/g, '').trim().toLowerCase();
+      if (g.length >= 2 && lower.includes(g)) {
+        score += 3;
+        globMatched = true;
+      }
     }
     const cueHay = `${rule.cue ?? ''} ${rule.title}`.toLowerCase();
     const actHay = (rule.action ?? '').toLowerCase();
+    let cueAsciiTechMatches = 0;
+    let cueTokenMatches = 0;
     for (const tok of tokens) {
+      if (tok.length < 2) continue;
       if (cueHay.includes(tok)) {
         score += tok.length >= 4 ? 1.5 : 1.0;
+        cueTokenMatches += 1;
+        if (tok.length >= 4 && HOOK_ASCII_TECH_TOKEN_RE.test(tok)) {
+          cueAsciiTechMatches += 1;
+        }
       } else if (actHay.includes(tok) && tok.length >= 4) {
         score += 0.5;
       }
     }
-    if (score >= 2) {
+    const hasStrongAnchor =
+      globMatched || cueAsciiTechMatches >= 1 || cueTokenMatches >= 2;
+    if (score >= HOOK_INLINE_CUE_THRESHOLD && hasStrongAnchor) {
       scored.push({ rule, score });
     }
   }
@@ -241,27 +342,31 @@ function scoreCachedRules(
   return lines.join('\n');
 }
 
-function writeSpoolEventAtomic(navHome: string, event: SpooledHookEvent, nowMs: number): string {
-  const eventsDir = join(navHome, 'spool', 'events');
-  const tmpDir = join(navHome, 'spool', 'tmp');
-  mkdirSync(eventsDir, { recursive: true, mode: 0o700 });
-  mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
-
-  const rand = randomBytes(4).toString('hex');
-  const seq = String(inProcessSpoolSeq++ % 10_000).padStart(4, '0');
-  const fileName = `${String(nowMs).padStart(13, '0')}-${seq}-${process.pid}-${rand}.json`;
-  const tmpPath = join(tmpDir, fileName);
-  const finalPath = join(eventsDir, fileName);
-
-  const jsonText = `${JSON.stringify(event)}\n`;
-  writeFileSync(tmpPath, jsonText, { encoding: 'utf8', mode: 0o600 });
+function writeSpoolEventAtomic(
+  navHome: string,
+  event: SpooledHookEvent,
+  nowMs: number,
+): string | null {
   try {
-    chmodSync(tmpPath, 0o600);
-  } catch {
-    // ignore platform chmod quirks
+    const eventsDir = join(navHome, 'spool', 'events');
+    const tmpDir = join(navHome, 'spool', 'tmp');
+    mkdirSync(eventsDir, { recursive: true, mode: 0o700 });
+    mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+
+    const rand = randomBytes(4).toString('hex');
+    const seq = String(inProcessSpoolSeq++ % 10_000).padStart(4, '0');
+    const fileName = `${String(nowMs).padStart(13, '0')}-${seq}-${process.pid}-${rand}.json`;
+    const tmpPath = join(tmpDir, fileName);
+    const finalPath = join(eventsDir, fileName);
+
+    const jsonText = `${JSON.stringify(event)}\n`;
+    writeFileSync(tmpPath, jsonText, { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmpPath, finalPath);
+    return finalPath;
+  } catch (err) {
+    logHookError(navHome, { stage: 'write_spool', event: event.kind, error: err, nowMs });
+    return null;
   }
-  renameSync(tmpPath, finalPath);
-  return finalPath;
 }
 
 function extractEditedPaths(toolName: string, toolInput: Record<string, unknown>): string[] {
@@ -298,11 +403,38 @@ function extractEditedPaths(toolName: string, toolInput: Record<string, unknown>
   return [...paths].slice(0, 30);
 }
 
+function stringifyGeminiContent(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, 12)
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          const obj = item as Record<string, unknown>;
+          if (typeof obj.text === 'string') return obj.text;
+          if (typeof obj.content === 'string') return obj.content;
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    if (typeof obj.message === 'string') return obj.message;
+    if (typeof obj.text === 'string') return obj.text;
+  }
+  return '';
+}
+
 function extractCommandSummary(
+  toolName: string,
   toolInput: Record<string, unknown>,
   toolResponse: unknown,
   isFailureHook: boolean,
 ): {
+  rawCommand: string;
   command: string;
   exitCode: number | null;
   isFailureEvent: boolean;
@@ -310,14 +442,35 @@ function extractCommandSummary(
   hasFailAssertion: boolean;
   outputExcerpt: string | null;
 } {
-  const rawCmd =
-    typeof toolInput.command === 'string'
-      ? toolInput.command
-      : typeof toolInput.cmd === 'string'
-        ? toolInput.cmd
-        : Array.isArray(toolInput.command)
-          ? toolInput.command.map((x) => String(x)).join(' ')
-          : '';
+  let rawCmd = '';
+  if (isContextModeExecuteTool(toolName)) {
+    const lang =
+      typeof toolInput.language === 'string' && toolInput.language.trim()
+        ? toolInput.language.trim().slice(0, 24)
+        : 'script';
+    const intent =
+      typeof toolInput.intent === 'string' && toolInput.intent.trim()
+        ? toolInput.intent.trim()
+        : typeof toolInput.command === 'string' && toolInput.command.trim()
+          ? toolInput.command.trim()
+          : typeof toolInput.code === 'string'
+            ? toolInput.code
+                .split('\n')
+                .map((l) => l.trim())
+                .find((l) => l.length > 0 && !l.startsWith('#') && !l.startsWith('//')) ?? ''
+            : '';
+    const conciseIntent = intent.replace(/\s+/g, ' ').trim().slice(0, 180);
+    rawCmd = conciseIntent ? `ctx_execute(${lang}): ${conciseIntent}` : `ctx_execute(${lang})`;
+  } else {
+    rawCmd =
+      typeof toolInput.command === 'string'
+        ? toolInput.command
+        : typeof toolInput.cmd === 'string'
+          ? toolInput.cmd
+          : Array.isArray(toolInput.command)
+            ? toolInput.command.map((x) => String(x)).join(' ')
+            : '';
+  }
   const command = redactCredentials(rawCmd.trim()).slice(0, 500);
 
   const respObj =
@@ -336,7 +489,10 @@ function extractCommandSummary(
   const exitCode = rawExit !== null && Number.isInteger(rawExit) ? rawExit : null;
 
   const interrupted = respObj?.interrupted === true;
-  const isErrorFlag = respObj?.is_error === true || respObj?.isError === true;
+  const hasGeminiError =
+    Boolean(respObj?.error) ||
+    (typeof respObj?.status === 'string' && respObj.status.toLowerCase() === 'error');
+  const isErrorFlag = respObj?.is_error === true || respObj?.isError === true || hasGeminiError;
   const isFailureEvent =
     isFailureHook || interrupted || isErrorFlag || (exitCode !== null && exitCode !== 0);
 
@@ -347,6 +503,9 @@ function extractCommandSummary(
           typeof respObj?.stdout === 'string' ? respObj.stdout : '',
           typeof respObj?.stderr === 'string' ? respObj.stderr : '',
           typeof respObj?.output === 'string' ? respObj.output : '',
+          respObj?.llmContent !== undefined ? stringifyGeminiContent(respObj.llmContent) : '',
+          respObj?.returnDisplay !== undefined ? stringifyGeminiContent(respObj.returnDisplay) : '',
+          respObj?.error !== undefined ? stringifyGeminiContent(respObj.error) : '',
         ]
           .filter(Boolean)
           .join('\n');
@@ -372,6 +531,7 @@ function extractCommandSummary(
     : null;
 
   return {
+    rawCommand: rawCmd.trim(),
     command,
     exitCode,
     isFailureEvent,
@@ -383,7 +543,7 @@ function extractCommandSummary(
 
 export interface ProcessHookOptions {
   eventOverride?: string;
-  harnessOverride?: 'claude-code' | 'codex' | 'git' | 'generic';
+  harnessOverride?: 'claude-code' | 'codex' | 'gemini-cli' | 'git' | 'generic';
   navmarkHome?: string;
   cwdOverride?: string;
   nowMs?: number;
@@ -415,14 +575,19 @@ export function processHookEvent(
     }
   }
 
-  const hookEventName =
+  const rawEventName =
     options.eventOverride?.trim() ||
     (typeof payload.hook_event_name === 'string' && payload.hook_event_name.trim()) ||
     (typeof payload.event === 'string' && payload.event.trim()) ||
     '';
-  if (!hookEventName) {
+  if (!rawEventName) {
     return { stdoutJson: null, spoolFile: null, event: null };
   }
+  const {
+    canonicalEvent: hookEventName,
+    replyEventName,
+    fromGeminiEvent,
+  } = normalizeIncomingHookEvent(rawEventName);
 
   const rawCwd =
     options.cwdOverride?.trim() ||
@@ -438,13 +603,22 @@ export function processHookEvent(
   const nowMs = options.nowMs ?? Date.now();
   const timestamp = new Date(nowMs).toISOString();
 
+  const rawToolNameForDetect = typeof payload.tool_name === 'string' ? payload.tool_name.trim() : '';
+  const isGeminiHint =
+    fromGeminiEvent ||
+    GEMINI_ONLY_EVENTS.has(rawEventName) ||
+    GEMINI_ONLY_TOOLS.has(rawToolNameForDetect) ||
+    Boolean(process.env.GEMINI_CLI || process.env.GEMINI_EXTENSION_PATH);
+
   const harness: SpooledHookEvent['harness'] =
     options.harnessOverride ??
     (hookEventName.startsWith('Git')
       ? 'git'
-      : process.env.CODEX_SANDBOX || process.env.CODEX_HOME
-        ? 'codex'
-        : 'claude-code');
+      : isGeminiHint
+        ? 'gemini-cli'
+        : process.env.CODEX_SANDBOX || process.env.CODEX_HOME
+          ? 'codex'
+          : 'claude-code');
 
   const rawSessionId =
     (typeof payload.session_id === 'string' && payload.session_id.trim()) ||
@@ -454,7 +628,57 @@ export function processHookEvent(
 
   const transcriptPath = extractTranscriptPath(payload);
 
+  const resolveCacheItemHint = (): {
+    branchItem: FastProjectActiveItemSummary | null;
+    candidateItem: FastProjectActiveItemSummary | null;
+  } => {
+    const branchItem =
+      ws.branch && cache?.branchItems && cache.branchItems[ws.branch]
+        ? cache.branchItems[ws.branch]!
+        : null;
+    const candidateItem: FastProjectActiveItemSummary | null =
+      cache?.activeItemSummary ??
+      (cache?.activeItemId
+        ? {
+            id: cache.activeItemId,
+            title: cache.activeItemTitle ?? cache.activeItemId,
+            status: 'developing',
+            latestProgress: null,
+            nextStep: null,
+            blockedReason: null,
+            staleOrFailedChecks: [],
+          }
+        : null);
+    return { branchItem, candidateItem };
+  };
+
+  if (hookEventName === 'PreCompact') {
+    appendHotSessionEvent(navHome, harness, rawSessionId, {
+      kind: 'pre_compact',
+      summary: `PreCompact triggered on ${ws.branch ?? 'HEAD'}`,
+      nowMs,
+    });
+    const spooled: SpooledHookEvent = {
+      version: 1,
+      kind: 'pre_compact',
+      harness,
+      hookEventName,
+      sessionId: rawSessionId,
+      cwd: rawCwd,
+      checkoutRoot: ws.checkoutRoot,
+      mainRepoRoot: ws.mainRepoRoot,
+      branch: ws.branch,
+      headSha: ws.headSha,
+      projectKey: cache?.projectKey ?? null,
+      timestamp,
+      ...(transcriptPath ? { transcriptPath } : {}),
+    };
+    const spoolFile = writeSpoolEventAtomic(navHome, spooled, nowMs);
+    return { stdoutJson: null, spoolFile, event: spooled };
+  }
+
   if (hookEventName === 'SessionStart') {
+    const isCompactResume = payload.source === 'compact' || payload.reason === 'compact';
     const branchMention = ITEM_MENTION_RE.exec(ws.branch ?? '')?.[1]?.toUpperCase() ?? null;
     const ruleLines = cache?.inlineRules
       ? scoreCachedRules(
@@ -464,13 +688,65 @@ export function processHookEvent(
       : '';
 
     const contextParts: string[] = [];
+
+    if (isCompactResume) {
+      const folded = foldHotSessionState(navHome, harness, rawSessionId, nowMs);
+      const hadPendingPreCompact = folded.cursor.compactEpoch > folded.cursor.injectedEpoch;
+      if (!hadPendingPreCompact) {
+        folded.cursor.compactEpoch += 1;
+        folded.cursor.boundaryTsMs = nowMs;
+      }
+      if (folded.cursor.injectedEpoch < folded.cursor.compactEpoch) {
+        const binding = readSessionBindingProjection(navHome, harness, rawSessionId);
+        const { branchItem, candidateItem } = resolveCacheItemHint();
+        const rendered = renderCompactionStateBlock({
+          projectKey: cache?.projectKey ?? null,
+          branch: ws.branch,
+          snapshot: folded.snapshot,
+          boundaryTsMs: folded.cursor.boundaryTsMs,
+          binding,
+          branchItem,
+          candidateItem,
+        });
+        folded.cursor.injectedEpoch = folded.cursor.compactEpoch;
+        if (rendered.surfacedIds.length > 0) {
+          folded.cursor.recalledIds = [...folded.cursor.recalledIds, ...rendered.surfacedIds];
+        }
+        saveHotSessionCursor(navHome, harness, rawSessionId, folded.cursor);
+        if (rendered.block) {
+          contextParts.push(rendered.block);
+        }
+        // If SessionStart(compact) arrived without a preceding PreCompact hook, emit one compaction metric event
+        if (!hadPendingPreCompact) {
+          writeSpoolEventAtomic(
+            navHome,
+            {
+              version: 1,
+              kind: 'pre_compact',
+              harness,
+              hookEventName: 'SessionStart:compact',
+              sessionId: rawSessionId,
+              cwd: rawCwd,
+              checkoutRoot: ws.checkoutRoot,
+              mainRepoRoot: ws.mainRepoRoot,
+              branch: ws.branch,
+              headSha: ws.headSha,
+              projectKey: cache?.projectKey ?? null,
+              timestamp,
+            },
+            nowMs,
+          );
+        }
+      }
+    }
+
     if (cache) {
       const itemHint = branchMention
         ? `Active branch item: ${branchMention}`
         : cache.activeItemId
           ? `Recent open item: ${cache.activeItemId}${cache.activeItemTitle ? ` (${stripPromptControlChars(redactCredentials(cache.activeItemTitle)).slice(0, 80)})` : ''}`
           : '';
-      if (itemHint) contextParts.push(`[NavMark ${cache.projectKey}] ${itemHint}`);
+      if (itemHint && !isCompactResume) contextParts.push(`[NavMark ${cache.projectKey}] ${itemHint}`);
       if (ruleLines) {
         contextParts.push(`Project guardrails:\n${ruleLines}`);
       }
@@ -506,7 +782,18 @@ export function processHookEvent(
   }
 
   if (hookEventName === 'UserPromptSubmit') {
-    const rawPrompt = typeof payload.prompt === 'string' ? payload.prompt : '';
+    const rawPrompt =
+      typeof payload.prompt === 'string'
+        ? payload.prompt
+        : typeof payload.user_prompt === 'string'
+          ? payload.user_prompt
+          : typeof payload.message === 'string'
+            ? payload.message
+            : '';
+    if (HOST_SYSTEM_ENVELOPE_RE.test(rawPrompt)) {
+      return { stdoutJson: null, spoolFile: null, event: null };
+    }
+
     const mentionedItemId =
       ITEM_MENTION_RE.exec(rawPrompt)?.[1]?.toUpperCase() ??
       ITEM_MENTION_RE.exec(ws.branch ?? '')?.[1]?.toUpperCase() ??
@@ -514,6 +801,88 @@ export function processHookEvent(
     const ruleLines = cache?.inlineRules
       ? scoreCachedRules(cache.inlineRules, `${rawPrompt}\n${ws.branch ?? ''}`)
       : '';
+
+    const contextParts: string[] = [];
+
+    // Fast-path check: 0 folds / 0 tokenization when session has never compacted
+    if (needsHotStateFoldForPrompt(navHome, harness, rawSessionId)) {
+      const folded = foldHotSessionState(navHome, harness, rawSessionId, nowMs);
+      if (folded.cursor.compactEpoch > folded.cursor.injectedEpoch) {
+        // Fallback compaction state delivery (mutually exclusive with Recall on this turn)
+        const binding = readSessionBindingProjection(navHome, harness, rawSessionId);
+        const { branchItem, candidateItem } = resolveCacheItemHint();
+        const rendered = renderCompactionStateBlock({
+          projectKey: cache?.projectKey ?? null,
+          branch: ws.branch,
+          snapshot: folded.snapshot,
+          boundaryTsMs: folded.cursor.boundaryTsMs,
+          binding,
+          branchItem,
+          candidateItem,
+        });
+        folded.cursor.injectedEpoch = folded.cursor.compactEpoch;
+        if (rendered.surfacedIds.length > 0) {
+          folded.cursor.recalledIds = [...folded.cursor.recalledIds, ...rendered.surfacedIds];
+        }
+        saveHotSessionCursor(navHome, harness, rawSessionId, folded.cursor);
+        if (rendered.block) {
+          contextParts.push(rendered.block);
+        }
+      } else if (
+        folded.cursor.compactEpoch > 0 &&
+        folded.cursor.injectedEpoch === folded.cursor.compactEpoch &&
+        rawPrompt.trim().length > 0
+      ) {
+        // Turn-boundary post-compaction recall (<= 800 B, >= 2 distinct tokens, pre-boundary only)
+        const recall = buildPostCompactionRecall(folded.snapshot, folded.cursor, rawPrompt);
+        if (recall.block && recall.recalledIds.length > 0) {
+          folded.cursor.recalledIds = [...folded.cursor.recalledIds, ...recall.recalledIds];
+          saveHotSessionCursor(navHome, harness, rawSessionId, folded.cursor);
+          contextParts.push(recall.block);
+          writeSpoolEventAtomic(
+            navHome,
+            {
+              version: 1,
+              kind: 'session_recall',
+              harness,
+              hookEventName,
+              sessionId: rawSessionId,
+              cwd: rawCwd,
+              checkoutRoot: ws.checkoutRoot,
+              mainRepoRoot: ws.mainRepoRoot,
+              branch: ws.branch,
+              headSha: ws.headSha,
+              projectKey: cache?.projectKey ?? null,
+              timestamp,
+            },
+            nowMs,
+          );
+        }
+      }
+    }
+
+    // Record current prompt after any pre-boundary fold so it never leaks into pre-compact recall
+    const promptEventTs = nowMs + 1;
+    if (rawPrompt.trim()) {
+      appendHotSessionEvent(navHome, harness, rawSessionId, {
+        kind: 'prompt',
+        summary: rawPrompt.trim(),
+        ...(mentionedItemId ? { ref: `item:${mentionedItemId}` } : {}),
+        nowMs: promptEventTs,
+      });
+    }
+    if (mentionedItemId) {
+      appendHotSessionEvent(navHome, harness, rawSessionId, {
+        kind: 'item_mention',
+        summary: `Referenced ${mentionedItemId}`,
+        ref: `item:${mentionedItemId}`,
+        nowMs: promptEventTs,
+      });
+    }
+
+    if (ruleLines) {
+      contextParts.push(`[NavMark Guardrails]\n${ruleLines}`);
+    }
 
     const spooled: SpooledHookEvent = {
       version: 1,
@@ -533,11 +902,12 @@ export function processHookEvent(
       mentionedItemId,
     };
     const spoolFile = cache ? writeSpoolEventAtomic(navHome, spooled, nowMs) : null;
-    const stdoutJson = ruleLines
+    const additionalContext = contextParts.join('\n');
+    const stdoutJson = additionalContext
       ? JSON.stringify({
           hookSpecificOutput: {
-            hookEventName: 'UserPromptSubmit',
-            additionalContext: `[NavMark Guardrails]\n${ruleLines}`,
+            hookEventName: replyEventName,
+            additionalContext,
           },
         })
       : null;
@@ -553,6 +923,8 @@ export function processHookEvent(
       payload.tool_input && typeof payload.tool_input === 'object' && !Array.isArray(payload.tool_input)
         ? (payload.tool_input as Record<string, unknown>)
         : {};
+
+    const toolFailed = isToolPayloadFailure(hookEventName, payload);
 
     if (READ_PROBE_TOOLS.has(toolName) || SEARCH_PROBE_TOOLS.has(toolName)) {
       const toolCategory: 'read' | 'search' = READ_PROBE_TOOLS.has(toolName) ? 'read' : 'search';
@@ -571,7 +943,7 @@ export function processHookEvent(
         toolName,
         toolCategory,
         ...(pathHashes.length > 0 ? { pathHashes } : {}),
-        ...(hookEventName === 'PostToolUseFailure' ? { isFailureEvent: true } : {}),
+        ...(toolFailed ? { isFailureEvent: true } : {}),
       };
       const spoolFile = writeSpoolEventAtomic(navHome, spooled, nowMs);
       return { stdoutJson: null, spoolFile, event: spooled };
@@ -580,7 +952,18 @@ export function processHookEvent(
     if (FILE_EDIT_TOOLS.has(toolName)) {
       const filePaths = extractEditedPaths(toolName, toolInput);
       const pathHashes = filePaths.map((fp) => normalizeRepoRelPathHash(fp, ws.checkoutRoot));
-      if (hookEventName === 'PostToolUseFailure') {
+      if (toolFailed) {
+        const failPaths = filePaths.length > 0 ? filePaths : ['unknown'];
+        for (const fp of failPaths.slice(0, 5)) {
+          const rel = normalizeHotRelPath(fp, ws.checkoutRoot);
+          appendHotSessionEvent(navHome, harness, rawSessionId, {
+            kind: 'edit_fail',
+            path: rel,
+            errorKey: computeEditErrorKey(rel),
+            summary: `${toolName} failed on ${rel}`,
+            nowMs,
+          });
+        }
         const spooled: SpooledHookEvent = {
           version: 1,
           kind: 'edit_failure',
@@ -601,6 +984,16 @@ export function processHookEvent(
         };
         const spoolFile = writeSpoolEventAtomic(navHome, spooled, nowMs);
         return { stdoutJson: null, spoolFile, event: spooled };
+      }
+      for (const fp of filePaths.slice(0, 8)) {
+        const rel = normalizeHotRelPath(fp, ws.checkoutRoot);
+        appendHotSessionEvent(navHome, harness, rawSessionId, {
+          kind: 'edit',
+          path: rel,
+          errorKey: computeEditErrorKey(rel),
+          summary: `Edited ${rel}`,
+          nowMs,
+        });
       }
       const spooled: SpooledHookEvent = {
         version: 1,
@@ -626,6 +1019,7 @@ export function processHookEvent(
 
     if (COMMAND_EXEC_TOOLS.has(toolName)) {
       const cmdSummary = extractCommandSummary(
+        toolName,
         toolInput,
         payload.tool_response ?? payload.error,
         hookEventName === 'PostToolUseFailure',
@@ -639,6 +1033,20 @@ export function processHookEvent(
           : typeof toolInput.workdir === 'string' && toolInput.workdir.trim()
             ? toolInput.workdir.trim()
             : rawCwd;
+
+      const isCmdFailed =
+        cmdSummary.isFailureEvent ||
+        (typeof cmdSummary.exitCode === 'number' && cmdSummary.exitCode !== 0) ||
+        cmdSummary.hasFailAssertion;
+      appendHotSessionEvent(navHome, harness, rawSessionId, {
+        kind: isCmdFailed ? 'cmd_fail' : 'cmd_ok',
+        errorKey: computeCommandErrorKey(cmdCwd, cmdSummary.rawCommand),
+        exitCode: cmdSummary.exitCode,
+        summary: cmdSummary.outputExcerpt
+          ? `${cmdSummary.command} -> ${cmdSummary.outputExcerpt}`
+          : `${cmdSummary.command} (${isCmdFailed ? 'failed' : 'ok'})`,
+        nowMs,
+      });
 
       const spooled: SpooledHookEvent = {
         version: 1,
@@ -670,7 +1078,13 @@ export function processHookEvent(
 
   if (hookEventName === 'Stop') {
     const rawLastMsg =
-      typeof payload.last_assistant_message === 'string' ? payload.last_assistant_message : '';
+      typeof payload.last_assistant_message === 'string'
+        ? payload.last_assistant_message
+        : typeof payload.prompt_response === 'string'
+          ? payload.prompt_response
+          : typeof payload.response === 'string'
+            ? payload.response
+            : '';
     const spooled: SpooledHookEvent = {
       version: 1,
       kind: 'session_stop',
@@ -715,7 +1129,31 @@ export function processHookEvent(
   return { stdoutJson: null, spoolFile: null, event: null };
 }
 
-async function readAllStdin(): Promise<string> {
+function readAllStdinSyncOrNull(): string | null {
+  if (process.stdin.isTTY) return '';
+  const maxBytes = 4 * 1024 * 1024;
+  const buf = Buffer.allocUnsafe(16 * 1024);
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const n = readSync(0, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      if (totalBytes < maxBytes) {
+        const keep = Math.min(n, maxBytes - totalBytes);
+        chunks.push(Buffer.from(buf.subarray(0, keep)));
+      }
+      totalBytes += n;
+    }
+    return chunks.length === 0 ? '' : Buffer.concat(chunks).toString('utf8');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EAGAIN') return null;
+    return '';
+  }
+}
+
+async function readAllStdinAsync(): Promise<string> {
   if (process.stdin.isTTY) return '';
   const chunks: Buffer[] = [];
   let totalBytes = 0;
@@ -731,24 +1169,33 @@ async function readAllStdin(): Promise<string> {
 }
 
 const invokedScript = process.argv[1] ? basename(process.argv[1]) : '';
-const selfScript = basename(fileURLToPath(import.meta.url));
 if (
   invokedScript === 'hook-entry.mjs' ||
   invokedScript === 'hookEntry.js' ||
-  invokedScript === 'hookEntry.ts' ||
-  invokedScript === selfScript
+  invokedScript === 'hookEntry.ts'
 ) {
   const eventArg = process.argv[2]?.trim() || undefined;
-  readAllStdin()
-    .then((raw) => {
-      const res = processHookEvent(raw, { eventOverride: eventArg });
-      if (res.stdoutJson) {
-        process.stdout.write(`${res.stdoutJson}\n`);
-      }
-      process.exit(0);
-    })
-    .catch(() => {
-      // Never block or break the user's coding agent on hook errors
-      process.exit(0);
-    });
+  const runWithRaw = (raw: string) => {
+    const res = processHookEvent(raw, { eventOverride: eventArg });
+    if (res.stdoutJson) {
+      process.stdout.write(`${res.stdoutJson}\n`);
+    }
+    process.exit(0);
+  };
+  try {
+    const syncRaw = readAllStdinSyncOrNull();
+    if (syncRaw !== null) {
+      runWithRaw(syncRaw);
+    } else {
+      readAllStdinAsync()
+        .then(runWithRaw)
+        .catch((err) => {
+          logHookError(undefined, { stage: 'hook_entry_main', event: eventArg, error: err });
+          process.exit(0);
+        });
+    }
+  } catch (err) {
+    logHookError(undefined, { stage: 'hook_entry_main', event: eventArg, error: err });
+    process.exit(0);
+  }
 }

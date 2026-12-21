@@ -33,7 +33,7 @@ import type {
 
 export const INLINE_RULE_MAX_COUNT = 3;
 export const INLINE_RULE_MAX_CHARS = 450;
-export const INLINE_CUE_SCORE_THRESHOLD = 2;
+export const INLINE_CUE_SCORE_THRESHOLD = 3.5;
 export const INLINE_HEADING = '## High-Match Project Guardrail Rules (details in rules/RULE-<id>.md)';
 
 export interface SelectRulesInput {
@@ -66,34 +66,102 @@ function normalizePathToken(p: string): string {
   return p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\*+/g, '').trim().toLowerCase();
 }
 
-export function computeRuleCueScore(
+export interface RuleCueMatchDetails {
+  score: number;
+  hasStrongAnchor: boolean;
+  globMatched: boolean;
+  cueAsciiTechMatches: number;
+  cueTokenMatches: number;
+}
+
+const ASCII_TECH_TOKEN_RE = /^[a-z0-9_]+$/;
+
+export function evaluateRuleCueMatch(
   rule: Rule,
   queryTokens: string[],
   rawQueryLower: string,
   targetPathsLower: string[],
-): number {
+): RuleCueMatchDetails {
   let score = 0;
+  let globMatched = false;
   const globs = (rule.cueGlobs ?? []).map(normalizePathToken).filter((g) => g.length >= 2);
   for (const glob of globs) {
     if (targetPathsLower.some((p) => p.includes(glob) || glob.includes(p))) {
       score += 4;
+      globMatched = true;
     } else if (rawQueryLower.includes(glob)) {
       score += 3;
+      globMatched = true;
     }
   }
 
   const cueHay = `${rule.cue ?? ''} ${rule.title} ${rule.scope ?? ''}`.toLowerCase();
   const bodyHay = `${rule.mechanism} ${rule.action}`.toLowerCase();
 
+  let cueAsciiTechMatches = 0;
+  let cueTokenMatches = 0;
   for (const tok of queryTokens) {
     if (tok.length < 2) continue;
     if (cueHay.includes(tok)) {
       score += tok.length >= 4 ? 1.5 : 1;
+      cueTokenMatches += 1;
+      if (tok.length >= 4 && ASCII_TECH_TOKEN_RE.test(tok)) {
+        cueAsciiTechMatches += 1;
+      }
     } else if (bodyHay.includes(tok) && tok.length >= 4) {
       score += 0.5;
     }
   }
-  return Number(score.toFixed(2));
+
+  const hasStrongAnchor =
+    globMatched || cueAsciiTechMatches >= 1 || cueTokenMatches >= 2;
+
+  return {
+    score: Number(score.toFixed(2)),
+    hasStrongAnchor,
+    globMatched,
+    cueAsciiTechMatches,
+    cueTokenMatches,
+  };
+}
+
+export function computeRuleCueScore(
+  rule: Rule,
+  queryTokens: string[],
+  rawQueryLower: string,
+  targetPathsLower: string[],
+): number {
+  return evaluateRuleCueMatch(rule, queryTokens, rawQueryLower, targetPathsLower).score;
+}
+
+function tokenJaccard(a: readonly string[], b: readonly string[]): number {
+  if (a.length === 0 || b.length === 0) return 0;
+  const setA = new Set(a);
+  const setB = new Set(b);
+  let inter = 0;
+  for (const item of setA) {
+    if (setB.has(item)) inter += 1;
+  }
+  const union = setA.size + setB.size - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+function isDuplicateInlineRule(candidate: Rule, existing: Rule): boolean {
+  const candTitleTokens = tokenizeSearchText(candidate.title);
+  const existTitleTokens = tokenizeSearchText(existing.title);
+  const titleOverlap = tokenJaccard(candTitleTokens, existTitleTokens);
+  if (titleOverlap >= 0.7) return true;
+
+  const candGlobs = (candidate.cueGlobs ?? []).map(normalizePathToken).filter((g) => g.length >= 2);
+  const existGlobs = (existing.cueGlobs ?? []).map(normalizePathToken).filter((g) => g.length >= 2);
+  if (candGlobs.length === 0 || existGlobs.length === 0) return false;
+
+  const globJaccard = tokenJaccard(candGlobs, existGlobs);
+  if (globJaccard < 0.6) return false;
+
+  const candSemTokens = tokenizeSearchText(`${candidate.title} ${candidate.mechanism}`);
+  const existSemTokens = tokenizeSearchText(`${existing.title} ${existing.mechanism}`);
+  return tokenJaccard(candSemTokens, existSemTokens) >= 0.5;
 }
 
 export function renderRuleDetailMarkdown(rule: Rule): string {
@@ -166,23 +234,32 @@ export function selectRulesForRunContext(db: Db, input: SelectRulesInput): Selec
   }
 
   const allProjectRules = listRules(db, { status: 'active', projectKey });
-  const rawQueryLower = redactText((input.queryText ?? '').trim()).toLowerCase();
-  const queryTokens = rawQueryLower
-    ? [...new Set(tokenizeSearchText(rawQueryLower))].slice(0, 60)
+  const rawQueryRedacted = redactText((input.queryText ?? '').trim());
+  const rawQueryLower = rawQueryRedacted.toLowerCase();
+  const queryTokens = rawQueryRedacted
+    ? [...new Set(tokenizeSearchText(rawQueryRedacted))].slice(0, 60)
     : [];
   const targetPathsLower = (input.targetPaths ?? []).map(normalizePathToken).filter(Boolean);
 
   const cueScores: Record<number, number> = {};
   const scored = allProjectRules
     .map((rule) => {
-      const cueScore = computeRuleCueScore(rule, queryTokens, rawQueryLower, targetPathsLower);
+      const match = evaluateRuleCueMatch(rule, queryTokens, rawQueryLower, targetPathsLower);
       const utility = rule.utilityScore ?? computeRuleUtility(rule);
-      cueScores[rule.id] = cueScore;
-      return { rule, cueScore, utility };
+      const isExactProject = rule.projectKey === projectKey ? 1 : 0;
+      cueScores[rule.id] = match.score;
+      return {
+        rule,
+        cueScore: match.score,
+        hasStrongAnchor: match.hasStrongAnchor,
+        utility,
+        isExactProject,
+      };
     })
     .sort(
       (a, b) =>
         b.cueScore - a.cueScore ||
+        b.isExactProject - a.isExactProject ||
         b.utility - a.utility ||
         b.rule.updatedAt.localeCompare(a.rule.updatedAt) ||
         b.rule.id - a.rule.id,
@@ -196,7 +273,16 @@ export function selectRulesForRunContext(db: Db, input: SelectRulesInput): Selec
 
   for (const entry of scored) {
     if (inlineRules.length >= maxInline) break;
-    if (entry.cueScore < INLINE_CUE_SCORE_THRESHOLD || entry.utility <= 0) continue;
+    if (
+      entry.cueScore < INLINE_CUE_SCORE_THRESHOLD ||
+      !entry.hasStrongAnchor ||
+      entry.utility <= 0
+    ) {
+      continue;
+    }
+    if (inlineRules.some((existing) => isDuplicateInlineRule(entry.rule, existing))) {
+      continue;
+    }
 
     const shortCueOrTitle = clipOneLine(entry.rule.cue || entry.rule.title, 42);
     const shortAction = clipOneLine(entry.rule.action, 96);

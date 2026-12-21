@@ -313,6 +313,7 @@ export function createInboxRoutes(db: Db): Hono {
       itemId: typeof body.itemId === 'string' ? body.itemId : null,
       projectKey: typeof body.projectKey === 'string' ? body.projectKey : null,
       cwd: typeof body.cwd === 'string' ? body.cwd : null,
+      baseBranch: typeof body.baseBranch === 'string' && body.baseBranch.trim() ? body.baseBranch.trim() : null,
       title: typeof body.title === 'string' ? body.title : null,
       prompt: typeof body.prompt === 'string' ? body.prompt : null,
       useWorktree,

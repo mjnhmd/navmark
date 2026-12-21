@@ -345,6 +345,8 @@ export interface StageExecutionRequest {
   itemId: string | null;
   projectKey: string;
   cwd: string;
+  /** Target base branch to branch from (e.g. `main`/`master` or an item-bound branch). */
+  baseBranch?: string | null;
   /** Real main `.git` metadata directory when running inside a linked git worktree. */
   gitCommonDir?: string | null;
   runContextDir: string;
@@ -379,6 +381,8 @@ export interface StageExecutionResult<TOutput = unknown> {
     warning?: string;
   };
   worktreePathOverride?: string | null;
+  /** Actual base branch used when an external runtime creates its own worktree (including fallback). */
+  effectiveBaseBranch?: string | null;
 }
 
 export interface ExternalSessionTurnUsage {

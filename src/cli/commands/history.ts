@@ -22,7 +22,9 @@ export async function runHistoryCommand(parsed: ParsedArgs, io: CliIo): Promise<
   const sub = parsed.positionals[0] ?? 'wip';
   const rest = parsed.positionals.slice(1);
   const dbPath = configuredDbPath();
-  const db = existsSync(dbPath) ? openDb(dbPath, { readonly: true }) : null;
+  // `search` records `metric_event(kind='history_query')` into main DB so `navmark stats` stays accurate.
+  const openReadonly = sub !== 'search';
+  const db = existsSync(dbPath) ? openDb(dbPath, { readonly: openReadonly }) : null;
 
   try {
     if (sub === 'refresh') {

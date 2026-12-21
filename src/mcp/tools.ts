@@ -12,16 +12,19 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { resolve, sep } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 
-import type { Db } from '../db/index.js';
+import { readMeta, type Db } from '../db/index.js';
+import { HISTORY_SCHEMA_VERSION, SCHEMA_VERSION } from '../db/schema.js';
+import { agentHome } from '../domain/agentIntegration.js';
 import { listAgentSessions } from '../domain/agentSessions.js';
 import { recordImplicitNegativeSample } from '../domain/correctionLoop.js';
 import { NotFoundError, ValidationError } from '../domain/errors.js';
 import { graphItemDetail } from '../domain/graph.js';
 import { nowIso } from '../domain/ids.js';
+import { navmarkHome } from '../domain/installation.js';
 import {
   addBranchLink,
   addProjectLink,
@@ -51,6 +54,7 @@ import { searchAll } from '../domain/search.js';
 import { getLatestItemHarvest } from '../domain/sessionHarvest.js';
 import { searchTopicKnowledge } from '../domain/topicSearch.js';
 import { listTopics, showTopic } from '../domain/topics.js';
+import { runAgentSurfaceDoctor } from '../domain/surfaceDoctor.js';
 import {
   changeItemLinks,
   recordAttestedVerification,
@@ -62,9 +66,11 @@ import {
 } from '../domain/workspaceRunmark.js';
 import { readHistory, searchHistory } from '../history/index.js';
 import { resolveGitWorkspaceFast } from '../hooks/gitFast.js';
+import { summarizeHookErrors } from '../hooks/hookErrorLog.js';
 import {
   attachPassiveSessionEvidenceToItem,
   drainSpoolEvents,
+  syncSessionBindingProjection,
 } from '../hooks/spoolDrainer.js';
 import { redactText } from '../shared/redactor.js';
 import {
@@ -75,193 +81,24 @@ import {
   type TrustedCommandKind,
   type TrustedCommandSpec,
 } from '../shared/types.js';
+import {
+  NAVMARK_MCP_INSTRUCTIONS,
+  NAVMARK_MCP_RESOURCE_TEMPLATES,
+  NAVMARK_MCP_TOOLS,
+  type McpResourceEntry,
+  type McpResourceTemplate,
+  type McpToolSchema,
+} from './toolCatalog.js';
 import type { McpObservationWindowManager } from './window.js';
 
-export interface McpToolSchema {
-  name: string;
-  description: string;
-  inputSchema: Record<string, unknown>;
-}
-
-export interface McpResourceTemplate {
-  uriTemplate: string;
-  name: string;
-  description: string;
-  mimeType: string;
-}
-
-export interface McpResourceEntry {
-  uri: string;
-  name: string;
-  description: string;
-  mimeType: string;
-}
-
-export const NAVMARK_MCP_INSTRUCTIONS =
-  'NavMark provides local-first multi-repo engineering memory and verified handoff ledgers. ' +
-  'Call navmark_context before non-trivial tasks, navmark_drilldown to inspect cited rules/topics/sessions, ' +
-  'navmark_item_claim + navmark_item_checkpoint to track work, and navmark_verify_run to execute attested checks.';
-
-export const NAVMARK_MCP_TOOLS: readonly McpToolSchema[] = [
-  {
-    name: 'navmark_context',
-    description:
-      'Retrieve token-budgeted project context: active items & handoff state, verified architecture topics, narrow-cue guardrail rules, and local coding session history.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['query'],
-      properties: {
-        query: { type: 'string', description: 'Goal, bug symptom, module path, or question (1-2000 chars).' },
-        itemId: { type: 'string', description: 'Optional known item ID (e.g. BUG-0001) or external tracker key.' },
-        projectKey: { type: 'string', description: 'Optional host/owner/repo or alias; inferred from cwd if omitted.' },
-        cwd: { type: 'string', description: 'Current workspace path for project resolution and Runmark freshness.' },
-        sources: {
-          type: 'array',
-          items: { type: 'string', enum: ['ledger', 'knowledge', 'rules', 'history'] },
-          description: 'Subset of context sources to query (defaults to all four).',
-        },
-        maxChars: {
-          type: 'integer',
-          minimum: 4000,
-          maximum: 40000,
-          description: 'Character budget (default 12000).',
-        },
-      },
-    },
-  },
-  {
-    name: 'navmark_drilldown',
-    description:
-      'Read full paginated content for a referenced item ("item:BUG-0001"), topic ("topic:12"), doc ("doc:45"), guardrail rule ("rule:7"), or local history session ("session:claude-code:abc").',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['ref'],
-      properties: {
-        ref: { type: 'string', description: 'Reference URI e.g. rule:7, topic:12, doc:45, item:BUG-0001, session:codex:id.' },
-        page: { type: 'integer', minimum: 1, description: '1-based page number (default 1).' },
-        maxChars: { type: 'integer', minimum: 1000, maximum: 32000, description: 'Page size budget (default 12000).' },
-      },
-    },
-  },
-  {
-    name: 'navmark_item_claim',
-    description:
-      'Bind the current coding session and Git branch to an existing item, or create a deduplicated bug/requirement item.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['mode'],
-      properties: {
-        mode: { type: 'string', enum: ['bind_existing', 'create_if_no_dup'] },
-        itemId: { type: 'string', description: 'Existing item ID when mode is bind_existing.' },
-        kind: { type: 'string', enum: ['bug', 'requirement'] },
-        title: { type: 'string' },
-        description: { type: 'string' },
-        acceptance: { type: 'string' },
-        reproductionSteps: { type: 'string' },
-        trackerKey: { type: 'string', description: 'External issue key (e.g. owner/repo#42 or GH-42).' },
-        cwd: { type: 'string' },
-        forceCreate: { type: 'boolean', description: 'Create even when similar open items are found.' },
-      },
-    },
-  },
-  {
-    name: 'navmark_item_checkpoint',
-    description:
-      'Update item progress, next step, status, or root cause while automatically attaching the real Git branch, HEAD SHA, and WorkspaceRunmark diff.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['itemId'],
-      properties: {
-        itemId: { type: 'string' },
-        expectVersion: { type: 'integer', minimum: 1 },
-        status: { type: 'string', enum: ['developing', 'pending_test', 'testing', 'pending_release', 'released'] },
-        progress: { type: 'string' },
-        nextStep: { type: 'string' },
-        blockedReason: { type: ['string', 'null'] },
-        impact: { type: 'string' },
-        testFocus: { type: 'string' },
-        rootCause: {
-          type: 'object',
-          additionalProperties: false,
-          required: ['category', 'mechanism'],
-          properties: {
-            category: { type: 'string' },
-            mechanism: { type: 'string' },
-            avoidance: { type: 'string' },
-            verification: { type: 'string' },
-            state: { type: 'string', enum: ['draft', 'confirmed'] },
-          },
-        },
-        cwd: { type: 'string' },
-      },
-    },
-  },
-  {
-    name: 'navmark_verify_run',
-    description:
-      'Execute human-configured repository trusted_commands (check/test) directly inside NavMark (shell:false) and record tamper-proof host_attested verification results.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        itemId: { type: 'string', description: 'Optional item ID to record host_attested verification checks on.' },
-        projectKey: { type: 'string' },
-        cwd: { type: 'string' },
-        kinds: {
-          type: 'array',
-          items: { type: 'string', enum: ['setup', 'check', 'test'] },
-          description: 'Command kinds to execute (defaults to ["check", "test"]).',
-        },
-        labels: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Optional subset of trusted command labels to run.',
-        },
-        timeoutMs: { type: 'integer', minimum: 1000, maximum: 600000 },
-      },
-    },
-  },
-  {
-    name: 'navmark_feedback',
-    description:
-      'Record self-evolution feedback on a guardrail rule, knowledge topic, or debugging detour.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['targetRef', 'signal', 'note'],
-      properties: {
-        targetRef: { type: 'string', description: 'Target reference: rule:<id>, topic:<id>, or item:<id>.' },
-        signal: { type: 'string', enum: ['helped', 'hurt', 'false_trigger', 'topic_stale', 'detour'] },
-        note: { type: 'string', description: 'Concrete factual note (1-500 chars).' },
-      },
-    },
-  },
-];
-
-export const NAVMARK_MCP_RESOURCE_TEMPLATES: readonly McpResourceTemplate[] = [
-  {
-    uriTemplate: 'navmark://items/{itemId}',
-    name: 'NavMark Item Handoff',
-    description: 'Complete item handoff specification, verification checks, and root causes.',
-    mimeType: 'text/markdown',
-  },
-  {
-    uriTemplate: 'navmark://rules/{projectKey}',
-    name: 'NavMark Project Guardrail Rules',
-    description: 'Two-tier narrow-cue experience rules index for a project.',
-    mimeType: 'text/markdown',
-  },
-  {
-    uriTemplate: 'navmark://topics/{topicId}',
-    name: 'NavMark Architecture Topic',
-    description: 'Compiled or deterministic outline for a repository knowledge topic.',
-    mimeType: 'text/markdown',
-  },
-];
+export {
+  NAVMARK_MCP_INSTRUCTIONS,
+  NAVMARK_MCP_RESOURCE_TEMPLATES,
+  NAVMARK_MCP_TOOLS,
+  type McpResourceEntry,
+  type McpResourceTemplate,
+  type McpToolSchema,
+};
 
 function safeRealpath(p: string): string {
   try {
@@ -359,6 +196,119 @@ export interface McpExecutionEnv {
   userHome?: string;
   windowManager: McpObservationWindowManager;
   execCommandOverride?: typeof execTrustedCommandSpec;
+}
+
+/**
+ * Strictly read-only, redacted NavMark health diagnostics report exposed via
+ * `navmark_drilldown(ref: "doctor")` and static MCP resource `navmark://doctor`.
+ */
+export function buildRedactedDoctorReport(env: McpExecutionEnv): Record<string, unknown> {
+  const effectiveHome = env.navmarkHome ?? navmarkHome(env.userHome);
+  const cacheDir = join(effectiveHome, 'cache', 'projects');
+  let fastProjectCaches = 0;
+  try {
+    if (existsSync(cacheDir)) {
+      fastProjectCaches = readdirSync(cacheDir).filter((f) => f.endsWith('.json')).length;
+    }
+  } catch {
+    fastProjectCaches = 0;
+  }
+
+  let schemaVersion = SCHEMA_VERSION;
+  try {
+    const raw = readMeta(env.db, 'schema_version');
+    if (raw) schemaVersion = Number(raw);
+  } catch {
+    // keep default
+  }
+
+  let historySchemaVersion = HISTORY_SCHEMA_VERSION;
+  try {
+    const row = env.historyDb
+      .prepare<{ value: string }>("SELECT value FROM history_meta WHERE key = 'schema_version'")
+      .get();
+    if (row?.value) historySchemaVersion = Number(row.value);
+  } catch {
+    // keep default
+  }
+
+  const safeCount = (db: Db, sql: string): number => {
+    try {
+      return Number(db.prepare<{ n: number }>(sql).get()?.n ?? 0);
+    } catch {
+      return 0;
+    }
+  };
+
+  const counts = {
+    projects: safeCount(env.db, 'SELECT COUNT(*) AS n FROM project WHERE archived = 0'),
+    openItems: safeCount(env.db, "SELECT COUNT(*) AS n FROM item WHERE status <> 'released'"),
+    activeRules: safeCount(env.db, "SELECT COUNT(*) AS n FROM rule WHERE status = 'active'"),
+    docChunks: safeCount(env.db, 'SELECT COUNT(*) AS n FROM doc_chunk'),
+    historySessions: safeCount(env.historyDb, 'SELECT COUNT(*) AS n FROM history_session'),
+  };
+
+  const surfaceReport = runAgentSurfaceDoctor({
+    db: env.db,
+    home: env.userHome ?? agentHome(),
+  });
+  const hookErrors = summarizeHookErrors(effectiveHome);
+
+  const checks = [
+    {
+      id: 'sqlite_driver',
+      status: 'PASS' as const,
+      detail: `${env.db.driverKind} · navmark.db v${schemaVersion} · history.db v${historySchemaVersion}`,
+    },
+    {
+      id: 'fast_cache',
+      status: fastProjectCaches > 0 ? ('PASS' as const) : ('WARN' as const),
+      detail: `${fastProjectCaches} checkout fast-cache file(s)`,
+    },
+    {
+      id: 'agent_surface',
+      status: surfaceReport.redlineClean ? ('PASS' as const) : ('FAIL' as const),
+      detail: redactText(surfaceReport.summary),
+    },
+    {
+      id: 'hook_errors_24h',
+      status: hookErrors.recent24hCount === 0 ? ('PASS' as const) : ('WARN' as const),
+      detail:
+        hookErrors.recent24hCount === 0
+          ? '0 errors in last 24h'
+          : `${hookErrors.recent24hCount} hook error(s) in last 24h`,
+    },
+  ];
+
+  return {
+    readOnly: true,
+    ok: surfaceReport.redlineClean,
+    sqliteDriver: env.db.driverKind,
+    schemaVersion,
+    historySchemaVersion,
+    fastProjectCaches,
+    counts,
+    agentSurface: {
+      redlineClean: surfaceReport.redlineClean,
+      summary: redactText(surfaceReport.summary),
+      issues: surfaceReport.issues.slice(0, 10).map((i) => ({
+        agent: i.agent,
+        severity: i.severity,
+        message: redactText(i.message),
+      })),
+    },
+    hookErrors: {
+      recent24hCount: hookErrors.recent24hCount,
+      totalEntries: hookErrors.totalEntries,
+      latest: hookErrors.latest.map((e) => ({
+        ts: e.ts,
+        ...(e.event ? { event: e.event } : {}),
+        stage: e.stage,
+        message: redactText(e.message),
+      })),
+    },
+    checks,
+  };
 }
 
 function truncatePayloadToBudget(
@@ -738,6 +688,13 @@ export async function executeMcpTool(
         ? Math.min(Math.max(rawArgs.maxChars, 1000), 32000)
         : 12000;
 
+    if (ref === 'doctor') {
+      return {
+        ref: 'doctor',
+        ...buildRedactedDoctorReport(env),
+      };
+    }
+
     if (ref.startsWith('rule:')) {
       const ruleId = Number(ref.slice('rule:'.length));
       if (!Number.isInteger(ruleId) || ruleId <= 0) {
@@ -888,7 +845,7 @@ export async function executeMcpTool(
     }
 
     throw new ValidationError(
-      `Unsupported drilldown ref '${ref}' (expected item:*, topic:*, doc:*, rule:*, or session:*:*)`,
+      `Unsupported drilldown ref '${ref}' (expected item:*, topic:*, doc:*, rule:*, session:*:*, or doctor)`,
     );
   }
 
@@ -999,8 +956,22 @@ export async function executeMcpTool(
           (!ws?.branch || s.branch === ws.branch),
       );
       for (const hs of recentHookSessions) {
-        const attached = attachPassiveSessionEvidenceToItem(env.db, hs.sessionId, claimedItem.id);
+        const attached = attachPassiveSessionEvidenceToItem(env.db, hs.sessionId, claimedItem.id, {
+          navmarkHome: env.navmarkHome,
+        });
         retroactiveVerifications += attached.attachedVerifications;
+      }
+      // Also refresh binding.json for already-bound passive hook sessions on this item
+      for (const bound of listAgentSessions(env.db, { itemId: claimedItem.id, limit: 5 })) {
+        if (bound.origin === 'hook_passive') {
+          syncSessionBindingProjection(
+            env.db,
+            env.navmarkHome,
+            bound.runtimePlugin,
+            bound.sessionId,
+            claimedItem.id,
+          );
+        }
       }
     }
 
@@ -1135,6 +1106,17 @@ export async function executeMcpTool(
     }
 
     const finalItem = getItem(env.db, updated.id);
+    for (const bound of listAgentSessions(env.db, { itemId: finalItem.id, limit: 8 })) {
+      if (bound.origin === 'hook_passive') {
+        syncSessionBindingProjection(
+          env.db,
+          env.navmarkHome,
+          bound.runtimePlugin,
+          bound.sessionId,
+          finalItem.id,
+        );
+      }
+    }
     return {
       itemId: finalItem.id,
       version: finalItem.version,
@@ -1388,6 +1370,12 @@ export function listMcpStaticResources(env: McpExecutionEnv): McpResourceEntry[]
       description: 'Active items, branch bindings, trusted commands, and Runmark status for the current repo.',
       mimeType: 'application/json',
     },
+    {
+      uri: 'navmark://doctor',
+      name: 'NavMark Health Diagnostics',
+      description: 'Read-only redacted NavMark health diagnostics (SQLite driver, schema versions, agent surface, hook errors).',
+      mimeType: 'application/json',
+    },
   ];
   if (inferred?.projectKey) {
     resources.push({
@@ -1426,6 +1414,14 @@ export async function readMcpResource(
     navmarkHome: env.navmarkHome,
     userHome: env.userHome,
   });
+
+  if (uri === 'navmark://doctor') {
+    return {
+      uri,
+      mimeType: 'application/json',
+      text: JSON.stringify(buildRedactedDoctorReport(env), null, 2),
+    };
+  }
 
   if (uri === 'navmark://workspace/current') {
     const inferred = inferProjectFromCwd(env.db, env.defaultCwd);

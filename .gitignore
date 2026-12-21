@@ -1,5 +1,6 @@
 node_modules/
-dist/
+/dist/
+!/plugins/navmark/dist/
 web/dist/
 data/
 exports/

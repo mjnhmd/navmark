@@ -89,30 +89,48 @@ function scoreCandidate(
   query: string,
   tokens: string[],
   weights: Map<string, number>,
-): number {
+): { score: number; hasStrongMatch: boolean } {
   const title = row.title.toLowerCase();
   const key = row.topic_key.toLowerCase();
   const summary = (row.summary ?? '').toLowerCase();
   const phrase = query.toLowerCase();
   let score = 0;
 
+  const titleOrKeyPhraseMatch = Boolean(
+    phrase && (title.includes(phrase) || key.includes(phrase)),
+  );
   if (title === phrase) score += 1_000;
   else if (title.includes(phrase)) score += 500;
   if (key === phrase) score += 400;
   else if (key.includes(phrase)) score += 240;
   if (summary.includes(phrase)) score += 160;
 
+  let matchedTokenCount = 0;
   for (const token of tokens) {
     const lowered = token.toLowerCase();
     const weight = weights.get(token) ?? 1;
-    if (title.includes(lowered)) score += 80 * weight;
-    if (key.includes(lowered)) score += 50 * weight;
-    if (summary.includes(lowered)) score += 12 * weight;
+    let tokenMatched = false;
+    if (title.includes(lowered)) {
+      score += 80 * weight;
+      tokenMatched = true;
+    }
+    if (key.includes(lowered)) {
+      score += 50 * weight;
+      tokenMatched = true;
+    }
+    if (summary.includes(lowered)) {
+      score += 12 * weight;
+      tokenMatched = true;
+    }
+    if (tokenMatched) matchedTokenCount += 1;
   }
 
   if (row.summary === null) score -= 25;
   if (row.verification === 'conflicted') score -= 10;
-  return score;
+  return {
+    score,
+    hasStrongMatch: titleOrKeyPhraseMatch || matchedTokenCount >= 2,
+  };
 }
 
 function snippetAround(
@@ -177,11 +195,23 @@ function codeReferences(
 
 export function searchTopicKnowledge(
   db: Db,
-  options: { query: string; projectKey?: string; limit?: number; maxChars?: number },
+  options: {
+    query: string;
+    projectKey?: string;
+    limit?: number;
+    maxChars?: number;
+    minScore?: number;
+    requireStrongMatch?: boolean;
+  },
 ): TopicSearchResult {
   const query = redactText(options.query.trim());
   const limit = clamp(options.limit, DEFAULT_LIMIT, 1, 50);
   const maxChars = clamp(options.maxChars, DEFAULT_MAX_CHARS, MIN_MAX_CHARS, MAX_MAX_CHARS);
+  const minScore =
+    typeof options.minScore === 'number' && Number.isFinite(options.minScore)
+      ? Math.max(0, options.minScore)
+      : 0;
+  const requireStrongMatch = options.requireStrongMatch === true;
   const tokens = tokenizeSearchText(query).slice(0, 80);
   const project = options.projectKey ? requireProject(db, options.projectKey) : null;
   const rows = db
@@ -205,8 +235,16 @@ export function searchTopicKnowledge(
 
   const ranked = query
     ? rows
-        .map((row) => ({ row, score: scoreCandidate(row, query, tokens, weights) }))
-        .filter((entry) => entry.score > 0)
+        .map((row) => {
+          const scored = scoreCandidate(row, query, tokens, weights);
+          return { row, score: scored.score, hasStrongMatch: scored.hasStrongMatch };
+        })
+        .filter(
+          (entry) =>
+            entry.score > 0 &&
+            entry.score >= minScore &&
+            (!requireStrongMatch || entry.hasStrongMatch),
+        )
         .sort(
           (left, right) =>
             right.score - left.score ||

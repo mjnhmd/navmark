@@ -9,8 +9,8 @@
  * IMPORTANT (`SQLITE_DQS=0` compliance): All string literals in SQL MUST use single quotes `'...'`.
  */
 
-export const SCHEMA_VERSION = 2;
-export const HISTORY_SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 4;
+export const HISTORY_SCHEMA_VERSION = 2;
 
 export interface Migration {
   version: number;
@@ -185,7 +185,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunk_fts USING fts5 (
   path_tokens,
   heading_tokens,
   body_tokens,
-  tokenize = 'unicode61'
+  tokenize = 'porter unicode61'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunk_fts_trigram USING fts5 (
+  chunk_id UNINDEXED,
+  path,
+  heading,
+  body,
+  tokenize = 'trigram'
 );
 
 CREATE TABLE IF NOT EXISTS summary_job (
@@ -1153,6 +1161,19 @@ CREATE INDEX IF NOT EXISTS session_memory_eval_asset_idx
   ON session_memory_eval(asset_kind, asset_id, verdict, evaluated_at DESC);
 CREATE INDEX IF NOT EXISTS session_memory_eval_project_idx
   ON session_memory_eval(project_key, verdict, evaluated_at DESC);
+
+CREATE TABLE IF NOT EXISTS metric_event (
+  id          INTEGER PRIMARY KEY,
+  dedup_key   TEXT UNIQUE,
+  kind        TEXT NOT NULL CHECK (kind IN ('compaction','recall','stale_intercept','history_query')),
+  project_key TEXT,
+  session_id  TEXT,
+  value_int   INTEGER NOT NULL DEFAULT 1,
+  meta_json   TEXT NOT NULL DEFAULT '{}',
+  created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS metric_event_kind_time_idx
+  ON metric_event(kind, created_at DESC, project_key);
 `;
 
 const SESSION_EVAL_V2_TABLES_SQL = `
@@ -1293,6 +1314,40 @@ CREATE INDEX IF NOT EXISTS session_memory_eval_project_idx
   ON session_memory_eval(project_key, verdict, evaluated_at DESC);
 `;
 
+const METRIC_EVENT_V3_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS metric_event (
+  id          INTEGER PRIMARY KEY,
+  dedup_key   TEXT UNIQUE,
+  kind        TEXT NOT NULL CHECK (kind IN ('compaction','recall','stale_intercept','history_query')),
+  project_key TEXT,
+  session_id  TEXT,
+  value_int   INTEGER NOT NULL DEFAULT 1,
+  meta_json   TEXT NOT NULL DEFAULT '{}',
+  created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS metric_event_kind_time_idx
+  ON metric_event(kind, created_at DESC, project_key);
+`;
+
+const DOC_FTS_V4_TABLES_SQL = `
+DROP TABLE IF EXISTS doc_chunk_fts;
+CREATE VIRTUAL TABLE doc_chunk_fts USING fts5 (
+  chunk_id UNINDEXED,
+  path_tokens,
+  heading_tokens,
+  body_tokens,
+  tokenize = 'porter unicode61'
+);
+DROP TABLE IF EXISTS doc_chunk_fts_trigram;
+CREATE VIRTUAL TABLE doc_chunk_fts_trigram USING fts5 (
+  chunk_id UNINDEXED,
+  path,
+  heading,
+  body,
+  tokenize = 'trigram'
+);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   {
     version: 2,
@@ -1310,6 +1365,17 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 2,
     description: 'Create session_eval, latest_session_eval view, session_eval_review, and session_memory_eval',
     sql: SESSION_EVAL_V2_TABLES_SQL,
+  },
+  {
+    version: 3,
+    description: 'Create idempotent metric_event table for compaction, recall, stale_intercept, and history_query stats',
+    sql: METRIC_EVENT_V3_TABLES_SQL,
+  },
+  {
+    version: 4,
+    description: 'Upgrade doc_chunk_fts to porter unicode61 and create doc_chunk_fts_trigram dual index',
+    requiresTable: 'doc_chunk',
+    sql: DOC_FTS_V4_TABLES_SQL,
   },
 ];
 
@@ -1387,6 +1453,48 @@ CREATE VIRTUAL TABLE IF NOT EXISTS history_message_fts USING fts5 (
   title_tokens,
   body_tokens,
   command_tokens,
-  tokenize = 'unicode61'
+  tokenize = 'porter unicode61'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS history_message_fts_trigram USING fts5 (
+  message_id UNINDEXED,
+  harness UNINDEXED,
+  session_id UNINDEXED,
+  project_key UNINDEXED,
+  title,
+  body,
+  command,
+  tokenize = 'trigram'
 );
 `;
+
+export const HISTORY_MIGRATIONS: readonly Migration[] = [
+  {
+    version: 2,
+    description: 'Upgrade history_message_fts to porter unicode61 and create history_message_fts_trigram dual index',
+    sql: `
+      DROP TABLE IF EXISTS history_message_fts;
+      CREATE VIRTUAL TABLE history_message_fts USING fts5 (
+        message_id UNINDEXED,
+        harness UNINDEXED,
+        session_id UNINDEXED,
+        project_key UNINDEXED,
+        title_tokens,
+        body_tokens,
+        command_tokens,
+        tokenize = 'porter unicode61'
+      );
+      DROP TABLE IF EXISTS history_message_fts_trigram;
+      CREATE VIRTUAL TABLE history_message_fts_trigram USING fts5 (
+        message_id UNINDEXED,
+        harness UNINDEXED,
+        session_id UNINDEXED,
+        project_key UNINDEXED,
+        title,
+        body,
+        command,
+        tokenize = 'trigram'
+      );
+    `,
+  },
+];

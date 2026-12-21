@@ -12,6 +12,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { Db } from '../db/index.js';
+import {
+  AGENT_ADAPTER_REGISTRY,
+  CODEX_HOOK_EVENTS,
+} from '../hooks/agentAdapters.js';
 import { AGENT_BLOCK_BEGIN, AGENT_BLOCK_END } from './agentInstructions.js';
 import {
   agentHome,
@@ -30,59 +34,21 @@ export interface SurfaceDoctorSpec {
   hookEvents: ReadonlySet<string>;
 }
 
-const CODEX_HOOK_EVENTS = new Set<string>([
-  'PreModelRequest',
-  'PostModelRequest',
-  'PreToolUse',
-  'PermissionRequest',
-  'PostToolUse',
-  'PreCompact',
-  'PostCompact',
-  'SessionStart',
-  'SessionEnd',
-  'UserPromptSubmit',
-  'SubagentStart',
-  'SubagentStop',
-  'Stop',
-  'Interrupt',
-]);
-
-const CLAUDE_HOOK_EVENTS = new Set<string>([
-  ...CODEX_HOOK_EVENTS,
-  'PostToolUseFailure',
-  'Notification',
-]);
-
-export const SURFACE_SPECS: Record<SupportedAgent, SurfaceDoctorSpec> = {
-  'claude-code': {
-    name: 'claude-code',
-    alwaysOnMaxChars: 12_000,
-    hardTruncateBytes: null,
-    hooksPathRel: null,
-    hookEvents: CLAUDE_HOOK_EVENTS,
-  },
-  codex: {
-    name: 'codex',
-    alwaysOnMaxChars: 8_000,
-    hardTruncateBytes: 32_768,
-    hooksPathRel: '.codex/hooks.json',
-    hookEvents: CODEX_HOOK_EVENTS,
-  },
-  cursor: {
-    name: 'cursor',
-    alwaysOnMaxChars: 12_000,
-    hardTruncateBytes: null,
-    hooksPathRel: null,
-    hookEvents: CLAUDE_HOOK_EVENTS,
-  },
-  windsurf: {
-    name: 'windsurf',
-    alwaysOnMaxChars: 12_000,
-    hardTruncateBytes: null,
-    hooksPathRel: null,
-    hookEvents: CLAUDE_HOOK_EVENTS,
-  },
-};
+export const SURFACE_SPECS: Record<SupportedAgent, SurfaceDoctorSpec> = Object.fromEntries(
+  SUPPORTED_AGENTS.map((id) => {
+    const adapter = AGENT_ADAPTER_REGISTRY[id];
+    return [
+      id,
+      {
+        name: id,
+        alwaysOnMaxChars: adapter.alwaysOnMaxChars,
+        hardTruncateBytes: adapter.hardTruncateBytes,
+        hooksPathRel: adapter.hooksPathRel,
+        hookEvents: adapter.hookEvents,
+      },
+    ];
+  }),
+) as Record<SupportedAgent, SurfaceDoctorSpec>;
 
 export interface SurfaceCheckIssue {
   agent: string;
@@ -205,10 +171,34 @@ export function runAgentSurfaceDoctor(
     const alwaysOnText = existsSync(conn.agentsPath) ? readFileSync(conn.agentsPath, 'utf8') : '';
     const hasBegin = alwaysOnText.includes(AGENT_BLOCK_BEGIN);
     const hasEnd = alwaysOnText.includes(AGENT_BLOCK_END);
-    const zeroPromptConnected = connectorByAgent.get(conn.name)?.connected === true;
+    const connector = connectorByAgent.get(conn.name);
+    const zeroPromptConnected = connector?.connected === true;
 
     checkedAgents.push(conn.name);
-    if (conn.current || (zeroPromptConnected && !hasBegin && !hasEnd)) {
+    if (connector?.installChannel === 'both' && connector.nativePluginHealthy) {
+      issues.push({
+        agent: conn.name,
+        severity: 'warning',
+        message: `${conn.name} has both native plugin and direct config installed (duplicate hook risk); run \`navmark connect --uninstall --agents ${conn.name}\` to clean direct config`,
+      });
+    } else if (connector?.installChannel === 'both' && !connector.nativePluginHealthy) {
+      issues.push({
+        agent: conn.name,
+        severity: 'warning',
+        message: `${conn.name} native plugin is broken (${connector.nativePluginReason ?? 'missing prebuilt entrypoints'}), currently falling back to direct config; repair or remove the broken native plugin (keep direct config active until native plugin is healthy)`,
+      });
+    } else if (connector?.installChannel === 'native_plugin' && !connector.nativePluginHealthy) {
+      issues.push({
+        agent: conn.name,
+        severity: 'error',
+        message: `${conn.name} native plugin is broken (${connector.nativePluginReason ?? 'missing prebuilt entrypoints'}); reinstall the plugin or run \`navmark connect --agents ${conn.name}\``,
+      });
+    }
+
+    if (
+      (conn.current || (zeroPromptConnected && !hasBegin && !hasEnd)) &&
+      !(connector?.installChannel === 'native_plugin' && !connector.nativePluginHealthy)
+    ) {
       currentAgents.push(conn.name);
     } else if (hasBegin || hasEnd) {
       issues.push({
@@ -216,7 +206,7 @@ export function runAgentSurfaceDoctor(
         severity: 'warning',
         message: `${conn.name} NavMark protocol block is outdated (run \`navmark connect --with-instructions\` or \`navmark connect --uninstall\`)`,
       });
-    } else {
+    } else if (!(connector?.installChannel === 'native_plugin' && !connector.nativePluginHealthy)) {
       issues.push({
         agent: conn.name,
         severity: 'warning',

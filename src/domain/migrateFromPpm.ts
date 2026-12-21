@@ -36,7 +36,14 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 
-import { defaultDbPath, openDb, withTx, writePluginKv, type Db } from '../db/index.js';
+import {
+  defaultDbPath,
+  openDb,
+  rebuildAllDocChunkFts,
+  withTx,
+  writePluginKv,
+  type Db,
+} from '../db/index.js';
 import { SCHEMA_VERSION } from '../db/schema.js';
 import { removeAgentBlock } from './agentInstructions.js';
 import { agentHome } from './agentIntegration.js';
@@ -715,22 +722,8 @@ export function migrateFromPpm(options: MigrateFromPpmOptions = {}): MigrateFrom
       // 2. Knowledge & Doc Chunks
       copyCommonTable(src, dst, 'source', counts);
       copyCommonTable(src, dst, 'doc_chunk', counts);
-      if (dst && hasTable(src, 'doc_chunk_fts')) {
-        const ftsRows = src
-          .prepare<{
-            chunk_id: number;
-            path_tokens: string;
-            heading_tokens: string;
-            body_tokens: string;
-          }>('SELECT chunk_id, path_tokens, heading_tokens, body_tokens FROM doc_chunk_fts')
-          .all();
-        dst.prepare('DELETE FROM doc_chunk_fts').run();
-        const ins = dst.prepare(
-          'INSERT INTO doc_chunk_fts (chunk_id, path_tokens, heading_tokens, body_tokens) VALUES (?, ?, ?, ?)',
-        );
-        for (const f of ftsRows) {
-          ins.run(f.chunk_id, f.path_tokens, f.heading_tokens, f.body_tokens);
-        }
+      if (dst) {
+        rebuildAllDocChunkFts(dst);
       }
       copyCommonTable(src, dst, 'summary_job', counts);
       copyCommonTable(src, dst, 'doc_digest', counts);

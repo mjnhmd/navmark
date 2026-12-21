@@ -22,7 +22,7 @@ await build({
   platform: 'node',
   format: 'esm',
   target: 'node22',
-  minifySyntax: true,
+  minify: true,
   sourcemap: false,
   banner: {
     js: '#!/usr/bin/env node',

@@ -27,7 +27,7 @@ import {
   type FSWatcher,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { basename, join, resolve, sep } from 'node:path';
 
 import { withTx, type Db } from '../db/index.js';
 import {
@@ -35,12 +35,14 @@ import {
   linkAgentSessionToItem,
   upsertAgentSession,
 } from '../domain/agentSessions.js';
+import { graphItemDetail } from '../domain/graph.js';
 import { findItem } from '../domain/items.js';
 import { nowIso } from '../domain/ids.js';
 import {
   installationHome,
   resolveServerLocalDeviceId,
 } from '../domain/installation.js';
+import { recordMetricEvent } from '../domain/metrics.js';
 import { recordObservation } from '../domain/observations.js';
 import {
   formatTrustedCommandLine,
@@ -68,6 +70,7 @@ import type {
   TrustedCommandSpec,
 } from '../shared/types.js';
 import type { SpooledHookEvent } from './hookEntry.js';
+import { writeSessionBindingProjection } from './sessionHotState.js';
 
 const LOCK_STALE_MS = 15_000;
 const EPHEMERAL_RETENTION_MS = 24 * 60 * 60 * 1000;
@@ -622,6 +625,7 @@ export async function drainSpoolEvents(
 
     const sessionsTouched = new Set<string>();
     const projectsToRefreshCache = new Set<string>();
+    const bindingsToSync = new Map<string, { harness: string; sessionId: string; itemId: string }>();
     const sessionsToSettle: Array<{ sessionId: string; checkoutRoot: string; projectKey: string; checkoutId: number | null }> = [];
     const passedChecksInBatchByWorkspace = new Map<string, Set<string>>();
     let verificationsRecorded = 0;
@@ -637,12 +641,29 @@ export async function drainSpoolEvents(
         : '';
 
     withTx(db, () => {
-      for (const { ev } of parsedEvents) {
+      for (const { filePath, ev } of parsedEvents) {
         const evMainRepoRoot = ev.mainRepoRoot ?? ev.checkoutRoot;
         const evCwd = ev.cwd ?? ev.checkoutRoot;
         const evBranch = ev.branch ?? null;
         const evHeadSha = ev.headSha ?? null;
         const proj = resolveRegisteredProject(db, evMainRepoRoot, ev.checkoutRoot);
+
+        if (ev.kind === 'pre_compact' || ev.kind === 'session_recall') {
+          recordMetricEvent(db, {
+            kind: ev.kind === 'pre_compact' ? 'compaction' : 'recall',
+            dedupKey: `spool:${basename(filePath)}`,
+            projectKey: proj?.projectKey ?? ev.projectKey ?? null,
+            sessionId: ev.sessionId,
+            valueInt: 1,
+            meta: {
+              harness: ev.harness,
+              hookEventName: ev.hookEventName ?? null,
+            },
+            createdAt: ev.timestamp,
+          });
+          continue;
+        }
+
         if (!proj) continue;
 
         if (ev.kind === 'git_commit') {
@@ -726,6 +747,14 @@ export async function drainSpoolEvents(
         }
 
         sessionsTouched.add(session.sessionId);
+        const effectiveItemId = boundItemId ?? session.itemId;
+        if (effectiveItemId) {
+          bindingsToSync.set(`${session.runtimePlugin}:${session.sessionId}`, {
+            harness: session.runtimePlugin,
+            sessionId: session.sessionId,
+            itemId: effectiveItemId,
+          });
+        }
         const acc = loadSessionAccumulator(session.metadata);
         acc.eventSeq += 1;
         acc.lastEventWatermark = `spool:${acc.eventSeq}:${ev.timestamp}`;
@@ -936,6 +965,7 @@ export async function drainSpoolEvents(
             verificationsInvalidated += invalidateStaleVerificationsOnEdit(db, {
               itemId: targetItemId,
               workspaceDir: ev.checkoutRoot,
+              projectKey: ev.projectKey ?? session.projectKey ?? null,
               forceInvalidate:
                 invalidatedLog ||
                 hadInBatchPass ||
@@ -1231,6 +1261,10 @@ export async function drainSpoolEvents(
       }
     }
 
+    for (const b of bindingsToSync.values()) {
+      syncSessionBindingProjection(db, navHome, b.harness, b.sessionId, b.itemId);
+    }
+
     // Unlink processed spool files only AFTER DB persistence succeeds
     for (const { filePath } of parsedEvents) {
       try {
@@ -1254,6 +1288,38 @@ export async function drainSpoolEvents(
 }
 
 /**
+ * Exclusively write `<navmarkHome>/cache/sessions/<hash>/binding.json` from DB state
+ * after commit so Hook hot-state recovery knows the exact item bound to this session.
+ */
+export function syncSessionBindingProjection(
+  db: Db,
+  navmarkHome: string | undefined,
+  harness: string,
+  sessionId: string,
+  itemId: string,
+): void {
+  try {
+    const detail = graphItemDetail(db, itemId);
+    const staleOrFailedChecks = (detail.verificationChecks ?? [])
+      .filter((v) => v.result === 'stale' || v.result === 'failed')
+      .slice(0, 5)
+      .map((v) => `${v.checkName}:${v.result}`);
+    writeSessionBindingProjection(navmarkHome, harness, sessionId, {
+      boundItemId: detail.id,
+      title: detail.title,
+      status: detail.status,
+      latestProgress: detail.latestProgress ?? null,
+      nextStep: detail.nextStep ?? null,
+      blockedReason: detail.blockedReason ?? null,
+      staleOrFailedChecks,
+      updatedAt: detail.updatedAt,
+    });
+  } catch {
+    // non-fatal projection sync
+  }
+}
+
+/**
  * Retroactively attach a previously unlinked passive session's `WorkspaceRunmark` harvest
  * and still-fresh `hook_attested` command verifications when an item is claimed later.
  */
@@ -1261,6 +1327,7 @@ export function attachPassiveSessionEvidenceToItem(
   db: Db,
   sessionId: string,
   itemId: string,
+  options: { navmarkHome?: string } = {},
 ): { attachedVerifications: number; staleSkipped: number } {
   const session = linkAgentSessionToItem(db, sessionId, itemId);
   db.prepare('UPDATE session_harvest SET item_id = ?, updated_at = ? WHERE session_id = ?').run(
@@ -1271,6 +1338,13 @@ export function attachPassiveSessionEvidenceToItem(
   db.prepare('UPDATE rule_evaluation SET item_id = ? WHERE session_id = ?').run(
     itemId,
     sessionId,
+  );
+  syncSessionBindingProjection(
+    db,
+    options.navmarkHome,
+    session.runtimePlugin,
+    session.sessionId,
+    itemId,
   );
 
   if (!session.projectKey) {

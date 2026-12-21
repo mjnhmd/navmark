@@ -40,6 +40,8 @@ import {
   type RegisteredConsolidationRule,
 } from '../domain/correctionLoop.js';
 import { NotFoundError, ValidationError } from '../domain/errors.js';
+import { graphItemDetail } from '../domain/graph.js';
+import { readInstallation } from '../domain/installation.js';
 import { pickCheckout } from '../domain/itemContext.js';
 import { getItem, reassignItemProject, updateItem } from '../domain/items.js';
 import {
@@ -55,6 +57,7 @@ import { recordRuleInjections } from '../domain/ruleAttribution.js';
 import {
   buildRunContextTree,
   linkRunContextToSession,
+  type BuildRunContextInput,
   type BuiltRunContextTree,
   type UntrustedSourceBlock,
 } from '../domain/runContext.js';
@@ -153,6 +156,8 @@ export interface RunAgentPipelineOptions {
   origin?: 'navmark_auto' | 'navmark_manual';
   title?: string | null;
   rawPrompt?: string | null;
+  triageSummary?: BuildRunContextInput['triageSummary'];
+  trackerSummary?: BuildRunContextInput['trackerSummary'];
   untrustedBlocks?: readonly UntrustedSourceBlock[];
   worktreeMode?: WorktreeMode;
   enableForensic?: boolean;
@@ -299,9 +304,75 @@ function createChildAbortSignal(
   };
 }
 
+function resolveGitRefSha(repoDir: string, branchName: string | null | undefined): string | null {
+  const ref = branchName?.trim();
+  if (!ref) return null;
+  const candidates = ref.startsWith('origin/') ? [ref] : [ref, `origin/${ref}`];
+  for (const cand of candidates) {
+    const res = spawnSync('git', ['rev-parse', '--verify', `${cand}^{commit}`], {
+      cwd: repoDir,
+      encoding: 'utf8',
+      timeout: 5_000,
+      maxBuffer: 1024 * 1024,
+    });
+    if (!res.error && res.status === 0 && res.stdout.trim()) {
+      return res.stdout.trim();
+    }
+  }
+  return null;
+}
+
+export function resolveEffectiveBaseBranch(
+  db: Db,
+  params: {
+    explicitBaseBranch?: string | null;
+    itemId?: string | null;
+    projectKey: string;
+  },
+): string | null {
+  const explicit = params.explicitBaseBranch?.trim();
+  if (explicit) return explicit;
+
+  if (params.itemId) {
+    try {
+      const detail = graphItemDetail(db, params.itemId);
+      const matching = detail.branches
+        .filter((b) => b.projectKey === params.projectKey && b.branchName.trim().length > 0)
+        .sort(
+          (a, b) =>
+            b.observedAt.localeCompare(a.observedAt) || b.id - a.id,
+        );
+      if (matching[0]?.branchName.trim()) {
+        return matching[0].branchName.trim();
+      }
+    } catch {
+      // ignore if item not found or minimal schema
+    }
+  }
+
+  try {
+    const project = resolveProject(db, params.projectKey);
+    if (project) {
+      const co = pickCheckout(db, project.id);
+      if (co?.defaultBranch?.trim()) {
+        return co.defaultBranch.trim();
+      }
+    }
+  } catch {
+    // ignore minimal test schemas
+  }
+  return null;
+}
+
 function rebaseRunmarkForExternalWorktree(
   worktreeDir: string,
   baseRunmark: BuiltRunContextTree['preRunmark'],
+  opts: {
+    expectedBaseBranch?: string | null;
+    expectedBaseSha?: string | null;
+    fallbackBaseBranch?: string | null;
+    repoRoot?: string | null;
+  } = {},
 ): { branch: string | null; preRunmark: BuiltRunContextTree['preRunmark'] } {
   const git = (args: string[]) =>
     spawnSync('git', args, {
@@ -321,23 +392,53 @@ function rebaseRunmarkForExternalWorktree(
       ? headRes.stdout.trim()
       : baseRunmark.headSha;
 
-  let baseSha: string | null = baseRunmark.headSha;
-  if (baseSha && curHead && baseSha !== curHead) {
-    const anc = git(['merge-base', '--is-ancestor', baseSha, curHead]);
-    if (anc.error || anc.status !== 0) {
-      // External runtime branched from a different base ref (e.g. origin/dev) than the base checkout
-      let foundBase: string | null = null;
-      for (const ref of ['@{upstream}', 'origin/HEAD', 'origin/main', 'origin/dev', 'main']) {
-        const mb = git(['merge-base', curHead, ref]);
-        if (!mb.error && mb.status === 0 && mb.stdout.trim()) {
-          foundBase = mb.stdout.trim();
-          break;
-        }
+  const fallbackBranch = opts.fallbackBaseBranch?.trim() || null;
+  const expectedBranch = opts.expectedBaseBranch?.trim() || null;
+  let pinnedBaseSha: string | null = null;
+  if (fallbackBranch && fallbackBranch !== expectedBranch) {
+    pinnedBaseSha =
+      resolveGitRefSha(worktreeDir, fallbackBranch) ??
+      (opts.repoRoot ? resolveGitRefSha(opts.repoRoot, fallbackBranch) : null);
+  } else if (opts.expectedBaseSha) {
+    pinnedBaseSha = opts.expectedBaseSha;
+  } else if (expectedBranch) {
+    pinnedBaseSha =
+      resolveGitRefSha(worktreeDir, expectedBranch) ??
+      (opts.repoRoot ? resolveGitRefSha(opts.repoRoot, expectedBranch) : null);
+  }
+
+  let baseSha: string | null = null;
+  if (pinnedBaseSha && curHead) {
+    const anc = git(['merge-base', '--is-ancestor', pinnedBaseSha, curHead]);
+    if (!anc.error && anc.status === 0) {
+      baseSha = pinnedBaseSha;
+    } else {
+      const mb = git(['merge-base', curHead, pinnedBaseSha]);
+      if (!mb.error && mb.status === 0 && mb.stdout.trim()) {
+        baseSha = mb.stdout.trim();
       }
-      baseSha = foundBase ?? curHead;
     }
-  } else if (!baseSha) {
-    baseSha = curHead;
+  }
+
+  if (!baseSha) {
+    baseSha = baseRunmark.headSha;
+    if (baseSha && curHead && baseSha !== curHead) {
+      const anc = git(['merge-base', '--is-ancestor', baseSha, curHead]);
+      if (anc.error || anc.status !== 0) {
+        // External runtime branched from a different base ref (e.g. origin/dev) than the base checkout
+        let foundBase: string | null = null;
+        for (const ref of ['@{upstream}', 'origin/HEAD', 'origin/main', 'origin/dev', 'main']) {
+          const mb = git(['merge-base', curHead, ref]);
+          if (!mb.error && mb.status === 0 && mb.stdout.trim()) {
+            foundBase = mb.stdout.trim();
+            break;
+          }
+        }
+        baseSha = foundBase ?? curHead;
+      }
+    } else if (!baseSha) {
+      baseSha = curHead;
+    }
   }
 
   return {
@@ -418,55 +519,91 @@ function buildStagePrompt(params: {
   hostManagesReview?: boolean;
   forensicBrief?: ForensicBriefPayload | null;
   extraDirective?: string;
+  locale?: string;
 }): string {
   const hasInline = Boolean(params.inlineContext?.trim());
+  const isZh = params.locale === 'zh-CN';
   const sections = [params.baseMission, ''];
   if (params.stage === 'forensic') {
-    sections.push(
-      '## Stage: Forensic Diagnosis (READ-ONLY)',
-      hasInline
-        ? '- Task details and untrusted ticket/chat reports are inlined below; inspect relevant source files and git history inside your workspace without needing to read outside the workspace unless extra context files (`TOPICS.md` / `RULES_INDEX.md`) are required.'
-        : '- Inspect relevant source files, git history, and `TASK.md` / `RULES_INDEX.md` in the context bundle.',
-      '- Do NOT modify any repository files.',
-      '- Repository ownership check: if codebase inspection proves this task belongs to a DIFFERENT repository (not the current workspace), set `wrongRepository.detected = true` with the exact `suggestedProjectKey` (choose from Related Registered Local Repositories below if listed) and concrete module/file evidence in `reason`. Otherwise set `wrongRepository.detected = false`.',
-      '- Return your structured JSON diagnosis matching the required output schema.',
-    );
+    if (isZh) {
+      sections.push(
+        '## 阶段：只读根因诊断（Forensic）',
+        hasInline
+          ? '- 任务摘要与外部线索已内联在下方；直接检索当前工作区代码和 git 历史定位根因（如需额外资料可按需查 `TOPICS.md` / `CODE_POINTERS.md` / `RULES_INDEX.md`）。'
+          : '- 检索当前工作区代码、git 历史及上下文目录中的 `TASK.md` / `RULES_INDEX.md` 定位根因。',
+        '- 仅只读排查，不修改任何文件；若代码证据表明该任务属于其他本地仓库，在 `wrongRepository` 中如实填报。',
+      );
+    } else {
+      sections.push(
+        '## Stage: Forensic Diagnosis (READ-ONLY)',
+        hasInline
+          ? '- Task details and external reports are inlined below; inspect workspace source and git history to pinpoint the root cause (check `TOPICS.md` / `CODE_POINTERS.md` / `RULES_INDEX.md` if needed).'
+          : '- Inspect workspace source, git history, and `TASK.md` / `RULES_INDEX.md` to pinpoint the root cause.',
+        '- Read-only stage: do not modify files. If code inspection proves this task belongs to another repository, report it in `wrongRepository`.',
+      );
+    }
   } else if (params.stage === 'edit') {
-    sections.push(
-      '## Stage: Implementation & Fix',
-      hasInline
-        ? '- Task details and untrusted ticket/chat reports are inlined below; start directly in your workspace and apply minimal, targeted code changes to satisfy the task (no need to read `TASK.md` or `untrusted/*` outside the workspace unless truncated).'
-        : '- Apply minimal, targeted code changes inside the workspace to satisfy `TASK.md`.',
-      '- Repository ownership check: if codebase inspection proves the target code lives in a DIFFERENT repository (not this workspace), STOP without making fake or unrelated edits, leave `touchedFiles: []`, and set `wrongRepository: { detected: true, suggestedProjectKey: "<exact project_key from Related Registered Local Repositories if listed, or null>", reason: "<concrete module/file evidence>" }`. Otherwise set `wrongRepository.detected = false`.',
-      '- Open any matching `rules/RULE-<id>.md` referenced in `RULES_INDEX.md` before editing guarded modules, and list opened IDs in `openedRuleIds`.',
-      '- Do NOT run `git commit` or `git push`; NavMark Host runs trusted verification checks and commits clean changes automatically.',
-      ...(params.hostManagesReview
-        ? [
-            '- Independent code review is orchestrated automatically by NavMark Host after this stage completes; do NOT attempt to spawn nested review sessions yourself.',
-          ]
-        : []),
-    );
+    if (isZh) {
+      sections.push(
+        '## 阶段：定位根因、最小改动并验证（Edit）',
+        hasInline
+          ? '- 任务详情与线索已内联在下方；请直接分析当前工作区代码、定位真实根因，做出最小精准改动并运行相关测试/构建验证。'
+          : '- 请基于 `TASK.md` 定位根因、做出最小精准改动并运行相关测试/构建验证。',
+        '- 若触及 `RULES_INDEX.md` 中匹配的模块，修改前先看对应 `rules/RULE-<id>.md` 并在 `openedRuleIds` 填报。',
+        '- 若确认目标代码实际在另一仓库，不作无效改动，直接将 `wrongRepository.detected` 设为 `true` 并写明目标 `suggestedProjectKey` 与依据。',
+        '- 无需执行 `git commit` / `git push`（由宿主统一校验与提交）。',
+        ...(params.hostManagesReview
+          ? ['- 独立审查将由宿主在修改完成后自动发起，请勿自行拉起嵌套审查会话。']
+          : []),
+      );
+    } else {
+      sections.push(
+        '## Stage: Implementation & Verification',
+        hasInline
+          ? '- Task details are inlined below; pinpoint the root cause in this workspace, apply a minimal targeted fix, and verify with relevant tests/checks.'
+          : '- Pinpoint the root cause from `TASK.md`, apply a minimal targeted fix, and verify with relevant tests/checks.',
+        '- Open matching `rules/RULE-<id>.md` from `RULES_INDEX.md` before modifying guarded modules and report opened IDs in `openedRuleIds`.',
+        '- If code evidence proves this task belongs to another repo, leave `touchedFiles: []` and set `wrongRepository.detected = true` with `suggestedProjectKey` and concrete evidence.',
+        '- Do not run `git commit` or `git push`; NavMark Host handles trusted verification and clean commits.',
+        ...(params.hostManagesReview
+          ? [
+              '- Independent code review is orchestrated automatically by NavMark Host after this stage completes; do NOT attempt to spawn nested review sessions yourself.',
+            ]
+          : []),
+      );
+    }
     if (params.forensicBrief) {
       sections.push(
-        `- Forensic brief (also saved at \`${join(params.runContextDir, 'FORENSIC_BRIEF.json')}\`):`,
-        `  - Hypothesis: ${params.forensicBrief.hypothesis}`,
+        `- Forensic brief (\`${join(params.runContextDir, 'FORENSIC_BRIEF.json')}\`): ${params.forensicBrief.hypothesis}`,
         ...(params.forensicBrief.suspectFiles.length > 0
           ? [`  - Suspect files: ${params.forensicBrief.suspectFiles.join(', ')}`]
           : []),
       );
     }
   } else if (params.stage === 'review') {
-    sections.push(
-      '## Stage: Independent Adversarial Review (READ-ONLY)',
-      ...(params.workspaceCwd
-        ? [
-            `- Target workspace: \`${params.workspaceCwd}\`${params.branch ? ` (branch: \`${params.branch}\`)` : ''}`,
-          ]
-        : []),
-      `- Inspect the clean session diff at \`${join(params.runContextDir, 'REVIEW.diff')}\` alongside the inlined task details${hasInline ? '' : ' (`TASK.md`)'}, \`RULES_INDEX.md\`, and the target workspace files.`,
-      '- Do NOT modify any files and do NOT run git commit / git push.',
-      '- Set `verdict` to `"block"` ONLY for concrete correctness, regression, security, or scope defects (`severity: "must_fix"`).',
-    );
+    if (isZh) {
+      sections.push(
+        '## 阶段：独立只读对抗审查（Review）',
+        ...(params.workspaceCwd
+          ? [
+              `- 目标工作区：\`${params.workspaceCwd}\`${params.branch ? `（分支：\`${params.branch}\`）` : ''}`,
+            ]
+          : []),
+        `- 对照 \`${join(params.runContextDir, 'REVIEW.diff')}\`、任务说明、\`RULES_INDEX.md\` 与目标源码做只读审查，不修改文件、不提交。`,
+        '- 仅在存在明确正确性、回归、安全或越界缺陷（`must_fix`）时将 `verdict` 置为 `"block"`。',
+      );
+    } else {
+      sections.push(
+        '## Stage: Independent Adversarial Review (READ-ONLY)',
+        ...(params.workspaceCwd
+          ? [
+              `- Target workspace: \`${params.workspaceCwd}\`${params.branch ? ` (branch: \`${params.branch}\`)` : ''}`,
+            ]
+          : []),
+        `- Inspect \`${join(params.runContextDir, 'REVIEW.diff')}\` alongside the inlined task details${hasInline ? '' : ' (`TASK.md`)'}, \`RULES_INDEX.md\`, and target workspace files without modifying files.`,
+        '- Set `verdict` to `"block"` ONLY for concrete correctness, regression, security, or scope defects (`severity: "must_fix"`).',
+      );
+    }
   }
 
   if (params.inlineContext?.trim()) {
@@ -645,10 +782,16 @@ export async function runAgentPipeline(
       }
     }
 
+    const effectiveBaseBranch = resolveEffectiveBaseBranch(db, {
+      explicitBaseBranch: options.baseBranch ?? null,
+      itemId: item?.id ?? null,
+      projectKey: options.projectKey,
+    });
+
     const workspace = await acquireExecutionWorkspace(db, {
       projectKey: options.projectKey,
       repoRoot: options.repoRoot,
-      baseBranch: options.baseBranch ?? null,
+      baseBranch: effectiveBaseBranch,
       itemId: item?.id ?? null,
       mode: options.worktreeMode ?? 'auto',
       runtimeManagesOwnWorktree: Boolean(runtime.capabilities.managesOwnWorktree),
@@ -657,6 +800,13 @@ export async function runAgentPipeline(
       runId,
     });
     options.onWorkspaceAcquired?.(workspace);
+
+    const expectedExternalBaseSha =
+      runtime.capabilities.managesOwnWorktree && effectiveBaseBranch
+        ? resolveGitRefSha(workspace.repoRoot, effectiveBaseBranch)
+        : null;
+
+    const promptLocale = readInstallation(options.homeDir).config?.locale ?? 'en';
 
     const learningPolicies =
       options.learningPolicies ?? options.registry?.getLearningPolicies() ?? [];
@@ -701,9 +851,12 @@ export async function runAgentPipeline(
       itemId: item?.id ?? null,
       projectKey: options.projectKey,
       cwd: workspace.cwd,
-      baseBranch: workspace.branch ?? options.baseBranch ?? null,
+      baseBranch: workspace.branch ?? effectiveBaseBranch,
+      targetBaseBranch: effectiveBaseBranch,
       title: runTitle,
       rawPrompt: options.rawPrompt ?? null,
+      triageSummary: options.triageSummary ?? null,
+      trackerSummary: options.trackerSummary ?? null,
       untrustedBlocks: options.untrustedBlocks,
       downgradedReadOnly: workspace.downgradedReadOnly,
       downgradeReason: workspace.downgradeReason,
@@ -797,7 +950,7 @@ export async function runAgentPipeline(
         inboxEventId: options.inboxEventId ?? null,
         projectKey: options.projectKey,
         repoRoot: workspace.repoRoot,
-        baseBranch: workspace.branch ?? options.baseBranch ?? null,
+        baseBranch: effectiveBaseBranch ?? workspace.branch ?? null,
         sessionId: params.sessionId,
         summary: params.summary,
         rawLastMessage: params.rawLastMessage,
@@ -1247,6 +1400,7 @@ export async function runAgentPipeline(
             itemId: item?.id ?? null,
             projectKey: options.projectKey,
             cwd: workspace.cwd,
+            baseBranch: effectiveBaseBranch,
             gitCommonDir: workspace.gitCommonDir,
             runContextDir: runCtx.runContextDir,
             gitHooksDir: runCtx.gitHooksDir,
@@ -1366,6 +1520,7 @@ export async function runAgentPipeline(
         inlineContext: runCtx.inlineContextBlock,
         stage: 'forensic',
         runContextDir: runCtx.runContextDir,
+        locale: promptLocale,
       });
       const forensicRes = await runSingleStage<ForensicStagePayload>({
         stageRuntime: runtime,
@@ -1562,6 +1717,7 @@ export async function runAgentPipeline(
       runContextDir: runCtx.runContextDir,
       hostManagesReview: shouldRunReview,
       forensicBrief,
+      locale: promptLocale,
     });
     const editRes = await runSingleStage<EditStagePayload>({
       stageRuntime: runtime,
@@ -1588,7 +1744,12 @@ export async function runAgentPipeline(
         resolvedWt !== resolve(workspace.repoRoot) &&
         existsSync(resolvedWt)
       ) {
-        const rebased = rebaseRunmarkForExternalWorktree(resolvedWt, runCtx.preRunmark);
+        const rebased = rebaseRunmarkForExternalWorktree(resolvedWt, runCtx.preRunmark, {
+          expectedBaseBranch: effectiveBaseBranch,
+          expectedBaseSha: expectedExternalBaseSha,
+          fallbackBaseBranch: editRes.effectiveBaseBranch ?? null,
+          repoRoot: workspace.repoRoot,
+        });
         workspace.branch = rebased.branch;
         effectivePreRunmark = rebased.preRunmark;
       }
@@ -1933,6 +2094,7 @@ export async function runAgentPipeline(
         runContextDir: runCtx.runContextDir,
         workspaceCwd: workspace.cwd,
         branch: workspace.branch,
+        locale: promptLocale,
         extraDirective: isReworkVerification
           ? 'Verify that all previous `must_fix` findings have been resolved cleanly without introducing regressions.'
           : undefined,
@@ -2015,6 +2177,24 @@ export async function runAgentPipeline(
     };
 
     if (shouldRunReview && verifyPass.allPassed) {
+      const preReviewDiff = getCleanWorkspaceDiff(db, mainSessionId, { securityPolicy });
+      if (
+        preReviewDiff.tripwireClean &&
+        preReviewDiff.changedFiles.length === 0 &&
+        !preReviewDiff.diffText.trim()
+      ) {
+        recordAutomationStep(db, {
+          runId,
+          stage: 'guard',
+          module: 'agent_execution',
+          action: 'review_skipped_no_edits',
+          targetKind: item ? 'item' : 'agent_session',
+          targetId: item?.id ?? mainSessionId,
+          title: `Skipped independent review: no file modifications (${runtime.id})`,
+          reason: 'Edit stage produced zero changed files; left reviewVerdict unset instead of synthetic PASS.',
+          status: 'skipped',
+        });
+      } else {
       let currentReview = await executeReviewRound(false);
       initialReviewVerdict = currentReview.verdict;
       finalReviewVerdict = currentReview.verdict;
@@ -2170,6 +2350,7 @@ export async function runAgentPipeline(
             // non-fatal
           }
         }
+      }
       }
     }
 
@@ -2633,8 +2814,11 @@ export interface StartManagedRuntimeSessionInput {
   itemId?: string | null;
   projectKey?: string | null;
   cwd: string;
+  baseBranch?: string | null;
   title: string;
   prompt?: string | null;
+  triageSummary?: BuildRunContextInput['triageSummary'];
+  trackerSummary?: BuildRunContextInput['trackerSummary'];
   useWorktree?: WorktreeMode;
   origin?: AgentSessionOrigin;
   inboxEventId?: string | null;
@@ -2814,12 +2998,15 @@ export async function startManagedRuntimeSession(
     ...(opts.learningPolicies ? { learningPolicies: opts.learningPolicies } : {}),
     projectKey,
     repoRoot: gitRoot,
+    baseBranch: opts.baseBranch ?? null,
     itemId,
     inboxEventId: opts.inboxEventId ?? inboxEventRef,
     inboxEventRef,
     origin,
     title: opts.title,
     rawPrompt: opts.prompt ?? null,
+    triageSummary: opts.triageSummary ?? null,
+    trackerSummary: opts.trackerSummary ?? null,
     ...(opts.untrustedBlocks ? { untrustedBlocks: opts.untrustedBlocks } : {}),
     worktreeMode: opts.useWorktree ?? 'auto',
     ...(enableForensic !== undefined ? { enableForensic } : {}),

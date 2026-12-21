@@ -11,6 +11,7 @@ export {
 } from './window.js';
 
 export {
+  buildRedactedDoctorReport,
   executeMcpTool,
   listMcpStaticResources,
   NAVMARK_MCP_INSTRUCTIONS,

@@ -33,8 +33,11 @@ import {
   runTrackerCommand,
 } from './commands/ops.js';
 import { runProjectCommand, runSyncCommand } from './commands/project.js';
-import { runExpCommand, runRuleCommand } from './commands/rule.js';
+import { runRuleCommand, runExpCommand } from './commands/rule.js';
 import { runServeCommand } from './commands/serve.js';
+import { runStatsCommand } from './commands/stats.js';
+import { processHookEvent } from '../hooks/hookEntry.js';
+import { logHookError } from '../hooks/hookErrorLog.js';
 import { defaultCliIo, type CliIo } from './output.js';
 
 export const NAVMARK_VERSION = '0.1.0';
@@ -48,7 +51,8 @@ Onboarding & Services:
   init [roots...]         <10s Zero-LLM cold-start: index repos, topics, local history & connect agents
   serve [--port 4790]     Start local Web Workbench 2.0 & API server (default 127.0.0.1:4790)
   mcp                     Start stdio Model Context Protocol (MCP) server
-  connect [--agents ...]  Connect Claude Code, Codex, Cursor, Windsurf (--uninstall, --doctor)
+  connect [--agents ...]  Connect Claude Code, Codex, Gemini CLI, Cursor, Windsurf (--uninstall, --doctor)
+  hook <Event>            Run a fail-open lifecycle hook event against stdin JSON
   ai [status|set|test|off] Configure optional Brain AI presets, 0600 managed key vault & test endpoint
 
 Daily Engineering Workflow:
@@ -71,6 +75,7 @@ Plugins, Migration & Maintenance:
   plugins <subcommand>    Inspect, scaffold, or validate plugins (list, init <dir>, check [dir])
   tracker <subcommand>    Preview or post tracker progress comments (comment, history)
   doctor [--repair]       Verify SQLite driver, agent surfaces, repo zero-intrusion & self-heal
+  stats [--days 30]       Show local verification guard, FTS5 search, compaction & token stats
   export [--format md]    Export full engineering ledger snapshot (md or json)
   backup [dest.db]        Create consistent online SQLite backup via VACUUM INTO
   migrate-from-ppm        Read-only migration from legacy ~/.ppm (--dry-run supported)
@@ -161,6 +166,21 @@ export async function runCli(
         return await runTrackerCommand(subParsed, io);
       case 'doctor':
         return await runDoctorCommand(subParsed, io);
+      case 'stats':
+        return await runStatsCommand(subParsed, io);
+      case 'hook': {
+        const eventOverride = subParsed.positionals[0]?.trim() || undefined;
+        try {
+          const rawStdin = await readHookStdinSafe();
+          const res = processHookEvent(rawStdin, { eventOverride });
+          if (res.stdoutJson) {
+            io.stdout(res.stdoutJson);
+          }
+        } catch (err) {
+          logHookError(undefined, { stage: 'cli_hook', event: eventOverride, error: err });
+        }
+        return 0;
+      }
       case 'export':
         return await runExportCommand(subParsed, io);
       case 'backup':
@@ -183,6 +203,21 @@ export async function runCli(
     }
     return 1;
   }
+}
+
+async function readHookStdinSafe(): Promise<string> {
+  if (process.stdin.isTTY) return '';
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  const maxBytes = 4 * 1024 * 1024;
+  for await (const chunk of process.stdin) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    if (totalBytes < maxBytes) {
+      chunks.push(buf.subarray(0, maxBytes - totalBytes));
+    }
+    totalBytes += buf.length;
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 function isExecutedDirectly(): boolean {

@@ -14,10 +14,11 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { resolve, sep } from 'node:path';
+import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { join, resolve, sep } from 'node:path';
 
 import { readMeta, withTx, writeMeta, type Db } from '../db/index.js';
+import { sessionHotStateBaseDir } from '../hooks/sessionHotState.js';
 import { recoverRunningSummaryJobs } from '../indexer/summarize.js';
 import type {
   LearningPatrolFinding,
@@ -447,6 +448,60 @@ export async function runSelfHealPatrol(
       fixedCount: dryRun ? 0 : missingCollectIds.length,
     });
     if (!dryRun) autoFixedCount += missingCollectIds.length;
+  }
+
+  // 5b. Tier-1 Stale Session Hot-State Cache Cleanup (>7 days mtime)
+  const sessionsCacheDir = sessionHotStateBaseDir();
+  if (existsSync(sessionsCacheDir)) {
+    const staleCutoffMs = started.getTime() - 7 * 24 * 60 * 60 * 1000;
+    const staleDirs: string[] = [];
+    try {
+      for (const entry of readdirSync(sessionsCacheDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const dirPath = join(sessionsCacheDir, entry.name);
+        try {
+          let latestMtimeMs = statSync(dirPath).mtimeMs;
+          for (const child of readdirSync(dirPath)) {
+            try {
+              const childMtime = statSync(join(dirPath, child)).mtimeMs;
+              if (childMtime > latestMtimeMs) latestMtimeMs = childMtime;
+            } catch {
+              // ignore
+            }
+          }
+          if (latestMtimeMs < staleCutoffMs) {
+            staleDirs.push(dirPath);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+    if (staleDirs.length > 0) {
+      if (!dryRun) {
+        for (const dirPath of staleDirs) {
+          try {
+            rmSync(dirPath, { recursive: true, force: true });
+          } catch {
+            // ignore
+          }
+        }
+      }
+      issues.push({
+        code: 'stale_session_hot_state',
+        tier: 1,
+        severity: 'info',
+        title: dryRun
+          ? `${staleDirs.length} expired session hot-state cache director${staleDirs.length === 1 ? 'y' : 'ies'} (>7d)`
+          : `Pruned ${staleDirs.length} expired session hot-state cache director${staleDirs.length === 1 ? 'y' : 'ies'} (>7d)`,
+        detail: `Threshold: 7d under ${sessionsCacheDir}`,
+        action: dryRun ? 'detected_only' : 'auto_fixed',
+        fixedCount: dryRun ? 0 : staleDirs.length,
+      });
+      if (!dryRun) autoFixedCount += staleDirs.length;
+    }
   }
 
   // 6. Darwinian Rule Patrol & Learning Policy Consolidation

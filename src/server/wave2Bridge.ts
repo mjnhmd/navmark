@@ -973,8 +973,11 @@ export async function dispatchAgentSession(
     inboxEventId?: string | null;
     projectKey?: string | null;
     cwd?: string | null;
+    baseBranch?: string | null;
     title?: string | null;
     prompt?: string | null;
+    triageReason?: string | null;
+    triageConfidence?: 'high' | 'medium' | 'low' | null;
     useWorktree?: WorktreeMode;
     focusApp?: boolean;
     origin?: AgentSessionOrigin;
@@ -1041,7 +1044,51 @@ export async function dispatchAgentSession(
     (detail ? `${detail.id} ${detail.title}` : inboxEvent?.title ?? 'NavMark Agent Session');
 
   const untrustedBlocks: UntrustedSourceBlock[] = [];
+  let resolvedTriageReason: string | null = input.triageReason?.trim() || null;
+  let resolvedTriageConfidence: 'high' | 'medium' | 'low' | null = input.triageConfidence ?? null;
+
   if (inboxEvent) {
+    if (!resolvedTriageReason || !resolvedTriageConfidence) {
+      try {
+        const triageSteps = db
+          .prepare<{ reason: string | null; output_json: string | null }>(
+            `SELECT reason, output_json
+               FROM automation_step
+              WHERE module = 'inbox'
+                AND action IN ('auto_promote_event', 'auto_dispatch_session')
+              ORDER BY id DESC
+              LIMIT 40`,
+          )
+          .all();
+        for (const step of triageSteps) {
+          let parsed: Record<string, unknown> = {};
+          try {
+            parsed = step.output_json ? (JSON.parse(step.output_json) as Record<string, unknown>) : {};
+          } catch {
+            parsed = {};
+          }
+          if (parsed.eventId !== inboxEvent.id) continue;
+          if (!resolvedTriageReason && step.reason?.trim()) {
+            resolvedTriageReason = step.reason.trim();
+          }
+          if (
+            !resolvedTriageConfidence &&
+            (parsed.confidence === 'high' ||
+              parsed.confidence === 'medium' ||
+              parsed.confidence === 'low')
+          ) {
+            resolvedTriageConfidence = parsed.confidence;
+          }
+          break;
+        }
+      } catch {
+        // ignore minimal test schemas without automation_step
+      }
+    }
+    if (!resolvedTriageReason && inboxEvent.handlingReason?.trim()) {
+      resolvedTriageReason = inboxEvent.handlingReason.trim();
+    }
+
     const rawMsgs = Array.isArray(inboxEvent.payload.messages)
       ? (inboxEvent.payload.messages as Array<Record<string, unknown>>)
       : [];
@@ -1063,10 +1110,39 @@ export async function dispatchAgentSession(
       });
     }
   }
+
+  const triageSummary =
+    inboxEvent || resolvedTriageReason || resolvedTriageConfidence
+      ? {
+          sourceLabel: inboxEvent
+            ? `${inboxEvent.sourcePlugin}:${inboxEvent.channelName || inboxEvent.externalEventId}`
+            : null,
+          sender: inboxEvent?.sender || null,
+          reason: resolvedTriageReason,
+          confidence: resolvedTriageConfidence,
+        }
+      : null;
+
+  let trackerSummary: {
+    trackerId: string;
+    key: string;
+    title: string;
+    status: string;
+    assignee?: string | null;
+    url?: string | null;
+  } | null = null;
   const effectiveTrackerKey = inboxEvent?.trackerKey ?? detail?.trackerKey ?? null;
   if (effectiveTrackerKey) {
     const issueSnap = await lookupExternalIssueViaPlugins(db, effectiveTrackerKey, surface);
     if (issueSnap) {
+      trackerSummary = {
+        trackerId: issueSnap.trackerId,
+        key: issueSnap.key,
+        title: issueSnap.title,
+        status: issueSnap.status,
+        assignee: issueSnap.assignee ?? null,
+        url: issueSnap.url ?? null,
+      };
       untrustedBlocks.push({
         name: 'tracker',
         source: `${issueSnap.trackerId}:${issueSnap.key}`,
@@ -1109,8 +1185,11 @@ export async function dispatchAgentSession(
       itemId,
       projectKey,
       cwd,
+      baseBranch: input.baseBranch?.trim() || null,
       title,
       prompt: input.prompt ?? null,
+      triageSummary,
+      trackerSummary,
       useWorktree: input.useWorktree ?? 'auto',
       origin,
       inboxEventId: inboxEvent?.id ?? null,
@@ -1700,7 +1779,7 @@ export async function triageInboxWithPlugins(
     ...(issueLookup ? { issueLookup } : {}),
     ...(friendlyLabelFn ? { formatProjectLabel: friendlyLabelFn } : {}),
     ...(routingHints ? { routingHints } : {}),
-    dispatchEvent: async ({ event, item, projectKey, runId }) => {
+    dispatchEvent: async ({ event, item, projectKey, runId, triageReason, triageConfidence }) => {
       const todayPrefix = new Date().toISOString().slice(0, 10);
       const countRow = db
         .prepare<{ cnt: number }>(
@@ -1714,6 +1793,8 @@ export async function triageInboxWithPlugins(
         inboxEventId: event.id,
         itemId: item.id,
         projectKey,
+        triageReason: triageReason ?? null,
+        triageConfidence: triageConfidence ?? null,
         origin: 'navmark_auto',
         runId,
       });

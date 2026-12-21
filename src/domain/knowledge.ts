@@ -5,6 +5,16 @@
 
 import type { Db } from '../db/index.js';
 import { splitDocChunks, tokenizeForIndex, tokenizeSearchText } from '../indexer/chunks.js';
+import {
+  buildFtsBooleanExpr,
+  buildTrigramMatchExpr,
+  buildVocabularyFromTexts,
+  DEFAULT_FTS_SOFT_BUDGET_MS,
+  extractTrigramSubstrings,
+  fuseRrfScores,
+  suggestFuzzyCorrectedQuery,
+  type RrfCandidateInput,
+} from '../shared/ftsRrf.js';
 import type { PluginContext, RerankerAdapter } from '../shared/pluginSdk.js';
 import { nowIso } from './ids.js';
 import { recordKnowledgeQuery } from './knowledgeMetrics.js';
@@ -37,6 +47,7 @@ export interface KnowledgeSearchResult {
   scanned: number;
   staleSkipped: number;
   expanded: boolean;
+  fuzzyCorrectedQuery?: string | null;
   reranked?: boolean;
   rerankModel?: string;
   rerankError?: string;
@@ -121,8 +132,11 @@ export function replaceSourceChunks(
   const previous = db
     .prepare<{ id: number }>('SELECT id FROM doc_chunk WHERE source_id = ?')
     .all(input.sourceId);
+  const delPorter = db.prepare('DELETE FROM doc_chunk_fts WHERE rowid = ?');
+  const delTrigram = db.prepare('DELETE FROM doc_chunk_fts_trigram WHERE rowid = ?');
   for (const row of previous) {
-    db.prepare('DELETE FROM doc_chunk_fts WHERE rowid = ?').run(row.id);
+    delPorter.run(row.id);
+    delTrigram.run(row.id);
   }
   db.prepare('DELETE FROM doc_chunk WHERE source_id = ?').run(input.sourceId);
   if (!input.body) return 0;
@@ -136,6 +150,11 @@ export function replaceSourceChunks(
     `INSERT INTO doc_chunk_fts (rowid, chunk_id, path_tokens, heading_tokens, body_tokens)
      VALUES (?, ?, ?, ?, ?)`,
   );
+  const insertFtsTrigram = db.prepare(
+    `INSERT INTO doc_chunk_fts_trigram (rowid, chunk_id, path, heading, body)
+     VALUES (?, ?, ?, ?, ?)`,
+  );
+  const pathTokens = tokenizeForIndex(input.path).join(' ');
   for (const chunk of chunks) {
     const result = insert.run(
       input.sourceId,
@@ -150,10 +169,11 @@ export function replaceSourceChunks(
     insertFts.run(
       chunkId,
       chunkId,
-      tokenizeForIndex(input.path).join(' '),
+      pathTokens,
       tokenizeForIndex(chunk.heading).join(' '),
       tokenizeForIndex(chunk.body).join(' '),
     );
+    insertFtsTrigram.run(chunkId, chunkId, input.path, chunk.heading, chunk.body);
   }
   return chunks.length;
 }
@@ -225,6 +245,16 @@ interface RawHit {
   project_key: string | null;
 }
 
+interface NarrowDocCandidate {
+  id: number;
+  sourceId: number;
+  projectId: number | null;
+  observedAt: string;
+  rankPorter?: number;
+  rankTrigram?: number;
+  fullMatch: boolean;
+}
+
 function snippetAround(body: string, tokens: string[]): string {
   const lower = body.toLowerCase();
   const positions = tokens
@@ -245,42 +275,301 @@ export function searchKnowledge(
     expandChars?: number;
   },
 ): KnowledgeSearchResult {
+  const startedMs = performance.now();
   const query = options.query.trim();
   const limit = Math.min(Math.max(options.limit ?? 8, 1), 200);
-  const candidateLimit = Math.min(Math.max(limit * 5, 200), 500);
+  const candidateLimit = Math.min(Math.max(limit * 5, 160), 500);
   const expandChars = Math.min(Math.max(options.expandChars ?? 1200, 0), 12_000);
   const tokens = tokenizeSearchText(query).slice(0, 80);
-  if (tokens.length === 0) {
+  const trigramSubs = extractTrigramSubstrings(query, 4);
+
+  if (tokens.length === 0 && trigramSubs.length === 0) {
     return { query, tokens, hits: [], scanned: 0, staleSkipped: 0, expanded: false };
   }
 
   const project = options.projectKey ? requireProject(db, options.projectKey) : null;
-  const expression = tokens.map((token) => `"${token.replace(/"/g, '""')}"`).join(' OR ');
-  const rows = db
-    .prepare<RawHit>(
-      `SELECT c.id, c.source_id, c.ordinal, c.heading, c.body, s.path, s.state,
-              s.source_version, s.observed_at, p.project_key,
-              bm25(doc_chunk_fts, 0, 2, 5, 1) AS rank
-         FROM doc_chunk_fts f
-         JOIN doc_chunk c ON c.id = f.rowid
-         JOIN source s ON s.id = c.source_id
-         LEFT JOIN project p ON p.id = c.project_id
-        WHERE doc_chunk_fts MATCH ?
-          AND s.state = 'available'
-          ${project ? 'AND c.project_id = ?' : ''}
-        ORDER BY rank, c.id
-        LIMIT ?`,
-    )
-    .all(...(project ? [expression, project.id, candidateLimit] : [expression, candidateLimit]));
+  const candidates = new Map<number, NarrowDocCandidate>();
 
-  const hits: KnowledgeChunk[] = [];
+  const porterStmt = db.prepare<{
+    id: number;
+    source_id: number;
+    project_id: number | null;
+    observed_at: string;
+    rank: number;
+  }>(
+    `SELECT c.id, c.source_id, c.project_id, s.observed_at,
+            bm25(doc_chunk_fts, 0, 2, 5, 1) AS rank
+       FROM doc_chunk_fts f
+       CROSS JOIN doc_chunk c ON c.id = f.rowid
+       CROSS JOIN source s ON s.id = c.source_id
+      WHERE doc_chunk_fts MATCH ?
+        AND s.state = 'available'
+        ${project ? 'AND c.project_id = ?' : ''}
+      ORDER BY rank, c.id
+      LIMIT ?`,
+  );
+
+  const runPorterStage = (stageTokens: readonly string[]): { total: number; fullMatches: number } => {
+    let rank = 0;
+    let fullMatches = 0;
+    const seen = new Set<number>();
+
+    const recordRows = (
+      rows: Array<{ id: number; source_id: number; project_id: number | null; observed_at: string }>,
+      isFull: boolean,
+    ): void => {
+      for (const row of rows) {
+        if (seen.has(row.id)) continue;
+        seen.add(row.id);
+        rank += 1;
+        if (isFull) fullMatches += 1;
+        const existing = candidates.get(row.id);
+        if (existing) {
+          if (existing.rankPorter === undefined) existing.rankPorter = rank;
+          if (isFull) existing.fullMatch = true;
+        } else {
+          candidates.set(row.id, {
+            id: row.id,
+            sourceId: row.source_id,
+            projectId: row.project_id,
+            observedAt: row.observed_at,
+            rankPorter: rank,
+            fullMatch: isFull,
+          });
+        }
+      }
+    };
+
+    const andExpr = buildFtsBooleanExpr(stageTokens, 'AND', { maxTokens: 16 });
+    if (andExpr) {
+      const andRows = porterStmt.all(
+        ...(project ? [andExpr, project.id, candidateLimit] : [andExpr, candidateLimit]),
+      );
+      recordRows(andRows, true);
+    }
+
+    if (seen.size < candidateLimit && stageTokens.length > 1) {
+      const orExpr = buildFtsBooleanExpr(stageTokens, 'OR', { maxTokens: 32 });
+      if (orExpr) {
+        const orRows = porterStmt.all(
+          ...(project ? [orExpr, project.id, candidateLimit] : [orExpr, candidateLimit]),
+        );
+        recordRows(orRows, false);
+      }
+    }
+
+    return { total: seen.size, fullMatches };
+  };
+
+  // Stage 1: Porter FTS5 (narrow scalar columns only)
+  const porterStats = tokens.length > 0 ? runPorterStage(tokens) : { total: 0, fullMatches: 0 };
+
+  // Stage 2: Trigram FTS5 (substring / error-code / CJK 3+ char matching within soft budget)
+  if (
+    trigramSubs.length > 0 &&
+    (performance.now() - startedMs < DEFAULT_FTS_SOFT_BUDGET_MS || porterStats.fullMatches < limit)
+  ) {
+    try {
+      const trigramStmt = db.prepare<{
+        id: number;
+        source_id: number;
+        project_id: number | null;
+        observed_at: string;
+        rank: number;
+      }>(
+        `SELECT c.id, c.source_id, c.project_id, s.observed_at,
+                bm25(doc_chunk_fts_trigram, 0, 2, 5, 1) AS rank
+           FROM doc_chunk_fts_trigram f
+           CROSS JOIN doc_chunk c ON c.id = f.rowid
+           CROSS JOIN source s ON s.id = c.source_id
+          WHERE doc_chunk_fts_trigram MATCH ?
+            AND s.state = 'available'
+            ${project ? 'AND c.project_id = ?' : ''}
+          ORDER BY rank, c.id
+          LIMIT ?`,
+      );
+
+      let triRank = 0;
+      const seenTri = new Set<number>();
+      const recordTri = (
+        rows: Array<{ id: number; source_id: number; project_id: number | null; observed_at: string }>,
+        isFull: boolean,
+      ): void => {
+        for (const row of rows) {
+          if (seenTri.has(row.id)) continue;
+          seenTri.add(row.id);
+          triRank += 1;
+          const existing = candidates.get(row.id);
+          if (existing) {
+            if (existing.rankTrigram === undefined) existing.rankTrigram = triRank;
+            if (isFull) existing.fullMatch = true;
+          } else {
+            candidates.set(row.id, {
+              id: row.id,
+              sourceId: row.source_id,
+              projectId: row.project_id,
+              observedAt: row.observed_at,
+              rankTrigram: triRank,
+              fullMatch: isFull,
+            });
+          }
+        }
+      };
+
+      const triAnd = buildTrigramMatchExpr(trigramSubs, 'AND');
+      if (triAnd) {
+        recordTri(
+          trigramStmt.all(
+            ...(project ? [triAnd, project.id, candidateLimit] : [triAnd, candidateLimit]),
+          ),
+          true,
+        );
+      }
+      if (seenTri.size < candidateLimit && trigramSubs.length > 1) {
+        const triOr = buildTrigramMatchExpr(trigramSubs, 'OR');
+        if (triOr) {
+          recordTri(
+            trigramStmt.all(
+              ...(project ? [triOr, project.id, candidateLimit] : [triOr, candidateLimit]),
+            ),
+            false,
+          );
+        }
+      }
+    } catch {
+      // Trigram table absent in minimal fixture; gracefully use Porter results only
+    }
+  }
+
+  // Stage 3: Damerau-Levenshtein-1 Fuzzy Fallback ONLY on 0 hits within soft budget
+  let fuzzyCorrectedQuery: string | null = null;
+  let effectiveTokens = tokens;
+  if (candidates.size === 0 && performance.now() - startedMs < DEFAULT_FTS_SOFT_BUDGET_MS) {
+    const sampleRows = db
+      .prepare<{ heading: string; path: string }>(
+        `SELECT c.heading, COALESCE(s.path, '') AS path
+           FROM doc_chunk c
+           JOIN source s ON s.id = c.source_id
+          WHERE s.state = 'available'
+            ${project ? 'AND c.project_id = ?' : ''}
+          ORDER BY s.observed_at DESC, c.id DESC
+          LIMIT 500`,
+      )
+      .all(...(project ? [project.id] : []));
+    const vocab = buildVocabularyFromTexts(
+      sampleRows.flatMap((r) => [r.heading, r.path]),
+    );
+    const suggestion = suggestFuzzyCorrectedQuery(query, vocab);
+    if (suggestion) {
+      const correctedTokens = tokenizeSearchText(suggestion.correctedQuery).slice(0, 80);
+      if (correctedTokens.length > 0) {
+        const fuzzyRes = runPorterStage(correctedTokens);
+        if (fuzzyRes.total > 0) {
+          fuzzyCorrectedQuery = suggestion.correctedQuery;
+          effectiveTokens = correctedTokens;
+        }
+      }
+    }
+  }
+
+  // Compute staleSkipped count safely
+  let staleSkipped = 0;
+  try {
+    const staleExpr = buildFtsBooleanExpr(effectiveTokens, 'OR', { maxTokens: 32 });
+    if (staleExpr) {
+      staleSkipped = Number(
+        db
+          .prepare<{ count: number }>(
+            `SELECT COUNT(*) AS count FROM doc_chunk_fts f
+               CROSS JOIN doc_chunk c ON c.id = f.rowid
+               CROSS JOIN source s ON s.id = c.source_id
+              WHERE doc_chunk_fts MATCH ? AND s.state <> 'available'
+                ${project ? 'AND c.project_id = ?' : ''}`,
+          )
+          .get(...(project ? [staleExpr, project.id] : [staleExpr]))?.count ?? 0,
+      );
+    }
+  } catch {
+    staleSkipped = 0;
+  }
+
+  if (candidates.size === 0) {
+    return {
+      query,
+      tokens,
+      hits: [],
+      scanned: 0,
+      staleSkipped,
+      expanded: expandChars > 0,
+      ...(fuzzyCorrectedQuery ? { fuzzyCorrectedQuery } : {}),
+    };
+  }
+
+  // Recency rank + RRF fusion in JS
+  const byRecency = [...candidates.values()].sort(
+    (a, b) => b.observedAt.localeCompare(a.observedAt) || b.id - a.id,
+  );
+  const recencyRankById = new Map<number, number>();
+  for (let i = 0; i < byRecency.length; i += 1) {
+    recencyRankById.set(byRecency[i]!.id, i + 1);
+  }
+
+  const rrfInputs = new Map<number, RrfCandidateInput>();
+  for (const [id, cand] of candidates.entries()) {
+    rrfInputs.set(id, {
+      rankPorter: cand.rankPorter,
+      rankTrigram: cand.rankTrigram,
+      rankRecency: recencyRankById.get(id),
+      fullMatch: cand.fullMatch,
+    });
+  }
+  const fused = fuseRrfScores(rrfInputs);
+
+  // Per-source cap dedup BEFORE single body hydration
   const perSource = new Map<number, number>();
-  const usedChunks = new Set<number>();
+  const selectedIds: number[] = [];
+  const selectedSet = new Set<number>();
   const perSourceCap = limit >= 20 ? 8 : MAX_HITS_PER_SOURCE;
 
-  const pushHit = (row: RawHit): void => {
-    usedChunks.add(row.id);
-    perSource.set(row.source_id, (perSource.get(row.source_id) ?? 0) + 1);
+  for (const entry of fused) {
+    if (selectedIds.length >= limit) break;
+    const cand = candidates.get(entry.key);
+    if (!cand) continue;
+    const used = perSource.get(cand.sourceId) ?? 0;
+    if (used >= perSourceCap) continue;
+    selectedIds.push(entry.key);
+    selectedSet.add(entry.key);
+    perSource.set(cand.sourceId, used + 1);
+  }
+  if (selectedIds.length < limit) {
+    for (const entry of fused) {
+      if (selectedIds.length >= limit) break;
+      if (selectedSet.has(entry.key)) continue;
+      selectedIds.push(entry.key);
+      selectedSet.add(entry.key);
+    }
+  }
+
+  // Single hydration query ONLY for the final selected chunk IDs
+  const placeholders = selectedIds.map(() => '?').join(',');
+  const hydratedRows = db
+    .prepare<RawHit>(
+      `SELECT c.id, c.source_id, c.ordinal, c.heading, c.body, s.path, s.state,
+              s.source_version, s.observed_at, p.project_key
+         FROM doc_chunk c
+         JOIN source s ON s.id = c.source_id
+         LEFT JOIN project p ON p.id = c.project_id
+        WHERE c.id IN (${placeholders})`,
+    )
+    .all(...selectedIds);
+  const byId = new Map<number, RawHit>(hydratedRows.map((row) => [row.id, row]));
+
+  const snippetTokens =
+    effectiveTokens.length > 0 ? effectiveTokens : trigramSubs.map((s) => s.toLowerCase());
+  const hits: KnowledgeChunk[] = [];
+  for (const id of selectedIds) {
+    const row = byId.get(id);
+    if (!row) continue;
     const lower = row.body.toLowerCase();
     hits.push({
       id: row.id,
@@ -289,40 +578,13 @@ export function searchKnowledge(
       path: row.path,
       heading: row.heading,
       ordinal: row.ordinal,
-      snippet: snippetAround(row.body, tokens),
-      matchedTokens: tokens.filter((token) => lower.includes(token)).length,
+      snippet: snippetAround(row.body, snippetTokens),
+      matchedTokens: snippetTokens.filter((token) => lower.includes(token)).length,
       state: row.state,
       sourceVersion: row.source_version,
       observedAt: row.observed_at,
       body: row.body,
     });
-  };
-
-  const staleSkipped = Number(
-    db
-      .prepare<{ count: number }>(
-        `SELECT COUNT(*) AS count FROM doc_chunk_fts f
-           JOIN doc_chunk c ON c.id = f.rowid
-           JOIN source s ON s.id = c.source_id
-          WHERE doc_chunk_fts MATCH ? AND s.state <> 'available'
-            ${project ? 'AND c.project_id = ?' : ''}`,
-      )
-      .get(...(project ? [expression, project.id] : [expression]))?.count ?? 0,
-  );
-
-  for (const row of rows) {
-    if (hits.length >= limit) break;
-    if (usedChunks.has(row.id)) continue;
-    const used = perSource.get(row.source_id) ?? 0;
-    if (used >= perSourceCap) continue;
-    pushHit(row);
-  }
-  if (hits.length < limit) {
-    for (const row of rows) {
-      if (hits.length >= limit) break;
-      if (usedChunks.has(row.id)) continue;
-      pushHit(row);
-    }
   }
 
   if (expandChars > 0) {
@@ -344,11 +606,12 @@ export function searchKnowledge(
 
   return {
     query,
-    tokens,
+    tokens: effectiveTokens,
     hits,
-    scanned: rows.length,
+    scanned: candidates.size,
     staleSkipped,
     expanded: expandChars > 0,
+    ...(fuzzyCorrectedQuery ? { fuzzyCorrectedQuery } : {}),
   };
 }
 

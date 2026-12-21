@@ -391,7 +391,7 @@ export function SystemPage({
   // ------------------------------------------------------------------ Tab 1 Actions: Agents
 
   const handleToggleAgent = async (
-    agentId: 'claude-code' | 'codex' | 'cursor' | 'windsurf' | 'all',
+    agentId: 'claude-code' | 'codex' | 'gemini-cli' | 'cursor' | 'windsurf' | 'all',
     enabled: boolean,
   ) => {
     setTogglingAgentId(agentId);

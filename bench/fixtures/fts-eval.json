@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "description": "Offline multilingual FTS5 retrieval benchmark (24 queries across stemming, symbols/short tokens, camelCase, error codes, paths, CJK, and 1-edit typos)",
+  "docs": [
+    {
+      "id": "doc-auth-migration",
+      "path": "docs/auth/migration.md",
+      "heading": "OAuth2 Token Migration & Authentication",
+      "body": "Step-by-step migration guide for authenticating legacy session cookies into OAuth2 bearer tokens. Handles parseUserToken validation and auth/oauth2/callback redirects safely."
+    },
+    {
+      "id": "doc-cache-retry",
+      "path": "docs/runtime/cache-retries.md",
+      "heading": "Fast Cache Invalidation & Network Retries",
+      "body": "Explains local cache invalidation policy, exponential backoff retries on transient ERR_CONN_RESET socket disconnects, and refresh_mutex_lock coordination."
+    },
+    {
+      "id": "doc-csharp-cpp",
+      "path": "docs/sdks/native-bindings.md",
+      "heading": "C# and C++ Native SDK Bindings",
+      "body": "Interop notes for building C# (.NET 9) and C++ (CMake) client wrappers, plus Go and R statistical binding scripts with exit code 42 convention."
+    },
+    {
+      "id": "doc-verification-fp",
+      "path": "docs/ledger/verification-fingerprint.md",
+      "heading": "Cryptographic Code Fingerprint & Verification Ledger",
+      "body": "Every host_attested verification check binds to codeFingerprint = sha256(HEAD, stagedTree, unstagedHash). Calling invalidateStaleVerifications downgrades passed checks to stale after any file edit. 加密验证指纹防伪机制。"
+    },
+    {
+      "id": "doc-compaction-state",
+      "path": "src/hooks/sessionHotState.ts",
+      "heading": "Zero-SQLite Session Compaction Continuity",
+      "body": "Maintains bounded hot-state JSONL under ~/.navmark/spool/session-state/ for PreCompact snapshots and post-compact Recall recovery. 会话压缩续接状态机。"
+    },
+    {
+      "id": "doc-ts-sqlite",
+      "path": "docs/db/sqlite-driver.md",
+      "heading": "Dual SQLite Driver & SQLITE_DQS Compliance",
+      "body": "Supports better-sqlite3 with automatic node:sqlite fallback. Enforces SQLITE_DQS=0 single-quoted string literals and resolves TypeScript TS2322 narrow return type errors."
+    },
+    {
+      "id": "doc-multi-repo-cjk",
+      "path": "docs/architecture/multi-repo-atlas.md",
+      "heading": "多仓库依赖拓扑与本地优先零外发架构",
+      "body": "自动扫描 npm/Go/Cargo/Python/Maven 跨仓依赖图。所有工程台账与全文索引默认 100% 本地优先零外发运行。如何快速初始化多仓工作区？运行 navmark init ~/code。"
+    },
+    {
+      "id": "doc-ppm-upgrade",
+      "path": "docs/ops/ppm-migration.md",
+      "heading": "Read-Only PPM Database Migration",
+      "body": "Lossless migration from legacy ~/.ppm SQLite databases into ~/.navmark using read-only snapshots and post-import FTS5 dual index rebuild."
+    }
+  ],
+  "queries": [
+    { "id": "q01-stem-migrate", "category": "stemming", "query": "migrating oauth2 cookies", "expected": "doc-auth-migration" },
+    { "id": "q02-stem-auth", "category": "stemming", "query": "authenticating bearer tokens", "expected": "doc-auth-migration" },
+    { "id": "q03-stem-retry", "category": "stemming", "query": "retrying transient disconnects", "expected": "doc-cache-retry" },
+    { "id": "q04-stem-cache", "category": "stemming", "query": "cached invalidation backoff", "expected": "doc-cache-retry" },
+    { "id": "q05-symbol-csharp", "category": "short_symbol", "query": "C#", "expected": "doc-csharp-cpp" },
+    { "id": "q06-symbol-cpp", "category": "short_symbol", "query": "C++", "expected": "doc-csharp-cpp" },
+    { "id": "q07-short-r", "category": "short_symbol", "query": "R", "expected": "doc-csharp-cpp" },
+    { "id": "q08-short-42", "category": "short_symbol", "query": "42", "expected": "doc-csharp-cpp" },
+    { "id": "q09-short-cjk", "category": "short_symbol", "query": "如何", "expected": "doc-multi-repo-cjk" },
+    { "id": "q10-camel-parse", "category": "identifier", "query": "parseUserToken", "expected": "doc-auth-migration" },
+    { "id": "q11-camel-inv", "category": "identifier", "query": "invalidateStaleVerifications", "expected": "doc-verification-fp" },
+    { "id": "q12-snake-mutex", "category": "identifier", "query": "refresh_mutex_lock", "expected": "doc-cache-retry" },
+    { "id": "q13-camel-fp", "category": "identifier", "query": "codeFingerprint", "expected": "doc-verification-fp" },
+    { "id": "q14-err-conn", "category": "error_code", "query": "ERR_CONN_RESET", "expected": "doc-cache-retry" },
+    { "id": "q15-err-ts", "category": "error_code", "query": "TS2322", "expected": "doc-ts-sqlite" },
+    { "id": "q16-err-dqs", "category": "error_code", "query": "SQLITE_DQS", "expected": "doc-ts-sqlite" },
+    { "id": "q17-path-hot", "category": "path_substring", "query": "sessionHotState.ts", "expected": "doc-compaction-state" },
+    { "id": "q18-path-oauth", "category": "path_substring", "query": "oauth2/callback", "expected": "doc-auth-migration" },
+    { "id": "q19-cjk-fp", "category": "cjk", "query": "加密验证指纹", "expected": "doc-verification-fp" },
+    { "id": "q20-cjk-dep", "category": "cjk", "query": "跨仓依赖图", "expected": "doc-multi-repo-cjk" },
+    { "id": "q21-cjk-compact", "category": "cjk", "query": "会话压缩续接", "expected": "doc-compaction-state" },
+    { "id": "q22-typo-verif", "category": "fuzzy_typo", "query": "verificaton", "expected": "doc-verification-fp" },
+    { "id": "q23-typo-fp", "category": "fuzzy_typo", "query": "fingreprint", "expected": "doc-verification-fp" },
+    { "id": "q24-typo-migraton", "category": "fuzzy_typo", "query": "migraton", "expected": "doc-auth-migration" }
+  ]
+}

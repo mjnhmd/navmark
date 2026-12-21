@@ -31,9 +31,15 @@ import { dirname, join, resolve } from 'node:path';
 
 import { PROJECT_ROOT } from '../db/index.js';
 import { agentHomeDir, installationHome } from '../domain/installation.js';
+import {
+  AGENT_ADAPTER_REGISTRY,
+  CONNECTABLE_AGENTS,
+  type ConnectableAgent,
+  type InstallChannel,
+} from './agentAdapters.js';
+import { readJsoncObjectStrict } from './jsonc.js';
 
-export const CONNECTABLE_AGENTS = ['claude-code', 'codex', 'cursor', 'windsurf'] as const;
-export type ConnectableAgent = (typeof CONNECTABLE_AGENTS)[number];
+export { CONNECTABLE_AGENTS, type ConnectableAgent, type InstallChannel };
 
 export const GIT_HOOK_BEGIN = '# navmark:hook:begin';
 export const GIT_HOOK_END = '# navmark:hook:end';
@@ -45,6 +51,8 @@ export interface AgentHookInstallEntry {
   mcpConfigPath: string;
   hooksConfigPath: string | null;
   action: 'configured' | 'unchanged' | 'removed' | 'would-configure' | 'would-remove' | 'skipped';
+  installChannel?: InstallChannel;
+  nativePluginHealthy?: boolean;
   notice?: string;
 }
 
@@ -88,15 +96,7 @@ export function defaultCliEntryPath(): string {
 }
 
 function readJsonObject(filePath: string): Record<string, unknown> {
-  if (!existsSync(filePath)) return {};
-  try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
+  return readJsoncObjectStrict(filePath);
 }
 
 function writeFileAtomic(filePath: string, content: string, mode = 0o600): boolean {
@@ -287,11 +287,26 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
   const agents: AgentHookInstallEntry[] = [];
 
   for (const target of targets) {
+    const adapter = AGENT_ADAPTER_REGISTRY[target];
+    const nativeDetection = adapter.detectNativePlugin(aHome);
+
     if (target === 'claude-code') {
-      const claudeDir = join(aHome, '.claude');
-      const settingsPath = join(claudeDir, 'settings.json');
-      const claudeMcpPath = join(aHome, '.claude.json');
-      const detected = existsSync(claudeDir) || existsSync(claudeMcpPath);
+      const settingsPath = adapter.hooksConfigPath(aHome)!;
+      const claudeMcpPath = adapter.mcpConfigPath(aHome);
+      const detected = adapter.isDetected(aHome);
+      if (nativeDetection.healthy) {
+        agents.push({
+          target,
+          detected,
+          mcpConfigPath: claudeMcpPath,
+          hooksConfigPath: settingsPath,
+          action: 'skipped',
+          installChannel: 'native_plugin',
+          nativePluginHealthy: true,
+          notice: 'Managed by healthy native NavMark plugin; skipping direct config writes.',
+        });
+        continue;
+      }
       if (options.onlyDetected && !detected) {
         agents.push({
           target,
@@ -299,6 +314,8 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
           mcpConfigPath: claudeMcpPath,
           hooksConfigPath: settingsPath,
           action: 'skipped',
+          installChannel: nativeDetection.installed ? 'native_plugin' : 'none',
+          nativePluginHealthy: false,
         });
         continue;
       }
@@ -316,12 +333,15 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
           command: buildHookCommand(nodeExec, hookScriptPath, 'UserPromptSubmit', navHome),
         },
         PostToolUse: {
-          matcher: 'Bash|Edit|Write|MultiEdit|Read|Grep|Glob|LS',
+          matcher: 'Bash|Edit|Write|MultiEdit|Read|Grep|Glob|LS|mcp__context-mode__ctx_execute',
           command: buildHookCommand(nodeExec, hookScriptPath, 'PostToolUse', navHome),
         },
         PostToolUseFailure: {
           matcher: 'Bash|Edit|Write|MultiEdit',
           command: buildHookCommand(nodeExec, hookScriptPath, 'PostToolUseFailure', navHome),
+        },
+        PreCompact: {
+          command: buildHookCommand(nodeExec, hookScriptPath, 'PreCompact', navHome),
         },
         Stop: {
           command: buildHookCommand(nodeExec, hookScriptPath, 'Stop', navHome),
@@ -360,12 +380,30 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
         mcpConfigPath: claudeMcpPath,
         hooksConfigPath: settingsPath,
         action: changed ? (dryRun ? 'would-configure' : 'configured') : 'unchanged',
+        installChannel: nativeDetection.installed ? 'both' : 'direct_config',
+        nativePluginHealthy: nativeDetection.healthy,
+        ...(nativeDetection.installed && !nativeDetection.healthy && nativeDetection.reason
+          ? { notice: nativeDetection.reason }
+          : {}),
       });
     } else if (target === 'codex') {
-      const codexDir = join(aHome, '.codex');
-      const tomlPath = join(codexDir, 'config.toml');
-      const hooksJsonPath = join(codexDir, 'hooks.json');
-      const detected = existsSync(codexDir);
+      const tomlPath = adapter.mcpConfigPath(aHome);
+      const hooksJsonPath = adapter.hooksConfigPath(aHome)!;
+      const detected = adapter.isDetected(aHome);
+      if (nativeDetection.healthy) {
+        agents.push({
+          target,
+          detected,
+          mcpConfigPath: tomlPath,
+          hooksConfigPath: hooksJsonPath,
+          action: 'skipped',
+          installChannel: 'native_plugin',
+          nativePluginHealthy: true,
+          notice:
+            'Managed by healthy native Codex plugin; skipping direct config writes. Run `/hooks` once inside Codex CLI to approve local hook execution.',
+        });
+        continue;
+      }
       if (options.onlyDetected && !detected) {
         agents.push({
           target,
@@ -373,6 +411,8 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
           mcpConfigPath: tomlPath,
           hooksConfigPath: hooksJsonPath,
           action: 'skipped',
+          installChannel: nativeDetection.installed ? 'native_plugin' : 'none',
+          nativePluginHealthy: false,
         });
         continue;
       }
@@ -387,15 +427,18 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
           : {};
       const nextHooks = mergeEventHookGroups(prevHooks, {
         SessionStart: {
-          matcher: 'startup|resume|clear',
+          matcher: 'startup|resume|clear|compact',
           command: buildHookCommand(nodeExec, hookScriptPath, 'SessionStart', navHome),
         },
         UserPromptSubmit: {
           command: buildHookCommand(nodeExec, hookScriptPath, 'UserPromptSubmit', navHome),
         },
         PostToolUse: {
-          matcher: 'Bash|Edit|Write|apply_patch|exec_command|Read|Grep|Glob|LS',
+          matcher: 'Bash|Edit|Write|apply_patch|exec_command|Read|Grep|Glob|LS|mcp__context-mode__ctx_execute',
           command: buildHookCommand(nodeExec, hookScriptPath, 'PostToolUse', navHome),
+        },
+        PreCompact: {
+          command: buildHookCommand(nodeExec, hookScriptPath, 'PreCompact', navHome),
         },
         Stop: {
           command: buildHookCommand(nodeExec, hookScriptPath, 'Stop', navHome),
@@ -417,14 +460,98 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
         mcpConfigPath: tomlPath,
         hooksConfigPath: hooksJsonPath,
         action: changed ? (dryRun ? 'would-configure' : 'configured') : 'unchanged',
+        installChannel: nativeDetection.installed ? 'both' : 'direct_config',
+        nativePluginHealthy: nativeDetection.healthy,
         notice: 'Run `/hooks` once inside interactive Codex CLI to approve local hook execution.',
       });
+    } else if (target === 'gemini-cli') {
+      const settingsPath = adapter.mcpConfigPath(aHome);
+      const detected = adapter.isDetected(aHome);
+      if (nativeDetection.healthy) {
+        agents.push({
+          target,
+          detected,
+          mcpConfigPath: settingsPath,
+          hooksConfigPath: settingsPath,
+          action: 'skipped',
+          installChannel: 'native_plugin',
+          nativePluginHealthy: true,
+          notice: 'Managed by healthy native Gemini CLI extension; skipping direct config writes.',
+        });
+        continue;
+      }
+      if (options.onlyDetected && !detected) {
+        agents.push({
+          target,
+          detected,
+          mcpConfigPath: settingsPath,
+          hooksConfigPath: settingsPath,
+          action: 'skipped',
+          installChannel: nativeDetection.installed ? 'native_plugin' : 'none',
+          nativePluginHealthy: false,
+        });
+        continue;
+      }
+
+      const prevDoc = readJsonObject(settingsPath);
+      const prevServers =
+        prevDoc.mcpServers && typeof prevDoc.mcpServers === 'object' && !Array.isArray(prevDoc.mcpServers)
+          ? (prevDoc.mcpServers as Record<string, unknown>)
+          : {};
+      const prevHooks =
+        prevDoc.hooks && typeof prevDoc.hooks === 'object' && !Array.isArray(prevDoc.hooks)
+          ? (prevDoc.hooks as Record<string, unknown>)
+          : {};
+      const nextHooks = mergeEventHookGroups(prevHooks, {
+        SessionStart: {
+          command: buildHookCommand(nodeExec, hookScriptPath, 'SessionStart', navHome),
+        },
+        BeforeAgent: {
+          command: buildHookCommand(nodeExec, hookScriptPath, 'BeforeAgent', navHome),
+        },
+        AfterTool: {
+          matcher:
+            'run_shell_command|write_file|replace|read_file|grep_search|glob|mcp_context-mode_ctx_execute|mcp__context-mode__ctx_execute',
+          command: buildHookCommand(nodeExec, hookScriptPath, 'AfterTool', navHome),
+        },
+        PreCompress: {
+          command: buildHookCommand(nodeExec, hookScriptPath, 'PreCompress', navHome),
+        },
+        AfterAgent: {
+          command: buildHookCommand(nodeExec, hookScriptPath, 'AfterAgent', navHome),
+        },
+      });
+      const nextText = `${JSON.stringify(
+        {
+          ...prevDoc,
+          mcpServers: {
+            ...prevServers,
+            navmark: buildMcpServerRecord(nodeExec, cliEntryPath, navHome),
+          },
+          hooks: nextHooks,
+        },
+        null,
+        2,
+      )}\n`;
+      const changed = (existsSync(settingsPath) ? readFileSync(settingsPath, 'utf8') : null) !== nextText;
+      if (!dryRun && changed) {
+        writeFileAtomic(settingsPath, nextText, 0o600);
+      }
+      agents.push({
+        target,
+        detected,
+        mcpConfigPath: settingsPath,
+        hooksConfigPath: settingsPath,
+        action: changed ? (dryRun ? 'would-configure' : 'configured') : 'unchanged',
+        installChannel: nativeDetection.installed ? 'both' : 'direct_config',
+        nativePluginHealthy: nativeDetection.healthy,
+        ...(nativeDetection.installed && !nativeDetection.healthy && nativeDetection.reason
+          ? { notice: nativeDetection.reason }
+          : {}),
+      });
     } else if (target === 'cursor' || target === 'windsurf') {
-      const mcpPath =
-        target === 'cursor'
-          ? join(aHome, '.cursor', 'mcp.json')
-          : join(aHome, '.codeium', 'windsurf', 'mcp_config.json');
-      const detected = existsSync(dirname(mcpPath));
+      const mcpPath = adapter.mcpConfigPath(aHome);
+      const detected = adapter.isDetected(aHome);
       if (options.onlyDetected && !detected) {
         agents.push({
           target,
@@ -432,6 +559,8 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
           mcpConfigPath: mcpPath,
           hooksConfigPath: null,
           action: 'skipped',
+          installChannel: 'none',
+          nativePluginHealthy: false,
         });
         continue;
       }
@@ -462,6 +591,8 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
         mcpConfigPath: mcpPath,
         hooksConfigPath: null,
         action: changed ? (dryRun ? 'would-configure' : 'configured') : 'unchanged',
+        installChannel: 'direct_config',
+        nativePluginHealthy: false,
       });
     }
   }
@@ -594,6 +725,37 @@ export function disconnectAgentHooks(
         detected: existsSync(join(aHome, '.codex')),
         mcpConfigPath: tomlPath,
         hooksConfigPath: hooksJsonPath,
+        action: changed ? (dryRun ? 'would-remove' : 'removed') : 'unchanged',
+      });
+    } else if (target === 'gemini-cli') {
+      const settingsPath = join(aHome, '.gemini', 'settings.json');
+      let changed = false;
+      if (existsSync(settingsPath)) {
+        const doc = readJsonObject(settingsPath);
+        const nextDoc: Record<string, unknown> = { ...doc };
+        if (doc.hooks && typeof doc.hooks === 'object' && !Array.isArray(doc.hooks)) {
+          const stripped = stripEventHookGroups(doc.hooks as Record<string, unknown>);
+          if (Object.keys(stripped).length > 0) nextDoc.hooks = stripped;
+          else delete nextDoc.hooks;
+        }
+        if (doc.mcpServers && typeof doc.mcpServers === 'object' && !Array.isArray(doc.mcpServers)) {
+          const servers = { ...(doc.mcpServers as Record<string, unknown>) };
+          if ('navmark' in servers) {
+            delete servers.navmark;
+            nextDoc.mcpServers = servers;
+          }
+        }
+        const nextText = `${JSON.stringify(nextDoc, null, 2)}\n`;
+        if (readFileSync(settingsPath, 'utf8') !== nextText) {
+          changed = true;
+          if (!dryRun) writeFileAtomic(settingsPath, nextText, 0o600);
+        }
+      }
+      agents.push({
+        target,
+        detected: existsSync(join(aHome, '.gemini')),
+        mcpConfigPath: settingsPath,
+        hooksConfigPath: settingsPath,
         action: changed ? (dryRun ? 'would-remove' : 'removed') : 'unchanged',
       });
     } else if (target === 'cursor' || target === 'windsurf') {

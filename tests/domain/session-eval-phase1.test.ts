@@ -169,10 +169,11 @@ describe('Phase 1: Schema v2 Migration, Zero-LLM L0 Probes, Harvest Staging & Tr
 
       const upgraded = openDb(v1Path, { driver });
       try {
-        expect(readMeta(upgraded, 'schema_version')).toBe('2');
+        expect(readMeta(upgraded, 'schema_version')).toBe(String(SCHEMA_VERSION));
         expect(tableExists(upgraded, 'session_eval')).toBe(true);
         expect(tableExists(upgraded, 'session_eval_review')).toBe(true);
         expect(tableExists(upgraded, 'session_memory_eval')).toBe(true);
+        expect(tableExists(upgraded, 'metric_event')).toBe(true);
         const preservedQuery = upgraded
           .prepare<{ query: string; session_id: string | null }>('SELECT query, session_id FROM knowledge_query')
           .get();
@@ -183,11 +184,11 @@ describe('Phase 1: Schema v2 Migration, Zero-LLM L0 Probes, Harvest Staging & Tr
         upgraded.close();
       }
 
-      // 3. Re-opening v2 DB & re-running migrate() is 100% idempotent
+      // 3. Re-opening latest DB & re-running migrate() is 100% idempotent
       const reopened = openDb(v1Path, { driver });
       try {
         migrate(reopened);
-        expect(readMeta(reopened, 'schema_version')).toBe('2');
+        expect(readMeta(reopened, 'schema_version')).toBe(String(SCHEMA_VERSION));
         expect(reopened.pragma('foreign_key_check')).toEqual([]);
       } finally {
         reopened.close();

@@ -182,6 +182,7 @@ export function createSessionRoutes(db: Db): Hono {
       inboxEventId: typeof body.inboxEventId === 'string' ? body.inboxEventId : null,
       projectKey: typeof body.projectKey === 'string' ? body.projectKey : null,
       cwd: typeof body.cwd === 'string' ? body.cwd : null,
+      baseBranch: typeof body.baseBranch === 'string' && body.baseBranch.trim() ? body.baseBranch.trim() : null,
       title: typeof body.title === 'string' ? body.title : null,
       prompt: typeof body.prompt === 'string' ? body.prompt : null,
       useWorktree,

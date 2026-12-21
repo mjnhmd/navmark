@@ -233,7 +233,10 @@ export function stripPromptControlChars(text: string): string {
   if (!text) return '';
   return text
     .replace(PROMPT_INVISIBLE_CONTROL_RE, '')
-    .replace(/<\/(untrusted-source|navmark-rules|ppm-rules|agent_memory)\s*>/gi, '&lt;/$1&gt;');
+    .replace(
+      /<\/(untrusted-source|navmark-rules|ppm-rules|agent_memory|navmark_compaction_state|navmark_session_recall)\s*>/gi,
+      '&lt;/$1&gt;',
+    );
 }
 
 /** Wrap untrusted external content inside `<untrusted-source>` boundaries. */

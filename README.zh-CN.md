@@ -5,9 +5,9 @@
 
 **[English](./README.md) | [简体中文](./README.zh-CN.md)**
 
-**NavMark** 是面向 AI 编程智能体（**Claude Code**、**Codex CLI**、**Cursor**、**Windsurf**）的**本地优先（Local-First）多仓库工程记忆、防伪验证台账与跨会话交接底座**。
+**NavMark** 是面向 AI 编程智能体（**Claude Code**、**Codex CLI**、**Gemini CLI**、**Cursor**、**Windsurf**）的**本地优先（Local-First）多仓库工程记忆、防伪验证台账与跨会话交接底座**。
 
-告别把静态文档塞进 `CLAUDE.md` / `AGENTS.md` 后迅速过期腐烂、每轮对话白烧上下文 Token 的做法——NavMark 通过 **`<50ms` 原生生命周期 Hooks** 与 **6 工具极简 Stdio MCP 服务**，配合本地 SQLite 台账与 **Web Workbench 2.0 工作台**（`http://127.0.0.1:4790`），让智能体拥有可验证的工程连续性。
+告别把静态文档塞进 `CLAUDE.md` / `AGENTS.md` 后迅速过期腐烂、每轮对话白烧上下文 Token 的做法——NavMark 通过 **`<50ms` 原生生命周期 Hooks**（含零 SQLite 的 PreCompact / Recall 压缩续接闭环）与 **6 工具极简 Stdio MCP 服务**，配合本地 SQLite FTS5 双索引台账与 **Web Workbench 2.0 工作台**（`http://127.0.0.1:4790`），让智能体拥有可验证的工程连续性。NavMark **零 `PreToolUse` Hook**，与 `context-mode` 原生干净共存。
 
 ![NavMark 3D 太阳系多仓项目星图（暗色石墨 CAD）](https://raw.githubusercontent.com/mjnhmd/navmark/main/docs/screenshots/solar-atlas-dark.png)
 
@@ -45,27 +45,56 @@
 
 ---
 
-## 60 秒极速上手（首日即刻见效 · 无需配置大模型 Key）
+## 30 秒极速体验（首日即刻见效 · 无需配置大模型 Key）
 
 环境要求：**Node.js `>= 22.13.0`**（优先使用高性能 `better-sqlite3` 预编译二进制；若当前平台无预编译包则自动无缝回退至 Node 内置 `node:sqlite`，彻底告别 `node-gyp` 安装报错）。
 
 ```bash
 # 1. 一键冷启动扫描代码目录（<10 秒完成，零 LLM 调用）：
-#    - 扫描本地 Git 仓库与跨仓库依赖拓扑
-#    - 自动生成确定性项目知识主题大纲与 <10ms Hook 极速缓存
-#    - 索引本机已有的 ~/.claude 与 ~/.codex 会话历史（SQLite FTS5）
+#    - 扫描本地 Git 仓库、跨仓依赖拓扑与 FTS5 双索引（Porter + Trigram）
+#    - 索引本机已有的 ~/.claude 与 ~/.codex 会话历史
 #    - 自动挂载原生 MCP + <50ms 生命周期 Hooks 并启动 Web 工作台
 npx navmark init ~/code
 
-# 2. 在终端查看当前项目的上下文简报、在途事项与命中经验规则
+# 2. 查看本机验证防伪、检索命中率、压缩续接与双账本 Token 统计
+npx navmark stats
+
+# 3. 在终端查看当前项目的上下文简报、在途事项与命中经验规则
 npx navmark context
 
-# 3. 创建研发事项、探测可信测试命令、执行宿主防伪验证并交接进度
+# 4. 创建研发事项、探测可信测试命令、执行宿主防伪验证并交接进度
 npx navmark item create --kind bug --title "修复并发刷新 Token 竞态问题" --project github.com/acme/api
 npx navmark project commands probe github.com/acme/api --apply
 npx navmark verify BUG-001
 npx navmark handoff BUG-001 --progress "已隔离刷新互斥锁并通过单测证明" --next "补充边界集成测试"
 ```
+
+### 原生插件一键安装（零 `node_modules` 预打包）
+
+NavMark 提供预构建的自包含多宿主原生插件清单（零 `CLAUDE.md` / `GEMINI.md` / `AGENTS.md` 提示词污染，零 `PreToolUse` Hook）：
+
+- **Claude Code**：`/plugin marketplace add mjnhmd/navmark` -> `/plugin install navmark@navmark-marketplace`
+- **Gemini CLI**：`gemini extensions install https://github.com/mjnhmd/navmark`
+- **Codex CLI**：通过 `.codex-plugin/plugin.json` 安装，或运行 `npx navmark connect --agents codex`
+- **直接配置（全部 5 个宿主）**：`npx navmark connect --agents claude-code,codex,gemini-cli,cursor,windsurf`
+
+---
+
+## 可复现离线基准测试（Benchmarks）
+
+以下全部数据均在无 API Key、零网络外发环境下通过 [`bench/run.mjs`](./bench/run.mjs) 本地实测获得（复现命令：`npm run build && node bench/run.mjs`，详见 [`bench/README.md`](./bench/README.md)）：
+
+| 基准项 | 评测指标 | 实测结果（`better-sqlite3`，Node 22） |
+| --- | --- | --- |
+| **B1 · Hook 热路径延迟** | 6 类生命周期事件中位数（单事件最大中位数） | **41.0 ms**（最大 **42.1 ms**，严格 `<50ms`，零 SQLite） |
+| **B2 · 多语言 FTS5 检索（24 题）** | Recall@5 · MRR（旧版 `unicode61+AND` vs NavMark `Porter+Trigram+RRF+Fuzzy`） | **20.8% / 0.208** -> **83.3% / 0.813**（Recall@5 提升 **4.0x**） |
+| **B2 · 5 万分片高频词压测** | 高频词（`error` / `const` / `function` / `return`）中位数 / P95 | **54.0 ms** / **63.0 ms** |
+| **B3 · 40 步调试会话压缩续接** | 原始工具负载 -> `<navmark_compaction_state>` 字节数（关键事实留存率） | **56,433 B -> 628 B**（压缩 **98.9%**，关键事实留存 **100%**） |
+| **B4 · 防伪验证守卫** | 测试通过后修改 1 字节 -> `passed -> stale` 自动拦截率 | **5/5（100%）** 自动降级并记账 |
+
+---
+
+## Web Workbench 2.0 亮点
 
 浏览器打开 **`http://127.0.0.1:4790`** 即可使用 **Web Workbench 2.0**：
 - **CAD 产线总览（Pipeline Overview）**：五大支柱拓扑电路图（`信号总线 -> 认知分诊路由 -> 5 阶段产线主干与 Worktree 算力机架 -> 0ms 可撤销归档 -> Wiki 知识血缘`）与脉冲动画。
@@ -79,7 +108,7 @@ npx navmark handoff BUG-001 --progress "已隔离刷新互斥锁并通过单测�
 ## 核心架构
 
 ```text
-  Claude Code / Codex / Cursor / Windsurf
+  Claude Code / Codex / Gemini CLI / Cursor / Windsurf
      │                                 │
      │ 1. <50ms 极速 Hook              │ 2. Stdio MCP (navmark mcp)
      ▼                                 ▼
@@ -113,7 +142,9 @@ npx navmark handoff BUG-001 --progress "已隔离刷新互斥锁并通过单测�
 | `navmark init [dir]` | `<10s` 四步零大模型冷启动（支持 `--no-connect`、`--no-serve`、`--no-open`、`--locale en\|zh-CN`） |
 | `navmark serve` | 启动本地 HTTP API 与 Web Workbench 2.0 服务（默认 `127.0.0.1:4790`） |
 | `navmark mcp` | 启动 JSON-RPC 2.0 Stdio MCP 服务（同时兼容 NDJSON 与 `Content-Length` 帧协议） |
-| `navmark connect` | 配置原生 MCP 与 `<50ms` 生命周期 Hooks（`--agents`、`--git`、`--strict`、`--uninstall`、`--doctor`） |
+| `navmark connect` | 为 Claude Code、Codex、Gemini CLI、Cursor、Windsurf 配置原生 MCP 与 `<50ms` 生命周期 Hooks（`--agents`、`--git`、`--strict`、`--uninstall`、`--doctor`） |
+| `navmark hook <Event>` | 面向 stdin JSON 执行 fail-open 生命周期 Hook 事件（供 Codex/Gemini 等宿主调用） |
+| `navmark stats` | 输出本机防伪验证、FTS5 检索命中率、会话压缩续接、规则胜率与双 Token 账本统计（`--days`、`--project`、`--json`） |
 | `navmark context [project]` | 输出精简项目上下文、在途事项、近期提交与窄线索经验规则 |
 | `navmark resume [item-id]` | 输出跨会话续接简报与工作区代码漂移检测结果 |
 | `navmark item <subcommand>` | 研发事项管理：`list`、`show`、`create`、`update`、`brief`、`copy` |
@@ -156,6 +187,18 @@ navmark plugins check ~/navmark-plugins/acme-linear
 - **零 Shell 注入可信验证**：`navmark verify` 与 `navmark_verify_run` 仅通过 `execFile`（`shell: false`）执行项目白名单 `TrustedCommandSpec`，杜绝任意命令注入或伪造 `host_attested` 证明。
 - **双通道敏感凭据脱敏**：Pass-1 在 Hook 落盘至 `~/.navmark/spool/` 之前即剥离私钥、Bearer/API Token、AWS/GitHub 密钥与高熵机密；Pass-2 在外发模型请求与工单评论前二次清洗。
 - **零仓库入侵**：所有运行态文件均位于 `NAVMARK_HOME`（默认 `~/.navmark`），除非显式执行 `navmark connect --git`，否则绝不修改被管代码仓库中的任何文件。
+
+### 可验证的网络外发白名单声明（CI AST 静态强制守护）
+
+NavMark 测试套件（[`tests/security/privacyNetworkGuard.test.ts`](./tests/security/privacyNetworkGuard.test.ts)）会在 CI 中将 `src/` 下全部 `.ts` 源码解析为 AST，并对以下 5 个网络相关模块执行**双向精确匹配**——任何未经登记的 `fetch`、`http`、`net` 或 `curl`/`git fetch` 调用都会直接阻断 CI：
+
+| 源码文件 | 用途 | 默认状态 |
+| --- | --- | --- |
+| `src/server/serve.ts` | 本地 Hono HTTP 服务（`@hono/node-server`），默认仅绑定 `127.0.0.1:4790` | 仅本地回环 |
+| `src/cli/commands/init.ts` | `navmark init` 启动阶段探测本地 `http://127.0.0.1:4790/api/health` 就绪状态 | 仅本地回环 |
+| `src/domain/aiProvider.ts` | 调用用户主动配置的 OpenAI 兼容 Brain AI 接口 | 默认关闭（`ai.mode = "disabled"`） |
+| `src/indexer/summarize.ts` | 调用用户主动配置的 LLM 接口生成可选文档摘要 | 默认关闭（`ai.mode = "disabled"`） |
+| `src/plugins/builtins/githubIssuesAdapter.ts` | 可选 GitHub Issues/PRs 工单同步与轮询适配器（访问 `api.github.com`） | 默认不启用；注：若配置了 `poll_repos` 或 `NAVMARK_GITHUB_REPOS` 且未提供 Token，将匿名轮询公开 `api.github.com` 接口 |
 
 ---
 

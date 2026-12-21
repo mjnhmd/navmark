@@ -99,6 +99,91 @@ export function tokenizeSearchText(text: string): string[] {
   return [...new Set(tokenizeForIndex(text))];
 }
 
+const SYMBOL_TOKEN_MAPPINGS: ReadonlyArray<{ pattern: RegExp; tag: string }> = [
+  { pattern: /(?<![A-Za-z0-9_])c#(?![A-Za-z_+#])/gi, tag: 'symcsharp' },
+  { pattern: /(?<![A-Za-z0-9_])c\+\+(?![A-Za-z_+#])/gi, tag: 'symcpp' },
+  { pattern: /(?<![A-Za-z0-9_])f#(?![A-Za-z_+#])/gi, tag: 'symfsharp' },
+  { pattern: /(?<![A-Za-z0-9_])g\+\+(?![A-Za-z_+#])/gi, tag: 'symgpp' },
+  { pattern: /(?<![A-Za-z0-9_])\.net(?![A-Za-z0-9_])/gi, tag: 'symdotnet' },
+];
+
+/**
+ * Additive History FTS5 tokenizer (preserves short tokens, symbols, numbers, camelCase, and CJK):
+ * - Preserves single-char identifiers (e.g. `R`), symbol tokens (`C#`, `C++`, `F#`, `.NET`),
+ *   `>= 2`-digit numbers (`42`, `404`), raw un-split identifiers (`retryQueue`, `TS2322`),
+ *   and continuous CJK without CJK stopword dropping (so `如何` stays searchable).
+ * - Additionally appends camelCase/snake_case splits and CJK bigrams for high recall.
+ */
+export function tokenizeHistoryForIndex(text: string): string[] {
+  if (!text) return [];
+  const tokens: string[] = [];
+
+  // 1. Canonical pure-alphanumeric tags for symbol-bearing tech tokens (`C#`, `C++`, `.NET`, etc.)
+  for (const { pattern, tag } of SYMBOL_TOKEN_MAPPINGS) {
+    const matches = text.match(pattern);
+    if (matches) {
+      for (let i = 0; i < matches.length; i += 1) {
+        tokens.push(tag);
+      }
+    }
+  }
+
+  // 2. Standalone single-char ASCII identifiers (e.g. `R`, `C`, including CJK-adjacent `用R做分析`)
+  const singleCharRe = /(?<![A-Za-z0-9_])([A-Za-z])(?![A-Za-z0-9_+#])/g;
+  for (const m of text.matchAll(singleCharRe)) {
+    if (m[1]) tokens.push(m[1].toLowerCase());
+  }
+
+  // 3. Raw identifiers (preserving un-split camelCase/alphanumeric like `retryQueue`, `TS2322`)
+  for (const rawWord of text.match(/[A-Za-z][A-Za-z0-9_]*/g) ?? []) {
+    const lower = rawWord.toLowerCase();
+    if (lower.length >= 2) {
+      tokens.push(lower);
+    }
+    const compact = lower.replace(/_+/g, '');
+    if (compact !== lower && compact.length >= 2) {
+      tokens.push(compact);
+    }
+  }
+
+  // 4. Expanded camelCase / snake_case parts
+  const expanded = text
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Za-z])(\d)/g, '$1 $2')
+    .replace(/(\d)([A-Za-z])/g, '$1 $2')
+    .replace(/_/g, ' ');
+  for (const part of expanded.match(/[A-Za-z][A-Za-z0-9]*/g) ?? []) {
+    const lower = part.toLowerCase();
+    if (lower.length >= 2) tokens.push(lower);
+  }
+
+  // 5. Numbers with >= 2 digits (`42`, `404`, `2322`)
+  for (const num of text.match(/\b\d{2,}\b/g) ?? []) {
+    tokens.push(num);
+  }
+
+  // 6. CJK segments (NO CJK stopword dropping — preserves `如何` etc. + emits bigrams)
+  for (const segment of text.match(/[\u4e00-\u9fff]+/g) ?? []) {
+    if (segment.length === 1) {
+      tokens.push(segment);
+      continue;
+    }
+    if (segment.length <= 6) {
+      tokens.push(segment);
+    }
+    for (let i = 0; i + 2 <= segment.length; i += 1) {
+      tokens.push(segment.slice(i, i + 2));
+    }
+  }
+
+  return tokens;
+}
+
+/** Query-time deduplicated history tokenizer. */
+export function tokenizeHistoryQuery(query: string): string[] {
+  return [...new Set(tokenizeHistoryForIndex(query))].slice(0, 40);
+}
+
 /** Split markdown document by `#` headings; oversize sections split along paragraph boundaries. */
 export function splitDocChunks(
   body: string,

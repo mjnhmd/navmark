@@ -22,10 +22,58 @@ export {
   drainSpoolEvents,
   spoolEventsDir,
   startSpoolDrainWorker,
+  syncSessionBindingProjection,
   type DrainSpoolOptions,
   type DrainSpoolResult,
   type SpoolDrainWorkerHandle,
 } from './spoolDrainer.js';
+
+export {
+  archiveHookErrorLogs,
+  hookErrorLogPath,
+  logHookError,
+  summarizeHookErrors,
+  type HookErrorLogEntry,
+  type HookErrorSummary,
+} from './hookErrorLog.js';
+
+export {
+  appendHotSessionEvent,
+  buildPostCompactionRecall,
+  canonicalizeCommand,
+  computeCommandErrorKey,
+  computeEditErrorKey,
+  foldHotSessionState,
+  needsHotStateFoldForPrompt,
+  readSessionBindingProjection,
+  renderCompactionStateBlock,
+  saveHotSessionCursor,
+  sessionHotStateBaseDir,
+  sessionHotStateDir,
+  writeSessionBindingProjection,
+  type FastProjectActiveItemSummary,
+  type HotSessionEventKind,
+  type HotSessionEventV1,
+  type HotSessionSnapshotV1,
+  type SessionBindingProjectionV1,
+  type SessionCompactCursorV1,
+} from './sessionHotState.js';
+
+export {
+  AGENT_ADAPTER_IDS,
+  AGENT_ADAPTER_REGISTRY,
+  CLAUDE_HOOK_EVENTS,
+  CODEX_HOOK_EVENTS,
+  GEMINI_HOOK_EVENTS,
+  isAgentAdapterId,
+  parseRequestedAgents,
+  SUPPORTED_AGENTS,
+  type AgentAdapterId,
+  type AgentAdapterSpec,
+  type InstallChannel,
+  type NativePluginDetection,
+  type SupportedAgent,
+} from './agentAdapters.js';
 
 export {
   CONNECTABLE_AGENTS,

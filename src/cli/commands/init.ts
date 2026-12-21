@@ -27,6 +27,7 @@ import {
 import {
   CONNECTABLE_AGENTS,
   connectAgentHooks,
+  parseRequestedAgents,
   type ConnectableAgent,
 } from '../../hooks/index.js';
 import { syncDeterministicWorkstreams } from '../../domain/boardIntelligence.js';
@@ -93,8 +94,8 @@ export async function runInitCommand(parsed: ParsedArgs, io: CliIo): Promise<num
   const locale = rawLocale ? normalizeLocale(rawLocale) : detectSystemLocale();
   const port = getNumberFlag(parsed, 'port', DEFAULT_PORT) ?? DEFAULT_PORT;
 
-  const requestedAgents = getListFlag(parsed, 'agents', 'agent').filter((a): a is SupportedAgent =>
-    (SUPPORTED_AGENTS as readonly string[]).includes(a),
+  const requestedAgents: SupportedAgent[] = parseRequestedAgents(
+    getListFlag(parsed, 'agents', 'agent'),
   );
   const detectedTargets = agentTargets(
     agentHome(),

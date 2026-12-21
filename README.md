@@ -5,9 +5,9 @@
 
 **[English](./README.md) | [简体中文](./README.zh-CN.md)**
 
-**NavMark** is a **local-first multi-repository engineering memory, anti-hallucination verification ledger, and session handoff plane** for AI coding agents (**Claude Code**, **Codex CLI**, **Cursor**, **Windsurf**).
+**NavMark** is a **local-first multi-repository engineering memory, anti-hallucination verification ledger, and session handoff plane** for AI coding agents (**Claude Code**, **Codex CLI**, **Gemini CLI**, **Cursor**, **Windsurf**).
 
-Instead of bloating `CLAUDE.md` or `AGENTS.md` with static prose that drifts out of date within days, NavMark pairs **`<50ms` passive lifecycle hooks** and a **6-tool token-budgeted stdio MCP server** with a local SQLite ledger and **Web Workbench 2.0** (`http://127.0.0.1:4790`).
+Instead of bloating `CLAUDE.md` or `AGENTS.md` with static prose that drifts out of date within days, NavMark pairs **`<50ms` passive lifecycle hooks** (with zero-SQLite PreCompact/Recall continuity) and a **6-tool token-budgeted stdio MCP server** with a local SQLite FTS5 dual-index ledger and **Web Workbench 2.0** (`http://127.0.0.1:4790`). NavMark uses **zero `PreToolUse` hooks** and coexists cleanly with `context-mode`.
 
 ![NavMark 3D Solar System Multi-Repo Atlas (Dark CAD)](https://raw.githubusercontent.com/mjnhmd/navmark/main/docs/screenshots/solar-atlas-dark.png)
 
@@ -45,27 +45,56 @@ Skip manual config forms — copy one host-adaptive setup prompt for Claude Code
 
 ---
 
-## 60-Second Quickstart (Immediate Day-1 Value, Zero API Key Required)
+## Try It in 30 Seconds (Zero API Key Required)
 
 Requires **Node.js `>= 22.13.0`** (uses fast native `better-sqlite3` when prebuilds are available, and seamlessly falls back to Node's built-in `node:sqlite` with zero `node-gyp` compiler failures on macOS, Linux, and Windows).
 
 ```bash
 # 1. Cold-start scan your code directory (<10s, zero LLM calls required):
-#    - Indexes local Git repos & cross-repo dependency edges
-#    - Synthesizes deterministic knowledge topic outlines
-#    - Indexes recent ~/.claude & ~/.codex session transcripts into FTS5
+#    - Indexes local Git repos, cross-repo dependency edges & FTS5 dual index (Porter + Trigram)
+#    - Indexes recent ~/.claude & ~/.codex session transcripts
 #    - Wires native MCP + <50ms lifecycle hooks & launches Web Workbench 2.0
 npx navmark init ~/code
 
-# 2. Query project context, active items, and experience rules from your terminal
+# 2. Inspect local verification guard, search hit-rate, compaction & token stats
+npx navmark stats
+
+# 3. Query project context, active items, and narrow-cue rules from your terminal
 npx navmark context
 
-# 3. Create or claim an engineering item, run host-attested verification, and hand off
+# 4. Create an item, probe trusted repo commands, run host_attested verification & hand off
 npx navmark item create --kind bug --title "Fix stale token refresh race" --project github.com/acme/api
 npx navmark project commands probe github.com/acme/api --apply
 npx navmark verify BUG-001
 npx navmark handoff BUG-001 --progress "Isolated refresh mutex; unit suite attested" --next "Add integration test"
 ```
+
+### Native Plugin Installation (Zero `node_modules` Required)
+
+NavMark ships pre-built, self-contained native plugin manifests (zero `CLAUDE.md` / `GEMINI.md` / `AGENTS.md` prompt injection, zero `PreToolUse` hooks):
+
+- **Claude Code**: `/plugin marketplace add mjnhmd/navmark` -> `/plugin install navmark@navmark-marketplace`
+- **Gemini CLI**: `gemini extensions install https://github.com/mjnhmd/navmark`
+- **Codex CLI**: Install from `.codex-plugin/plugin.json` or run `npx navmark connect --agents codex`
+- **Direct config (all 5 hosts)**: `npx navmark connect --agents claude-code,codex,gemini-cli,cursor,windsurf`
+
+---
+
+## Reproducible Offline Benchmarks
+
+All metrics below are measured locally with zero API keys and zero network calls via [`bench/run.mjs`](./bench/run.mjs) (`npm run build && node bench/run.mjs`; see [`bench/README.md`](./bench/README.md)):
+
+| Benchmark | Metric | Measured Result (`better-sqlite3`, Node 22) |
+| --- | --- | --- |
+| **B1 · Hook Hot-Path** | 6 lifecycle events median (max event median) | **41.0 ms** (max **42.1 ms**, strictly `<50ms`, zero SQLite) |
+| **B2 · Multilingual FTS5 (24 queries)** | Recall@5 · MRR (Legacy `unicode61+AND` vs NavMark `Porter+Trigram+RRF+Fuzzy`) | **20.8% / 0.208** -> **83.3% / 0.813** (`4.0x` Recall@5 uplift) |
+| **B2 · 50k-Chunk Stress Test** | High-frequency terms (`error`, `const`, `function`, `return`) median / P95 | **54.0 ms** / **63.0 ms** |
+| **B3 · 40-Step Session Compaction** | Raw tool transcript -> `<navmark_compaction_state>` bytes (fact retention) | **56,433 B -> 628 B** (**98.9%** reduction, **100%** critical facts retained) |
+| **B4 · Anti-Hallucination Guard** | Post-pass 1-byte workspace edit -> `passed -> stale` interception | **5/5 (100%)** stale interceptions recorded |
+
+---
+
+## Web Workbench 2.0 Highlights
 
 Open **`http://127.0.0.1:4790`** to explore **Web Workbench 2.0**:
 - **CAD Pipeline Overview**: 5-pillar interactive topology circuit (`Signal Bus -> Cognitive Triage -> 5-Stage Spine & Worktree Rack -> 0ms Undo Archive -> Wiki Asset Lineage`).
@@ -79,7 +108,7 @@ Open **`http://127.0.0.1:4790`** to explore **Web Workbench 2.0**:
 ## Architecture Overview
 
 ```text
-  Claude Code / Codex / Cursor / Windsurf
+  Claude Code / Codex / Gemini CLI / Cursor / Windsurf
      │                                 │
      │ 1. <50ms Hook (dist/hook-entry) │ 2. Stdio MCP (navmark mcp)
      ▼                                 ▼
@@ -113,7 +142,9 @@ Open **`http://127.0.0.1:4790`** to explore **Web Workbench 2.0**:
 | `navmark init [dir]` | `<10s` 4-step Zero-LLM cold-start (`--no-connect`, `--no-serve`, `--no-open`, `--locale en\|zh-CN`) |
 | `navmark serve` | Run the local HTTP API & Web Workbench 2.0 server on `127.0.0.1:4790` (`--port`, `--host`) |
 | `navmark mcp` | Start the JSON-RPC 2.0 stdio MCP server (NDJSON & `Content-Length` framing) |
-| `navmark connect` | Configure native MCP + `<50ms` lifecycle hooks (`--agents`, `--git`, `--strict`, `--uninstall`, `--doctor`) |
+| `navmark connect` | Configure native MCP + `<50ms` lifecycle hooks for Claude Code, Codex, Gemini CLI, Cursor, Windsurf (`--agents`, `--git`, `--strict`, `--uninstall`, `--doctor`) |
+| `navmark hook <Event>` | Run a fail-open lifecycle hook event against stdin JSON (used by Codex/Gemini/direct hook setups) |
+| `navmark stats` | Print local verification guard, FTS5 search hit-rate, compaction continuity, rule win-rate & dual token ledger stats (`--days`, `--project`, `--json`) |
 | `navmark context [project]` | Assemble compact project brief, active items, recent commits, and matched rules |
 | `navmark resume [item-id]` | Output structured session handoff summary + staleness check for resuming work |
 | `navmark item <subcommand>` | `list`, `show`, `create`, `update`, `brief`, `copy` |
@@ -211,6 +242,18 @@ Every plugin hook executes **outside** core SQLite write transactions inside `wi
 - **Zero-Shell Trusted Command Execution**: `navmark verify` and `navmark_verify_run` execute configured `TrustedCommandSpec` arrays via `execFile` (`shell: false`) — shell metacharacters or arbitrary agent command strings cannot mint `host_attested` proofs.
 - **Two-Pass Credential Redaction**: Pass-1 strips PEM keys, Bearer/API tokens, AWS keys, GitHub PATs, and high-entropy secrets inside `hook-entry` *before* bytes hit `~/.navmark/spool/`; Pass-2 scrubs outbound prompts and external tracker comment previews.
 - **Isolated Home & Zero Repo Pollution**: All state lives in `NAVMARK_HOME` (`~/.navmark` by default). NavMark never writes files inside your tracked Git repositories unless you explicitly opt into chained Git hooks (`navmark connect --git`).
+
+### Verifiable Outbound Network Disclosure (AST-Enforced)
+
+NavMark's CI test suite ([`tests/security/privacyNetworkGuard.test.ts`](./tests/security/privacyNetworkGuard.test.ts)) parses every `.ts` source file under `src/` into an AST and asserts **exact bidirectional equality** against the 5 network-capable files below — any unreviewed `fetch`, `http`, `net`, or `curl`/`git fetch` call fails CI:
+
+| Source File | Purpose | Default Status |
+| --- | --- | --- |
+| `src/server/serve.ts` | Local Hono HTTP server (`@hono/node-server`) bound strictly to `127.0.0.1:4790` | Local loopback only |
+| `src/cli/commands/init.ts` | Loopback `http://127.0.0.1:4790/api/health` readiness check during `navmark init` | Local loopback only |
+| `src/domain/aiProvider.ts` | Calls user-configured OpenAI-compatible Brain AI endpoint | Disabled by default (`ai.mode = "disabled"`) |
+| `src/indexer/summarize.ts` | Calls user-configured LLM endpoint for optional doc digest synthesis | Disabled by default (`ai.mode = "disabled"`) |
+| `src/plugins/builtins/githubIssuesAdapter.ts` | Optional GitHub Issues/PRs tracker & polling adapter against `api.github.com` | Opt-in only; note: if `poll_repos` or `NAVMARK_GITHUB_REPOS` is configured without a token, it polls public `api.github.com` endpoints anonymously |
 
 ---
 

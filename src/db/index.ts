@@ -8,6 +8,7 @@ import {
   type SqliteDriverKind,
 } from './driver.js';
 import {
+  HISTORY_MIGRATIONS,
   HISTORY_SCHEMA_SQL,
   HISTORY_SCHEMA_VERSION,
   MIGRATIONS,
@@ -16,6 +17,7 @@ import {
   type Migration,
 } from './schema.js';
 import { configuredDbPath, configuredHistoryDbPath } from '../domain/installation.js';
+import { tokenizeForIndex, tokenizeHistoryForIndex } from '../indexer/chunks.js';
 
 export type Db = SqliteDatabase;
 export type { SqliteDatabase, SqliteDriverKind, OpenSqliteOptions };
@@ -55,6 +57,7 @@ export function migrate(db: Db): void {
   if (fresh) {
     db.exec(SCHEMA_SQL);
     writeMeta(db, 'schema_version', String(SCHEMA_VERSION));
+    writeMeta(db, 'doc_fts_v4_backfilled', '1');
     writeMeta(db, 'schema_updated_at', new Date().toISOString());
     return;
   }
@@ -72,13 +75,83 @@ export function migrate(db: Db): void {
     const migration = pending[i]!;
     const isLastOfVersion = pending[i + 1]?.version !== migration.version;
     runMigration(db, migration, isLastOfVersion);
+    if (migration.version === 4) {
+      writeMeta(db, 'doc_fts_v4_backfilled', '0');
+    }
   }
   if (pending.length > 0) writeMeta(db, 'schema_updated_at', new Date().toISOString());
   if (current !== SCHEMA_VERSION) writeMeta(db, 'schema_version', String(SCHEMA_VERSION));
 
+  // Self-healing FTS v4 dual-index backfill (guarded so minimal v1 test fixtures upgrade cleanly)
+  if (
+    readMeta(db, 'doc_fts_v4_backfilled') !== '1' &&
+    tableExists(db, 'doc_chunk') &&
+    tableExists(db, 'source') &&
+    tableExists(db, 'doc_chunk_fts') &&
+    tableExists(db, 'doc_chunk_fts_trigram')
+  ) {
+    rebuildAllDocChunkFts(db);
+  }
+
   retrofitTuningNoteCategories(db);
   retrofitNegativeSampleSourceKinds(db);
   ensureNegativeSampleConsolidationTable(db);
+}
+
+/**
+ * Rebuild both `doc_chunk_fts` (Porter) and `doc_chunk_fts_trigram` (Trigram) from `doc_chunk`
+ * + `source` with explicit `rowid = doc_chunk.id`, then mark `doc_fts_v4_backfilled = '1'`.
+ */
+export function rebuildAllDocChunkFts(db: Db): number {
+  if (
+    !tableExists(db, 'doc_chunk') ||
+    !tableExists(db, 'source') ||
+    !tableExists(db, 'doc_chunk_fts')
+  ) {
+    return 0;
+  }
+  const hasTrigram = tableExists(db, 'doc_chunk_fts_trigram');
+  const rows = db
+    .prepare<{ id: number; path: string; heading: string; body: string }>(
+      `SELECT c.id, COALESCE(s.path, '') AS path, c.heading, c.body
+         FROM doc_chunk c
+         LEFT JOIN source s ON s.id = c.source_id
+        ORDER BY c.id ASC`,
+    )
+    .all();
+
+  withTx(db, () => {
+    db.prepare('DELETE FROM doc_chunk_fts').run();
+    if (hasTrigram) {
+      db.prepare('DELETE FROM doc_chunk_fts_trigram').run();
+    }
+    const insPorter = db.prepare(
+      `INSERT INTO doc_chunk_fts (rowid, chunk_id, path_tokens, heading_tokens, body_tokens)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+    const insTrigram = hasTrigram
+      ? db.prepare(
+          `INSERT INTO doc_chunk_fts_trigram (rowid, chunk_id, path, heading, body)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+      : null;
+
+    for (const row of rows) {
+      insPorter.run(
+        row.id,
+        row.id,
+        tokenizeForIndex(row.path).join(' '),
+        tokenizeForIndex(row.heading).join(' '),
+        tokenizeForIndex(row.body).join(' '),
+      );
+      if (insTrigram) {
+        insTrigram.run(row.id, row.id, row.path, row.heading, row.body);
+      }
+    }
+    writeMeta(db, 'doc_fts_v4_backfilled', '1');
+  });
+
+  return rows.length;
 }
 
 function ensureNegativeSampleConsolidationTable(db: Db): void {
@@ -184,19 +257,164 @@ function retrofitTuningNoteCategories(db: Db): void {
   }
 }
 
+function readHistoryMeta(db: Db, key: string): string | null {
+  const row = db.prepare<{ value: string }>('SELECT value FROM history_meta WHERE key = ?').get(key);
+  return row?.value ?? null;
+}
+
+function writeHistoryMeta(db: Db, key: string, value: string): void {
+  db.prepare(
+    'INSERT INTO history_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+  ).run(key, value);
+}
+
+/**
+ * Resumable 500-row batched backfill from `history_message JOIN history_session`
+ * populating both `history_message_fts` (Porter) and `history_message_fts_trigram` (Trigram)
+ * with explicit `rowid = history_message.id`.
+ */
+export function backfillHistoryFtsV2(historyDb: Db, batchSize = 500): number {
+  if (
+    !tableExists(historyDb, 'history_message') ||
+    !tableExists(historyDb, 'history_session') ||
+    !tableExists(historyDb, 'history_message_fts') ||
+    !tableExists(historyDb, 'history_message_fts_trigram')
+  ) {
+    return 0;
+  }
+  if (readHistoryMeta(historyDb, 'fts_v2_backfilled') === '1') {
+    return 0;
+  }
+
+  let lastMsgId = Number(readHistoryMeta(historyDb, 'fts_v2_last_msg_id') ?? 0);
+  if (!Number.isFinite(lastMsgId) || lastMsgId < 0) lastMsgId = 0;
+
+  let total = 0;
+  const selectBatch = historyDb.prepare<{
+    id: number;
+    harness: string;
+    session_id: string;
+    ordinal: number;
+    content_redacted: string;
+    command_text: string | null;
+    project_key: string;
+    title: string;
+  }>(
+    `SELECT m.id, m.harness, m.session_id, m.ordinal, m.content_redacted, m.command_text,
+            COALESCE(s.project_key, '') AS project_key,
+            COALESCE(s.title, '') AS title
+       FROM history_message m
+       JOIN history_session s ON s.harness = m.harness AND s.session_id = m.session_id
+      WHERE m.id > ?
+      ORDER BY m.id ASC
+      LIMIT ?`,
+  );
+
+  while (true) {
+    const batch = selectBatch.all(lastMsgId, batchSize);
+    if (batch.length === 0) {
+      writeHistoryMeta(historyDb, 'fts_v2_backfilled', '1');
+      break;
+    }
+
+    withTx(historyDb, () => {
+      const delPorter = historyDb.prepare('DELETE FROM history_message_fts WHERE rowid = ?');
+      const delTrigram = historyDb.prepare('DELETE FROM history_message_fts_trigram WHERE rowid = ?');
+      const insPorter = historyDb.prepare(
+        `INSERT INTO history_message_fts (
+           rowid, message_id, harness, session_id, project_key, title_tokens, body_tokens, command_tokens
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insTrigram = historyDb.prepare(
+        `INSERT INTO history_message_fts_trigram (
+           rowid, message_id, harness, session_id, project_key, title, body, command
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+
+      for (const row of batch) {
+        const titleRaw = row.ordinal === 1 ? row.title : '';
+        const cmdRaw = row.command_text ?? '';
+        delPorter.run(row.id);
+        delTrigram.run(row.id);
+        insPorter.run(
+          row.id,
+          String(row.id),
+          row.harness,
+          row.session_id,
+          row.project_key,
+          tokenizeHistoryForIndex(titleRaw).join(' '),
+          tokenizeHistoryForIndex(row.content_redacted).join(' '),
+          tokenizeHistoryForIndex(cmdRaw).join(' '),
+        );
+        insTrigram.run(
+          row.id,
+          String(row.id),
+          row.harness,
+          row.session_id,
+          row.project_key,
+          titleRaw,
+          row.content_redacted,
+          cmdRaw,
+        );
+        lastMsgId = row.id;
+      }
+
+      writeHistoryMeta(historyDb, 'fts_v2_last_msg_id', String(lastMsgId));
+      if (batch.length < batchSize) {
+        writeHistoryMeta(historyDb, 'fts_v2_backfilled', '1');
+      }
+    });
+
+    total += batch.length;
+    if (batch.length < batchSize) break;
+  }
+
+  return total;
+}
+
 export function migrateHistoryDb(db: Db): void {
   const fresh = !tableExists(db, 'history_meta');
   if (fresh) {
     db.exec(HISTORY_SCHEMA_SQL);
-    db.prepare(
-      'INSERT INTO history_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-    ).run('schema_version', String(HISTORY_SCHEMA_VERSION));
-    db.prepare(
-      'INSERT INTO history_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-    ).run('schema_updated_at', new Date().toISOString());
+    writeHistoryMeta(db, 'schema_version', String(HISTORY_SCHEMA_VERSION));
+    writeHistoryMeta(db, 'fts_v2_backfilled', '1');
+    writeHistoryMeta(db, 'schema_updated_at', new Date().toISOString());
     return;
   }
+
+  const current = Number(readHistoryMeta(db, 'schema_version') ?? 1);
+  if (current > HISTORY_SCHEMA_VERSION) {
+    throw new Error(
+      `History database schema version ${current} is newer than supported version ${HISTORY_SCHEMA_VERSION}. Please upgrade navmark.`,
+    );
+  }
+
+  // Ensure base tables exist before applying versioned migrations
   db.exec(HISTORY_SCHEMA_SQL);
+
+  const pending = HISTORY_MIGRATIONS.filter((m) => m.version > current).sort(
+    (a, b) => a.version - b.version,
+  );
+  for (const migration of pending) {
+    withTx(db, () => {
+      db.exec(migration.sql);
+      writeHistoryMeta(db, 'schema_version', String(migration.version));
+      if (migration.version === 2) {
+        writeHistoryMeta(db, 'fts_v2_backfilled', '0');
+        writeHistoryMeta(db, 'fts_v2_last_msg_id', '0');
+      }
+    });
+  }
+  if (pending.length > 0) {
+    writeHistoryMeta(db, 'schema_updated_at', new Date().toISOString());
+  }
+  if (current !== HISTORY_SCHEMA_VERSION) {
+    writeHistoryMeta(db, 'schema_version', String(HISTORY_SCHEMA_VERSION));
+  }
+
+  if (readHistoryMeta(db, 'fts_v2_backfilled') !== '1') {
+    backfillHistoryFtsV2(db);
+  }
 }
 
 export function tableExists(db: Db, name: string): boolean {

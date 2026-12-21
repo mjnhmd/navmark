@@ -1,0 +1,13 @@
+{
+  "name": "navmark",
+  "version": "0.1.0",
+  "description": "Local-first multi-repo engineering memory, anti-hallucination verification ledger, and <50ms compaction continuity hooks (Zero-Prompt).",
+  "mcpServers": {
+    "navmark": {
+      "command": "node",
+      "args": [
+        "${extensionPath}/plugins/navmark/dist/mcp-server.mjs"
+      ]
+    }
+  }
+}

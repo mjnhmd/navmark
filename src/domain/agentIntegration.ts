@@ -6,15 +6,19 @@
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 
+import {
+  AGENT_ADAPTER_REGISTRY,
+  SUPPORTED_AGENTS,
+  type SupportedAgent,
+} from '../hooks/agentAdapters.js';
 import {
   installAgentInstructions,
   type AgentTarget,
 } from './agentInstructions.js';
 
-export const SUPPORTED_AGENTS = ['claude-code', 'codex', 'cursor', 'windsurf'] as const;
-export type SupportedAgent = (typeof SUPPORTED_AGENTS)[number];
+export { SUPPORTED_AGENTS, type SupportedAgent };
 
 export const NAVMARK_SKILL = `---
 name: navmark
@@ -66,35 +70,12 @@ export function agentTargets(
   names: readonly SupportedAgent[] = ['claude-code', 'codex'],
 ): AgentConnectionTarget[] {
   return names.map((name): AgentConnectionTarget => {
-    if (name === 'claude-code') {
-      return {
-        name,
-        agentsPath: join(home, '.claude', 'CLAUDE.md'),
-        skillPath: join(home, '.claude', 'skills', 'navmark', 'SKILL.md'),
-        installed: existsSync(join(home, '.claude')),
-      };
-    }
-    if (name === 'codex') {
-      return {
-        name,
-        agentsPath: join(home, '.codex', 'AGENTS.md'),
-        skillPath: join(home, '.codex', 'skills', 'navmark', 'SKILL.md'),
-        installed: existsSync(join(home, '.codex')),
-      };
-    }
-    if (name === 'cursor') {
-      return {
-        name,
-        agentsPath: join(home, '.cursor', 'rules', 'navmark.mdc'),
-        skillPath: null,
-        installed: existsSync(join(home, '.cursor')),
-      };
-    }
+    const adapter = AGENT_ADAPTER_REGISTRY[name];
     return {
       name,
-      agentsPath: join(home, '.codeium', 'windsurf', 'memories', 'global_rules.md'),
-      skillPath: null,
-      installed: existsSync(join(home, '.codeium', 'windsurf')),
+      agentsPath: adapter.agentsInstructionPath(home),
+      skillPath: adapter.skillPath(home),
+      installed: adapter.isDetected(home),
     };
   });
 }

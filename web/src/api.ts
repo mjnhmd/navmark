@@ -550,7 +550,7 @@ export interface AiKeyMetadata {
 }
 
 export interface AgentConnectorStatus {
-  id: 'claude-code' | 'codex' | 'cursor' | 'windsurf';
+  id: 'claude-code' | 'codex' | 'gemini-cli' | 'cursor' | 'windsurf';
   label: string;
   detectedOnMachine: boolean;
   connected: boolean;
@@ -558,6 +558,9 @@ export interface AgentConnectorStatus {
   mcpWired: boolean;
   hooksWired: boolean;
   hooksSupported: boolean;
+  installChannel?: 'native_plugin' | 'direct_config' | 'both' | 'none';
+  nativePluginHealthy?: boolean;
+  nativePluginReason?: string;
   mechanism: LocalizedText;
 }
 
@@ -1379,7 +1382,7 @@ export function syncWorkspacesApi(): Promise<{
 }
 
 export function toggleSystemAgentApi(
-  agentId: 'claude-code' | 'codex' | 'cursor' | 'windsurf' | 'all',
+  agentId: 'claude-code' | 'codex' | 'gemini-cli' | 'cursor' | 'windsurf' | 'all',
   enabled: boolean,
 ): Promise<{
   agents: AgentConnectorStatus[];

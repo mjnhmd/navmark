@@ -5,8 +5,9 @@ import type { Db } from '../db/index.js';
 import { AppError, NotFoundError, ValidationError } from './errors.js';
 import { nowIso } from './ids.js';
 import { fastProjectCacheDir, fastProjectCachePath } from './installation.js';
-import { parseRepoRef, projectKeyFromRemote, type RepoRef } from './projectKey.js';
+import { parseRepoRef, projectKeyFromRemote, redactText, stripPromptControlChars, type RepoRef } from './projectKey.js';
 import { repoBaseOf } from './remoteLinks.js';
+import { computeRuleUtility } from './rules.js';
 import {
   TRUSTED_COMMAND_KINDS,
   type Actor,
@@ -428,6 +429,31 @@ export class ForbiddenActorError extends AppError {
   }
 }
 
+const FAST_CACHE_MAX_RULES = 24;
+const FAST_CACHE_RULES_MAX_BYTES = 6_500;
+const FAST_CACHE_TOTAL_MAX_BYTES = 12_288;
+
+function clipCacheField(raw: string | null | undefined, maxChars: number): string {
+  const clean = stripPromptControlChars(redactText(raw ?? '')).replace(/\s+/g, ' ').trim();
+  const chars = Array.from(clean);
+  if (chars.length <= maxChars) return clean;
+  return `${chars.slice(0, Math.max(0, maxChars - 1)).join('')}…`;
+}
+
+function parseRuleCueGlobs(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .map((v) => v.trim().slice(0, 80))
+      .slice(0, 8);
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Write per-checkout fast-read JSON snapshot (`~/.navmark/cache/projects/<sha256(cwd)>.json`)
  * so Wave 2 `hook-entry.mjs` can read `projectKey`, `activeItemId`, `trustedCommands`, and
@@ -438,23 +464,165 @@ export function syncFastProjectCache(db: Db, projectKey: string): void {
   if (!project) return;
   const checkouts = listCheckouts(db, project.id).filter((c) => !c.deviceId);
   const trustedCommands = getProjectTrustedCommands(db, project.projectKey);
-  const activeItem = db
-    .prepare<{ id: string; title: string; status: string }>(
-      `SELECT i.id, i.title, i.status
+  const openItems = db
+    .prepare<{
+      id: string;
+      title: string;
+      status: string;
+      latest_progress: string | null;
+      next_step: string | null;
+      blocked_reason: string | null;
+    }>(
+      `SELECT i.id, i.title, i.status, i.latest_progress, i.next_step, i.blocked_reason
          FROM item_project ip JOIN item i ON i.id = ip.item_id
         WHERE ip.project_id = ? AND i.status <> 'released'
-        ORDER BY i.updated_at DESC LIMIT 1`,
+        ORDER BY i.updated_at DESC
+        LIMIT 25`,
     )
-    .get(project.id);
-  const activeRules = db
-    .prepare<{ id: number; title: string; cue: string; action: string; dimension: string }>(
-      `SELECT id, title, cue, action, dimension
+    .all(project.id);
+
+  const staleChecksByItem = new Map<string, string[]>();
+  if (openItems.length > 0) {
+    try {
+      const placeholders = openItems.map(() => '?').join(',');
+      const checkRows = db
+        .prepare<{ item_id: string; check_name: string; result: string }>(
+          `SELECT item_id, check_name, result
+             FROM item_verification
+            WHERE item_id IN (${placeholders})
+              AND result IN ('stale', 'failed')
+            ORDER BY updated_at DESC`,
+        )
+        .all(...openItems.map((i) => i.id));
+      for (const row of checkRows) {
+        const list = staleChecksByItem.get(row.item_id) ?? [];
+        if (list.length < 5) {
+          list.push(clipCacheField(`${row.check_name}:${row.result}`, 64));
+          staleChecksByItem.set(row.item_id, list);
+        }
+      }
+    } catch {
+      // ignore on minimal fixtures
+    }
+  }
+
+  const toItemSummary = (row: (typeof openItems)[number]) => ({
+    id: row.id,
+    title: clipCacheField(row.title, 100),
+    status: row.status,
+    latestProgress: row.latest_progress ? clipCacheField(row.latest_progress, 120) : null,
+    nextStep: row.next_step ? clipCacheField(row.next_step, 120) : null,
+    blockedReason: row.blocked_reason ? clipCacheField(row.blocked_reason, 100) : null,
+    staleOrFailedChecks: staleChecksByItem.get(row.id) ?? [],
+  });
+
+  const activeItem = openItems[0] ?? null;
+  const activeItemSummary = activeItem ? toItemSummary(activeItem) : null;
+
+  // Unique branch-to-item index: only emit branchItems[branch] when EXACTLY 1 open item maps to it.
+  const branchItems: Record<string, ReturnType<typeof toItemSummary>> = {};
+  if (openItems.length > 0) {
+    try {
+      const openById = new Map(openItems.map((row) => [row.id, row]));
+      const branchRows = db
+        .prepare<{ branch_name: string; item_id: string }>(
+          `SELECT ib.branch_name, ib.item_id
+             FROM item_branch ib
+             JOIN item i ON i.id = ib.item_id
+            WHERE ib.project_id = ?
+              AND i.status <> 'released'
+            ORDER BY i.updated_at DESC`,
+        )
+        .all(project.id);
+      const itemsPerBranch = new Map<string, Set<string>>();
+      for (const row of branchRows) {
+        const b = row.branch_name.trim();
+        if (!b || b === 'main' || b === 'master') continue;
+        let set = itemsPerBranch.get(b);
+        if (!set) {
+          set = new Set<string>();
+          itemsPerBranch.set(b, set);
+        }
+        set.add(row.item_id);
+      }
+      for (const [branchName, itemIds] of itemsPerBranch.entries()) {
+        if (itemIds.size !== 1) continue;
+        const onlyId = [...itemIds][0]!;
+        const found = openById.get(onlyId);
+        if (!found) continue;
+        branchItems[clipCacheField(branchName, 80)] = toItemSummary(found);
+        if (Object.keys(branchItems).length >= 6) break;
+      }
+    } catch {
+      // ignore on minimal fixtures
+    }
+  }
+
+  const rawRuleRows = db
+    .prepare<{
+      id: number;
+      project_key: string | null;
+      title: string;
+      cue: string | null;
+      cue_globs_json: string | null;
+      action: string;
+      dimension: string;
+      helped_count: number;
+      hurt_count: number;
+      in_scope_no_effect_count: number;
+    }>(
+      `SELECT id, project_key, title, cue, cue_globs_json, action, dimension,
+              helped_count, hurt_count, in_scope_no_effect_count
          FROM rule
         WHERE status = 'active' AND (project_key = ? OR project_key = 'GLOBAL')
-        ORDER BY helped_count DESC, id ASC
-        LIMIT 8`,
+        ORDER BY CASE WHEN project_key = ? THEN 0 ELSE 1 END, helped_count DESC, id ASC`,
     )
-    .all(project.projectKey);
+    .all(project.projectKey, project.projectKey);
+
+  const rankedRules = rawRuleRows
+    .map((row) => ({
+      row,
+      utility: computeRuleUtility({
+        helpedCount: Number(row.helped_count ?? 0),
+        hurtCount: Number(row.hurt_count ?? 0),
+        inScopeNoEffectCount: Number(row.in_scope_no_effect_count ?? 0),
+      }),
+      isExactProject: row.project_key === project.projectKey ? 1 : 0,
+    }))
+    .filter((entry) => entry.utility > 0)
+    .sort(
+      (a, b) =>
+        b.isExactProject - a.isExactProject ||
+        b.utility - a.utility ||
+        Number(b.row.helped_count ?? 0) - Number(a.row.helped_count ?? 0) ||
+        a.row.id - b.row.id,
+    );
+
+  const activeRules: Array<{
+    id: number;
+    title: string;
+    cue: string;
+    cueGlobs: string[];
+    action: string;
+    dimension: string;
+  }> = [];
+
+  for (const { row } of rankedRules) {
+    if (activeRules.length >= FAST_CACHE_MAX_RULES) break;
+    const candidate = {
+      id: row.id,
+      title: clipCacheField(row.title, 80),
+      cue: clipCacheField(row.cue, 56),
+      cueGlobs: parseRuleCueGlobs(row.cue_globs_json),
+      action: clipCacheField(row.action, 92),
+      dimension: row.dimension,
+    };
+    const nextList = [...activeRules, candidate];
+    if (Buffer.byteLength(JSON.stringify(nextList), 'utf8') > FAST_CACHE_RULES_MAX_BYTES) {
+      break;
+    }
+    activeRules.push(candidate);
+  }
 
   try {
     const dir = fastProjectCacheDir();
@@ -462,16 +630,38 @@ export function syncFastProjectCache(db: Db, projectKey: string): void {
     for (const co of checkouts) {
       const targetFile = fastProjectCachePath(resolve(co.path));
       const tmp = `${targetFile}.${process.pid}.tmp`;
-      const payload = {
-        projectKey: project.projectKey,
-        cwd: resolve(co.path),
-        activeItemId: activeItem?.id ?? null,
-        activeItemTitle: activeItem?.title ?? null,
-        trustedCommands,
-        inlineRules: activeRules,
-        updatedAt: nowIso(),
-      };
-      writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+      const boundedRules = [...activeRules];
+      const boundedBranchEntries = Object.entries(branchItems);
+      const buildSerialized = () =>
+        `${JSON.stringify({
+          projectKey: project.projectKey,
+          cwd: resolve(co.path),
+          activeItemId: activeItem?.id ?? null,
+          activeItemTitle: activeItem?.title ? clipCacheField(activeItem.title, 120) : null,
+          ...(activeItemSummary ? { activeItemSummary } : {}),
+          ...(boundedBranchEntries.length > 0
+            ? { branchItems: Object.fromEntries(boundedBranchEntries) }
+            : {}),
+          trustedCommands,
+          inlineRules: boundedRules,
+          updatedAt: nowIso(),
+        })}\n`;
+      let serialized = buildSerialized();
+      while (
+        boundedBranchEntries.length > 0 &&
+        Buffer.byteLength(serialized, 'utf8') > FAST_CACHE_TOTAL_MAX_BYTES
+      ) {
+        boundedBranchEntries.pop();
+        serialized = buildSerialized();
+      }
+      while (
+        boundedRules.length > 0 &&
+        Buffer.byteLength(serialized, 'utf8') > FAST_CACHE_TOTAL_MAX_BYTES
+      ) {
+        boundedRules.pop();
+        serialized = buildSerialized();
+      }
+      writeFileSync(tmp, serialized, { mode: 0o600 });
       renameSync(tmp, targetFile);
     }
   } catch {

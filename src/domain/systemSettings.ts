@@ -11,12 +11,15 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 
 import type { Db } from '../db/index.js';
 import {
+  AGENT_ADAPTER_REGISTRY,
   CONNECTABLE_AGENTS,
   connectAgentHooks,
   defaultCliEntryPath,
   disconnectAgentHooks,
   type ConnectableAgent,
+  type InstallChannel,
 } from '../hooks/index.js';
+import { readJsoncObjectSafe } from '../hooks/jsonc.js';
 import type { LocalizedText } from '../shared/types.js';
 import { agentTargets, type SupportedAgent } from './agentIntegration.js';
 import { removeAgentBlock } from './agentInstructions.js';
@@ -37,45 +40,14 @@ export interface AgentConnectorStatus {
   mcpWired: boolean;
   hooksWired: boolean;
   hooksSupported: boolean;
+  installChannel: InstallChannel;
+  nativePluginHealthy: boolean;
+  nativePluginReason?: string;
   mechanism: LocalizedText;
 }
 
-const AGENT_LABELS: Record<ConnectableAgent, string> = {
-  'claude-code': 'Claude Code',
-  codex: 'Codex',
-  cursor: 'Cursor',
-  windsurf: 'Windsurf',
-};
-
-const AGENT_MECHANISMS: Record<ConnectableAgent, LocalizedText> = {
-  'claude-code': {
-    en: 'Stdio MCP + <50ms Hook · 0 lines in CLAUDE.md',
-    'zh-CN': 'Stdio MCP + <50ms 被动钩子 · CLAUDE.md 零注入',
-  },
-  codex: {
-    en: 'Stdio MCP + <50ms Hook · 0 lines in AGENTS.md',
-    'zh-CN': 'Stdio MCP + <50ms 被动钩子 · AGENTS.md 零注入',
-  },
-  cursor: {
-    en: 'Stdio MCP (`mcp.json`) · 0 global rule pollution',
-    'zh-CN': 'Stdio MCP (`mcp.json`) · 全局规则零污染',
-  },
-  windsurf: {
-    en: 'Stdio MCP (`mcp_config.json`) · 0 memory pollution',
-    'zh-CN': 'Stdio MCP (`mcp_config.json`) · 全局记忆零污染',
-  },
-};
-
 function readJsonRecordSafe(filePath: string): Record<string, unknown> | null {
-  if (!existsSync(filePath)) return null;
-  try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
+  return readJsoncObjectSafe(filePath);
 }
 
 function hasJsonMcpNavmark(filePath: string): boolean {
@@ -134,74 +106,45 @@ export function inspectAgentConnectors(
   const aHome = options.resolveEnv === false ? resolve(userHome) : agentHomeDir(userHome);
 
   return CONNECTABLE_AGENTS.map((id): AgentConnectorStatus => {
-    if (id === 'claude-code') {
-      const claudeDir = join(aHome, '.claude');
-      const mcpPath = join(aHome, '.claude.json');
-      const hooksPath = join(claudeDir, 'settings.json');
-      const mcpWired = hasJsonMcpNavmark(mcpPath);
-      const hooksWired = hasJsonHookNavmark(hooksPath);
-      return {
-        id,
-        label: AGENT_LABELS[id],
-        detectedOnMachine: existsSync(claudeDir) || existsSync(mcpPath),
-        connected: mcpWired && hooksWired,
-        configPaths: [mcpPath, hooksPath],
-        mcpWired,
-        hooksWired,
-        hooksSupported: true,
-        mechanism: AGENT_MECHANISMS[id],
-      };
-    }
+    const adapter = AGENT_ADAPTER_REGISTRY[id];
+    const mcpPath = adapter.mcpConfigPath(aHome);
+    const hooksPath = adapter.hooksConfigPath(aHome);
+    const configPaths = hooksPath && hooksPath !== mcpPath ? [mcpPath, hooksPath] : [mcpPath];
 
-    if (id === 'codex') {
-      const codexDir = join(aHome, '.codex');
-      const mcpPath = join(codexDir, 'config.toml');
-      const hooksPath = join(codexDir, 'hooks.json');
-      const mcpWired = hasCodexTomlMcpNavmark(mcpPath);
-      const hooksWired = hasJsonHookNavmark(hooksPath);
-      return {
-        id,
-        label: AGENT_LABELS[id],
-        detectedOnMachine: existsSync(codexDir),
-        connected: mcpWired && hooksWired,
-        configPaths: [mcpPath, hooksPath],
-        mcpWired,
-        hooksWired,
-        hooksSupported: true,
-        mechanism: AGENT_MECHANISMS[id],
-      };
-    }
+    const directMcpWired =
+      id === 'codex' ? hasCodexTomlMcpNavmark(mcpPath) : hasJsonMcpNavmark(mcpPath);
+    const directHooksWired = hooksPath ? hasJsonHookNavmark(hooksPath) : false;
+    const directConfigured = adapter.hooksSupported
+      ? directMcpWired && directHooksWired
+      : directMcpWired;
 
-    if (id === 'cursor') {
-      const cursorDir = join(aHome, '.cursor');
-      const mcpPath = join(cursorDir, 'mcp.json');
-      const mcpWired = hasJsonMcpNavmark(mcpPath);
-      return {
-        id,
-        label: AGENT_LABELS[id],
-        detectedOnMachine: existsSync(cursorDir),
-        connected: mcpWired,
-        configPaths: [mcpPath],
-        mcpWired,
-        hooksWired: false,
-        hooksSupported: false,
-        mechanism: AGENT_MECHANISMS[id],
-      };
-    }
+    const native = adapter.detectNativePlugin(aHome);
+    const installChannel: InstallChannel =
+      native.installed && directConfigured
+        ? 'both'
+        : native.installed
+          ? 'native_plugin'
+          : directConfigured
+            ? 'direct_config'
+            : 'none';
 
-    const wsDir = join(aHome, '.codeium', 'windsurf');
-    const mcpPath = join(wsDir, 'mcp_config.json');
-    const mcpWired = hasJsonMcpNavmark(mcpPath);
+    const mcpWired = native.healthy || directMcpWired;
+    const hooksWired = adapter.hooksSupported ? native.healthy || directHooksWired : false;
+    const connected = native.healthy || directConfigured;
+
     return {
       id,
-      label: AGENT_LABELS[id],
-      detectedOnMachine: existsSync(wsDir),
-      connected: mcpWired,
-      configPaths: [mcpPath],
+      label: adapter.label,
+      detectedOnMachine: adapter.isDetected(aHome) || native.installed,
+      connected,
+      configPaths,
       mcpWired,
-      hooksWired: false,
-      hooksSupported: false,
-      mechanism: AGENT_MECHANISMS[id],
+      hooksWired,
+      hooksSupported: adapter.hooksSupported,
+      installChannel,
+      nativePluginHealthy: native.healthy,
+      ...(native.reason ? { nativePluginReason: native.reason } : {}),
+      mechanism: adapter.mechanism,
     };
   });
 }
