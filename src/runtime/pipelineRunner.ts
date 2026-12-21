@@ -1117,7 +1117,7 @@ export async function runAgentPipeline(
                 correctionSampleId,
                 `Ping-pong disputed: target ${resolvedTarget.projectKey} also reported wrong_repo`,
               );
-            } else {
+            } else if (reroutedResult.sessionId && reroutedResult.status !== 'circuit_broken') {
               confirmWrongRepoSample(db, correctionSampleId);
               consolidateWrongRepoPolicies(db);
               if (registeredConsolidationRules.length > 0) {
@@ -2759,20 +2759,27 @@ export async function startManagedRuntimeSession(
     if (!qSid) return;
     fallbackQueuedSessionId = null;
     try {
+      const existingQ = getAgentSession(db, qSid);
+      if (!existingQ || existingQ.settled) {
+        if (existingQ?.status === 'stopped' && supersededBySessionId && opts.runtime.stopSession) {
+          const stopCtx = createRuntimeContext(db, effectivePluginId);
+          void Promise.resolve(opts.runtime.stopSession(supersededBySessionId, stopCtx)).catch(
+            () => {},
+          );
+        }
+        return;
+      }
       if (supersededBySessionId && effectiveInboxEventId) {
         updateInboxEventDispatchedSessionIfMatches(db, effectiveInboxEventId, {
           previousSessionId: qSid,
           nextSessionId: supersededBySessionId,
         });
       }
-      const existingQ = getAgentSession(db, qSid);
-      if (existingQ && !existingQ.settled) {
-        updateAgentSessionStatus(db, qSid, {
-          status: nextStatus,
-          settled: true,
-          ...(message ? { lastAssistantMessage: message } : {}),
-        });
-      }
+      updateAgentSessionStatus(db, qSid, {
+        status: nextStatus,
+        settled: true,
+        ...(message ? { lastAssistantMessage: message } : {}),
+      });
     } catch {
       // ignore if DB was closed on server shutdown
     }

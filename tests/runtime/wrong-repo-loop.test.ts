@@ -12,6 +12,7 @@ import {
   listAutomationRuns,
   listAutomationSteps,
   listTuningNotes,
+  setDailyAgentTokenLimit,
   updateTuningNote,
 } from '../../src/domain/automationAudit.js';
 import {
@@ -39,7 +40,11 @@ import { addProjectByRemote } from '../../src/domain/projects.js';
 import { createRootCause } from '../../src/domain/rules.js';
 import { buildRunContextTree } from '../../src/domain/runContext.js';
 import { runSelfHealPatrol } from '../../src/domain/selfHeal.js';
-import { getAgentSession, upsertAgentSession } from '../../src/domain/agentSessions.js';
+import {
+  getAgentSession,
+  updateAgentSessionStatus,
+  upsertAgentSession,
+} from '../../src/domain/agentSessions.js';
 import { checkPluginTarget, scaffoldPlugin } from '../../src/plugins/scaffolder.js';
 import type { LearningPolicyAdapter, PluginContext } from '../../src/shared/pluginSdk.js';
 import {
@@ -1751,5 +1756,136 @@ describe('Wrong-Repository Detection, Auto-Reroute & Self-Learning Routing Loop'
     );
     expect(pluginNoteAfter?.userAnswer).toBe('Human-edited plugin guardrail via Apply button.');
     expect(pluginNoteAfter?.contextText).toBe('Evidence v2');
+
+    // 5. Stopped timeout fallback Q MUST NOT rebind inbox_event and stops late session A
+    ingestInboxBatch(db, 'webhook', {
+      events: [
+        {
+          externalEventId: 'evt-stopped-q',
+          channelId: 'chan-sq',
+          channelType: 'group_chat',
+          channelName: 'StopRoom',
+          sender: 'qa',
+          title: 'Stopped queued fallback test',
+          kind: 'bug',
+          firstTsMs: 1_000,
+          lastTsMs: 2_000,
+          inputFingerprint: 'fp-stopped-q',
+          payload: { description: 'stop test' },
+        },
+      ],
+    });
+    const evStopped = db
+      .prepare<{ id: string }>("SELECT id FROM inbox_event WHERE external_event_id = 'evt-stopped-q'")
+      .get()!;
+    let releaseLateA!: () => void;
+    const lateAGate = new Promise<void>((r) => {
+      releaseLateA = r;
+    });
+    const stoppedSessionIds: string[] = [];
+    const lateStopRt: AgentRuntimePlugin = {
+      ...slowRt,
+      id: 'mock-late-stop',
+      async stopSession(sid) {
+        stoppedSessionIds.push(sid);
+      },
+      async executeStage<T>(req: StageExecutionRequest) {
+        await lateAGate;
+        req.onStreamEvent?.({
+          kind: 'status',
+          text: 'Started mock-late-stop session late-sess-a',
+          timestamp: '2026-12-21T00:00:00.000Z',
+        });
+        return {
+          externalSessionId: 'late-sess-a',
+          structured: {
+            summary: 'Late session finished',
+            rootCauseMechanism: '',
+            touchedFiles: [],
+            openedRuleIds: [],
+            detours: [],
+            wrongRepository: { detected: false, suggestedProjectKey: null, reason: '' },
+          } as unknown as T,
+          rawLastMessage: 'done',
+          usage: { promptTokens: 20, completionTokens: 10, cachedTokens: 0, estimated: false },
+        };
+      },
+    };
+    const stoppedLaunch = await startManagedRuntimeSession(db, {
+      runtime: lateStopRt,
+      projectKey: projA.projectKey,
+      cwd: repoA,
+      inboxEventId: evStopped.id,
+      inboxEventRef: evStopped.id,
+      origin: 'navmark_auto',
+      title: 'Stopped Q test',
+      enableForensic: false,
+      enableReview: false,
+      startTimeoutMs: 25,
+    });
+    const stoppedQSid = stoppedLaunch.session.sessionId;
+    updateInboxEventStatus(db, evStopped.id, {
+      handlingStatus: 'processed',
+      handlingSource: 'ai',
+      dispatchedSessionId: stoppedQSid,
+    });
+    // Simulate user clicking Stop on Q before A returns
+    updateAgentSessionStatus(db, stoppedQSid, { status: 'stopped', settled: true });
+    releaseLateA();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(getInboxEvent(db, evStopped.id)?.dispatchedSessionId).toBe(stoppedQSid);
+    expect(stoppedSessionIds).toContain('late-sess-a');
+
+    // 6. Target repo budget `circuit_broken` MUST NOT confirm A's pendingReroute sample
+    const dbBudget = openDb(join(tempDir, 'budget-reroute.db'));
+    try {
+      const bpA = addProjectByRemote(dbBudget, 'https://github.com/acme/budget-a.git');
+      const bpB = addProjectByRemote(dbBudget, 'https://github.com/acme/budget-b.git');
+      registerCheckout(dbBudget, bpA.id, repoA);
+      registerCheckout(dbBudget, bpB.id, repoB);
+      setDailyAgentTokenLimit(dbBudget, 500);
+      const budgetRt: AgentRuntimePlugin = {
+        ...slowRt,
+        id: 'mock-budget-rt',
+        async executeStage<T>() {
+          return {
+            externalSessionId: 'budget-sess-a',
+            structured: {
+              summary: 'Wrong repo, belongs to budget-b',
+              rootCauseMechanism: 'wrong repo',
+              touchedFiles: [],
+              openedRuleIds: [],
+              detours: [],
+              wrongRepository: {
+                detected: true,
+                suggestedProjectKey: bpB.projectKey,
+                reason: 'Confirmed code belongs to acme/budget-b rather than acme/budget-a.',
+              },
+            } as unknown as T,
+            rawLastMessage: 'wrong repo',
+            usage: { promptTokens: 400, completionTokens: 200, cachedTokens: 0, estimated: false },
+          };
+        },
+      };
+      const budgetRes = await runAgentPipeline(dbBudget, {
+        runtime: budgetRt,
+        projectKey: bpA.projectKey,
+        repoRoot: repoA,
+        origin: 'navmark_auto',
+        enableForensic: false,
+        enableReview: false,
+        navmarkHome: navHome,
+        homeDir: agentHome,
+        triggerEvolution: false,
+      });
+      expect(budgetRes.status).toBe('rerouted');
+      expect(budgetRes.reroutedTo?.status).toBe('circuit_broken');
+      // B never ran -> A's sample stays unconfirmed and produces ZERO project_mapping policies
+      consolidateWrongRepoPolicies(dbBudget);
+      expect(listTuningNotes(dbBudget, { category: 'project_mapping' })).toHaveLength(0);
+      expect(negativeSamplesPromptBlock(dbBudget, 'inbox')).toBe('');
+    } finally {
+      dbBudget.close();
+    }
   });
 });
