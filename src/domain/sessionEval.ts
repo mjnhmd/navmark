@@ -50,6 +50,7 @@ import {
   type EvalDimensionKey,
   type EvalEndReason,
   type EvalJudgeConfig,
+  type EvalJudgeRunSummary,
   type EvalMemoryAssetKind,
   type EvalMemoryVerdict,
   type EvalModelFamily,
@@ -999,7 +1000,9 @@ export function listEvalSessionSummaries(
     projectKey?: string;
     modelId?: string;
     difficultyGroup?: EvalSessionSummaryDifficultyGroup;
+    difficultyTier?: EvalDifficultyTier;
     judgeModel?: string;
+    crossFamilyOnly?: boolean;
     limit?: number;
     offset?: number;
     now?: Date;
@@ -1010,11 +1013,13 @@ export function listEvalSessionSummaries(
   const since = new Date(now.getTime() - windowDays * 24 * 60 * 60 * 1000).toISOString();
   const filter: EvalSessionSummaryFilter = opts.filter ?? 'reviewed';
   const difficultyGroup: EvalSessionSummaryDifficultyGroup = opts.difficultyGroup ?? 'all';
+  const difficultyTier = opts.difficultyTier;
   const limit = Math.min(Math.max(Math.round(opts.limit ?? 10), 1), 100);
   const offset = Math.max(Math.round(opts.offset ?? 0), 0);
   const projectKey = opts.projectKey?.trim() || undefined;
   const modelFilter = opts.modelId?.trim() || undefined;
   const judgeFilter = opts.judgeModel?.trim() || undefined;
+  const crossFamilyOnly = opts.crossFamilyOnly === true;
 
   const baseClauses = ['se.evaluated_at >= ?'];
   const baseParams: unknown[] = [since];
@@ -1075,8 +1080,8 @@ export function listEvalSessionSummaries(
     .all(...baseParams);
 
   const reviewRows = db
-    .prepare<{ eval_id: number; judge_model: string; findings_json: string }>(
-      `SELECT r.eval_id, r.judge_model, r.findings_json
+    .prepare<{ eval_id: number; judge_model: string; same_family: number; findings_json: string }>(
+      `SELECT r.eval_id, r.judge_model, r.same_family, r.findings_json
          FROM session_eval_review r
          JOIN latest_session_eval se ON se.id = r.eval_id
         WHERE ${whereSql}
@@ -1084,14 +1089,35 @@ export function listEvalSessionSummaries(
     )
     .all(...baseParams);
 
+  interface JudgeReviewBucket {
+    reviewCount: number;
+    crossFamilyReviewCount: number;
+    findingCount: number;
+    pendingFindingCount: number;
+    crossFamilyFindingCount: number;
+    crossFamilyPendingFindingCount: number;
+  }
+
   const reviewMeta = new Map<
     number,
-    { judgeModels: string[]; reviewCount: number; findingCount: number; pendingFindingCount: number }
+    {
+      judgeModels: string[];
+      reviewCount: number;
+      findingCount: number;
+      pendingFindingCount: number;
+      byJudge: Map<string, JudgeReviewBucket>;
+    }
   >();
   for (const r of reviewRows) {
     let meta = reviewMeta.get(r.eval_id);
     if (!meta) {
-      meta = { judgeModels: [], reviewCount: 0, findingCount: 0, pendingFindingCount: 0 };
+      meta = {
+        judgeModels: [],
+        reviewCount: 0,
+        findingCount: 0,
+        pendingFindingCount: 0,
+        byJudge: new Map(),
+      };
       reviewMeta.set(r.eval_id, meta);
     }
     meta.reviewCount += 1;
@@ -1099,9 +1125,34 @@ export function listEvalSessionSummaries(
       meta.judgeModels.push(r.judge_model);
     }
     const findings = parseJsonArray<EvalReviewFindingItem>(r.findings_json);
-    meta.findingCount += findings.length;
+    let pendingInReview = 0;
     for (const f of findings) {
-      if (!f.userVerdict) meta.pendingFindingCount += 1;
+      if (!f.userVerdict) pendingInReview += 1;
+    }
+    meta.findingCount += findings.length;
+    meta.pendingFindingCount += pendingInReview;
+
+    if (r.judge_model) {
+      let jBucket = meta.byJudge.get(r.judge_model);
+      if (!jBucket) {
+        jBucket = {
+          reviewCount: 0,
+          crossFamilyReviewCount: 0,
+          findingCount: 0,
+          pendingFindingCount: 0,
+          crossFamilyFindingCount: 0,
+          crossFamilyPendingFindingCount: 0,
+        };
+        meta.byJudge.set(r.judge_model, jBucket);
+      }
+      jBucket.reviewCount += 1;
+      jBucket.findingCount += findings.length;
+      jBucket.pendingFindingCount += pendingInReview;
+      if (Number(r.same_family ?? 0) === 0) {
+        jBucket.crossFamilyReviewCount += 1;
+        jBucket.crossFamilyFindingCount += findings.length;
+        jBucket.crossFamilyPendingFindingCount += pendingInReview;
+      }
     }
   }
 
@@ -1117,27 +1168,53 @@ export function listEvalSessionSummaries(
       pendingFindings += meta.pendingFindingCount;
       sessionsWithPendingFindings += 1;
     }
-    const outcome = row.human_outcome ?? 'pending';
-    if (outcome === 'pending') pendingOutcome += 1;
+    if (row.has_harvest === 1 && (row.human_outcome ?? 'pending') === 'pending') {
+      pendingOutcome += 1;
+    }
   }
 
   const filtered = rows.filter((row) => {
     const meta = reviewMeta.get(row.id);
-    if (filter === 'reviewed' && (!meta || meta.reviewCount === 0)) return false;
-    if (filter === 'pending_findings' && (!meta || meta.pendingFindingCount === 0)) return false;
-    if (filter === 'pending_outcome' && (row.human_outcome ?? 'pending') !== 'pending') {
+    const jBucket = judgeFilter ? meta?.byJudge.get(judgeFilter) : undefined;
+    if (judgeFilter) {
+      if (!jBucket) return false;
+      if (crossFamilyOnly && jBucket.crossFamilyReviewCount === 0) return false;
+    }
+    if (filter === 'reviewed') {
+      if (judgeFilter) {
+        const cnt = crossFamilyOnly ? jBucket!.crossFamilyReviewCount : jBucket!.reviewCount;
+        if (cnt === 0) return false;
+      } else if (!meta || meta.reviewCount === 0) {
+        return false;
+      }
+    }
+    if (filter === 'pending_findings') {
+      if (judgeFilter) {
+        const cnt = crossFamilyOnly
+          ? jBucket!.crossFamilyPendingFindingCount
+          : jBucket!.pendingFindingCount;
+        if (cnt === 0) return false;
+      } else if (!meta || meta.pendingFindingCount === 0) {
+        return false;
+      }
+    }
+    if (
+      filter === 'pending_outcome' &&
+      (row.has_harvest !== 1 || (row.human_outcome ?? 'pending') !== 'pending')
+    ) {
       return false;
     }
     if (modelFilter) {
       const effectiveModel = (row.model_id ?? '').trim() || row.harness;
       if (effectiveModel !== modelFilter) return false;
     }
-    if (difficultyGroup === 'routine') {
+    if (difficultyTier) {
+      if (row.difficulty_tier !== difficultyTier) return false;
+    } else if (difficultyGroup === 'routine') {
       if (row.difficulty_tier !== 'L1' && row.difficulty_tier !== 'L2') return false;
     } else if (difficultyGroup === 'hard') {
       if (row.difficulty_tier !== 'L3' && row.difficulty_tier !== 'L4') return false;
     }
-    if (judgeFilter && !(meta?.judgeModels.includes(judgeFilter) ?? false)) return false;
     return true;
   });
 
@@ -1159,7 +1236,24 @@ export function listEvalSessionSummaries(
       reviewCount: 0,
       findingCount: 0,
       pendingFindingCount: 0,
+      byJudge: new Map<string, JudgeReviewBucket>(),
     };
+    const jBucket = judgeFilter ? meta.byJudge.get(judgeFilter) : undefined;
+    const reportedReviewCount = jBucket
+      ? crossFamilyOnly
+        ? jBucket.crossFamilyReviewCount
+        : jBucket.reviewCount
+      : meta.reviewCount;
+    const reportedFindingCount = jBucket
+      ? crossFamilyOnly
+        ? jBucket.crossFamilyFindingCount
+        : jBucket.findingCount
+      : meta.findingCount;
+    const reportedPendingFindingCount = jBucket
+      ? crossFamilyOnly
+        ? jBucket.crossFamilyPendingFindingCount
+        : jBucket.pendingFindingCount
+      : meta.pendingFindingCount;
 
     const rawTitle =
       row.item_title?.trim() ||
@@ -1185,9 +1279,9 @@ export function listEvalSessionSummaries(
       verificationTier: row.verification_tier,
       canMarkOutcome: row.has_harvest === 1,
       judgeModels: meta.judgeModels,
-      reviewCount: meta.reviewCount,
-      findingCount: meta.findingCount,
-      pendingFindingCount: meta.pendingFindingCount,
+      reviewCount: reportedReviewCount,
+      findingCount: reportedFindingCount,
+      pendingFindingCount: reportedPendingFindingCount,
       survivalRate7d: typeof row.survival_rate_7d === 'number' ? row.survival_rate_7d : null,
       reverted: Number(row.reverted ?? 0) === 1,
       dimensions: {
@@ -1763,6 +1857,7 @@ export interface RunSessionEvalOptions {
   captureRunmarkImpl?: (cwd: string) => WorkspaceRunmark | null;
   securityPolicy?: PluginSecurityPolicy;
   runId?: string | null;
+  onRunSummary?: (summary: EvalJudgeRunSummary) => void;
 }
 
 function eligibleDifficultyTiers(minRequired: EvalDifficultyTier): EvalDifficultyTier[] {
@@ -2248,11 +2343,31 @@ export async function runSessionEvaluation(
       meetsDifficultyThreshold(evalRec.difficultyTier, evalCfg.minDifficultyForJudges));
 
   if (!shouldRunJudges) {
+    options.onRunSummary?.({
+      status: !evalCfg.enabled ? 'disabled' : 'skipped',
+      attempted: 0,
+      succeeded: 0,
+      failed: 0,
+      skipped: 0,
+      judgeModels: [],
+      reason: !evalCfg.enabled
+        ? 'Blind evaluation is disabled in System Settings.'
+        : 'Blind judges were not requested for this run.',
+    });
     return getSessionEvalDetail(db, sessionId)!;
   }
 
   const judges = await selectJudgesForSession(db, evalRec, evalCfg, options);
   if (judges.length === 0) {
+    options.onRunSummary?.({
+      status: 'no_judges',
+      attempted: 0,
+      succeeded: 0,
+      failed: 0,
+      skipped: 0,
+      judgeModels: [],
+      reason: 'No available blind judge configured for this session.',
+    });
     return getSessionEvalDetail(db, sessionId)!;
   }
 
@@ -2283,6 +2398,13 @@ export async function runSessionEvaluation(
   });
 
   const panelSize = judges.length;
+  let attemptedJudges = 0;
+  let succeededJudges = 0;
+  let failedJudges = 0;
+  let skippedJudges = 0;
+  let budgetExceeded = false;
+  let lastFailureReason: string | null = null;
+  const succeededJudgeModels: string[] = [];
   const collectedMemoryVerdicts = new Map<
     string,
     Array<{
@@ -2316,9 +2438,11 @@ export async function runSessionEvaluation(
           outputJson: { sessionId, evalId: evalRec.id, judgeId: judge.id, snapshotMode: attemptMode },
           status: 'warning',
         });
+        skippedJudges += 1;
         continue;
       }
 
+      attemptedJudges += 1;
       let outcome = await executeSingleJudge(
         db,
         judge,
@@ -2379,6 +2503,7 @@ export async function runSessionEvaluation(
               outputJson: { sessionId, evalId: evalRec.id, judgeId: judge.id, snapshotMode: driftedMode },
               status: 'warning',
             });
+            skippedJudges += 1;
             continue;
           }
 
@@ -2496,8 +2621,15 @@ export async function runSessionEvaluation(
         });
         collectedMemoryVerdicts.set(key, list);
       }
+      succeededJudges += 1;
+      if (outcome.submission.judgeModel && !succeededJudgeModels.includes(outcome.submission.judgeModel)) {
+        succeededJudgeModels.push(outcome.submission.judgeModel);
+      }
     } catch (err) {
       if (err instanceof TokenBudgetExceededError) {
+        budgetExceeded = true;
+        failedJudges += 1;
+        lastFailureReason = err.message;
         recordAutomationStep(db, {
           runId: options.runId ?? null,
           stage: 'guard',
@@ -2511,6 +2643,8 @@ export async function runSessionEvaluation(
         });
         break;
       }
+      failedJudges += 1;
+      lastFailureReason = redactText(err instanceof Error ? err.message : String(err)).slice(0, 400);
       recordAutomationStep(db, {
         runId: options.runId ?? null,
         stage: 'guard',
@@ -2519,7 +2653,7 @@ export async function runSessionEvaluation(
         targetKind: 'agent_session',
         targetId: sessionId,
         title: `Blind judge '${judge.id}' failed for session ${sessionId}`,
-        reason: redactText(err instanceof Error ? err.message : String(err)).slice(0, 400),
+        reason: lastFailureReason,
         status: 'warning',
       });
     }
@@ -2603,6 +2737,26 @@ export async function runSessionEvaluation(
         WHERE id = ?`,
     ).run(fusedTier, JSON.stringify(basisObj), evalRec.id);
   }
+
+  const runStatus: EvalJudgeRunSummary['status'] =
+    succeededJudges > 0 && failedJudges === 0 && skippedJudges === 0
+      ? 'completed'
+      : succeededJudges > 0
+        ? 'partial'
+        : budgetExceeded
+          ? 'budget_exceeded'
+          : failedJudges > 0
+            ? 'failed'
+            : 'skipped';
+  options.onRunSummary?.({
+    status: runStatus,
+    attempted: attemptedJudges,
+    succeeded: succeededJudges,
+    failed: failedJudges,
+    skipped: skippedJudges,
+    judgeModels: succeededJudgeModels,
+    reason: lastFailureReason,
+  });
 
   return getSessionEvalDetail(db, sessionId)!;
 }

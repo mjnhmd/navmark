@@ -1816,7 +1816,7 @@ export function createApiRoutes(db: Db): Hono {
       const status =
         result.code === 'ai_disabled' || result.code === 'no_evidence'
           ? 400
-          : result.code === 'evidence_changed'
+          : result.code === 'evidence_changed' || result.code === 'topic_changed'
             ? 409
             : result.code === 'budget_exceeded'
               ? 429

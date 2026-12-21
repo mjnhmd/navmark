@@ -133,6 +133,7 @@ export function EvolutionPage({
   const [savingBudget, setSavingBudget] = useState(false);
   const [runningSelfHeal, setRunningSelfHeal] = useState(false);
   const [syncingSessions, setSyncingSessions] = useState(false);
+  const [manualRefreshTick, setManualRefreshTick] = useState(0);
   const [editingWtPolicy, setEditingWtPolicy] = useState(false);
   const [policyDraft, setPolicyDraft] = useState({
     maxPerRepo: 2,
@@ -488,7 +489,15 @@ export function EvolutionPage({
               </button>
             ))}
           </div>
-          <button type="button" className="btn" disabled={loading} onClick={() => void loadAll()}>
+          <button
+            type="button"
+            className="btn"
+            disabled={loading}
+            onClick={() => {
+              setManualRefreshTick((n) => n + 1);
+              void loadAll();
+            }}
+          >
             {loading ? t('app.loading') : t('app.refresh')}
           </button>
         </div>
@@ -1556,6 +1565,7 @@ export function EvolutionPage({
       {tab === 'eval' ? (
         <EvaluationPanel
           windowDays={days}
+          refreshSignal={revision + manualRefreshTick}
           leaderboard={leaderboard}
           experience={experience}
           localLaunchEnabled={localLaunchEnabled}

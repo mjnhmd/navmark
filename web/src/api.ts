@@ -29,6 +29,7 @@ import type {
   EvalDimensionEntry,
   EvalDimensionKey,
   EvalJudgeConfig,
+  EvalJudgeRunSummary,
   EvalLeaderboardHardRow,
   EvalLeaderboardJudgeRow,
   EvalLeaderboardRoutineRow,
@@ -959,6 +960,7 @@ export type {
   EvalDimensionEntry,
   EvalDimensionKey,
   EvalJudgeConfig,
+  EvalJudgeRunSummary,
   EvalLeaderboardHardRow,
   EvalLeaderboardJudgeRow,
   EvalLeaderboardRoutineRow,
@@ -2800,6 +2802,7 @@ export interface SessionEvalResponse {
   status: 'evaluated' | 'staged' | 'none';
   evalDetail: SessionEvalDetail | null;
   stagedCandidate: EvalCandidateSnapshot | null;
+  canMarkOutcome?: boolean;
 }
 
 export function getSessionEvalApi(sessionId: string): Promise<SessionEvalResponse> {
@@ -2809,7 +2812,11 @@ export function getSessionEvalApi(sessionId: string): Promise<SessionEvalRespons
 export function runSessionEvalApi(
   sessionId: string,
   opts: { runJudges?: boolean; forceJudges?: boolean } = {},
-): Promise<{ evalDetail: SessionEvalDetail }> {
+): Promise<{
+  evalDetail: SessionEvalDetail;
+  canMarkOutcome?: boolean;
+  judgeRun?: EvalJudgeRunSummary;
+}> {
   return request(`/api/sessions/${encodeURIComponent(sessionId)}/eval`, {
     method: 'POST',
     body: opts,
@@ -2854,11 +2861,20 @@ export function listEvalSessionSummariesApi(opts: {
   projectKey?: string;
   modelId?: string;
   difficultyGroup?: EvalSessionSummaryDifficultyGroup;
+  difficultyTier?: EvalDifficultyTier;
   judgeModel?: string;
+  crossFamilyOnly?: boolean;
   limit?: number;
   offset?: number;
 } = {}): Promise<EvalSessionSummaryResponse> {
-  return request(`/api/eval/sessions${query({ view: 'summary', ...opts })}`);
+  const { crossFamilyOnly, ...rest } = opts;
+  return request(
+    `/api/eval/sessions${query({
+      view: 'summary',
+      ...rest,
+      ...(crossFamilyOnly ? { crossFamilyOnly: '1' } : {}),
+    })}`,
+  );
 }
 
 export function recompileTopicApi(topicId: number): Promise<{ ok: true; topic: TopicView }> {

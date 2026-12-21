@@ -30,7 +30,12 @@ import {
   getSessionHarvest,
   updateSessionHumanOutcome,
 } from '../../domain/sessionHarvest.js';
-import type { HumanOutcome, LocaleCode, ManagedWorktreeStatus } from '../../domain/types.js';
+import type {
+  EvalJudgeRunSummary,
+  HumanOutcome,
+  LocaleCode,
+  ManagedWorktreeStatus,
+} from '../../shared/types.js';
 import {
   commitCleanSessionChanges,
   getCleanWorkspaceDiff,
@@ -365,6 +370,7 @@ export function createSessionRoutes(db: Db): Hono {
       status: evalDetail ? 'evaluated' : stagedCandidate ? 'staged' : 'none',
       evalDetail,
       stagedCandidate,
+      canMarkOutcome: Boolean(harvest),
     });
   });
 
@@ -373,6 +379,7 @@ export function createSessionRoutes(db: Db): Hono {
     const id = decodeURIComponent(c.req.param('id'));
     const body = await readBody(c).catch(() => ({} as Body));
     const surface = await getActivePluginSurface();
+    let judgeRun: EvalJudgeRunSummary | undefined;
     const evalDetail = await runSessionEvaluation(db, id, {
       endReason: 'manual',
       runJudges: body.runJudges !== false,
@@ -380,8 +387,15 @@ export function createSessionRoutes(db: Db): Hono {
       pluginEvaluators: surface.sessionEvaluators,
       pluginContextFactory: (pluginId, signal) => createPluginContext(db, pluginId, signal),
       securityPolicy: surface.securityPolicy,
+      onRunSummary: (summary) => {
+        judgeRun = summary;
+      },
     });
-    return c.json({ evalDetail });
+    return c.json({
+      evalDetail,
+      canMarkOutcome: Boolean(getSessionHarvest(db, id)),
+      ...(judgeRun ? { judgeRun } : {}),
+    });
   });
 
   api.post('/sessions/:id/eval/findings/:reviewId/:findingId/verdict', async (c) => {
@@ -419,7 +433,14 @@ export function createSessionRoutes(db: Db): Hono {
       const rawGroup = c.req.query('difficultyGroup');
       const difficultyGroup =
         rawGroup === 'routine' || rawGroup === 'hard' || rawGroup === 'all' ? rawGroup : 'all';
+      const rawTier = c.req.query('difficultyTier');
+      const difficultyTier =
+        rawTier === 'L1' || rawTier === 'L2' || rawTier === 'L3' || rawTier === 'L4'
+          ? rawTier
+          : undefined;
       const judgeModel = c.req.query('judgeModel') || undefined;
+      const crossFamilyOnly =
+        c.req.query('crossFamilyOnly') === '1' || c.req.query('crossFamilyOnly') === 'true';
       const limit = Math.min(Math.max(Number(c.req.query('limit') ?? 10) || 10, 1), 100);
       const offset = Math.max(Number(c.req.query('offset') ?? 0) || 0, 0);
       return c.json(
@@ -429,9 +450,11 @@ export function createSessionRoutes(db: Db): Hono {
           difficultyGroup,
           limit,
           offset,
+          ...(difficultyTier ? { difficultyTier } : {}),
           ...(projectKey ? { projectKey } : {}),
           ...(modelId ? { modelId } : {}),
           ...(judgeModel ? { judgeModel } : {}),
+          ...(crossFamilyOnly ? { crossFamilyOnly: true } : {}),
         }),
       );
     }

@@ -6,6 +6,7 @@ import {
   getSystemEvalApi,
   listEvalSessionSummariesApi,
   updateSessionHumanOutcomeApi,
+  type EvalDifficultyTier,
   type EvalDimensionKey,
   type EvalJudgeConfig,
   type EvalLeaderboardSummary,
@@ -61,6 +62,7 @@ function compactDimCell(
 
 export interface EvaluationPanelProps {
   windowDays: 7 | 30;
+  refreshSignal?: number;
   leaderboard: EvalLeaderboardSummary | null;
   experience: ExperienceResponse | null;
   localLaunchEnabled: boolean;
@@ -70,8 +72,55 @@ export interface EvaluationPanelProps {
   onNotice?: (message: string) => void;
 }
 
+export interface EvalFilterState {
+  filter: EvalSessionSummaryFilter;
+  modelFilter: string;
+  difficultyGroup: EvalSessionSummaryDifficultyGroup;
+  difficultyTierFilter: EvalDifficultyTier | '';
+  judgeFilter: string;
+  judgeCrossFamilyOnly: boolean;
+  projectFilter: string;
+}
+
+export function computePreservedPageLimit(loadedCount: number, pageSize = PAGE_SIZE): number {
+  return Math.min(100, Math.max(pageSize, loadedCount));
+}
+
+export function createSummaryRequestGuard() {
+  let seq = 0;
+  return {
+    next(): number {
+      seq += 1;
+      return seq;
+    },
+    isCurrent(id: number): boolean {
+      return id === seq;
+    },
+  };
+}
+
+export function resolveEvalDrilldownState(target: EvalDrilldownTarget): EvalFilterState {
+  const judgeFilter = target.judgeModel ?? '';
+  return {
+    filter: target.filter ?? 'all',
+    modelFilter: target.modelId ?? '',
+    difficultyGroup:
+      target.difficultyGroup ??
+      (target.difficultyTier === 'L3' || target.difficultyTier === 'L4'
+        ? 'hard'
+        : target.difficultyTier === 'L1' || target.difficultyTier === 'L2'
+          ? 'routine'
+          : 'all'),
+    difficultyTierFilter: target.difficultyTier ?? '',
+    judgeFilter,
+    judgeCrossFamilyOnly: Boolean(judgeFilter && target.crossFamilyOnly),
+    projectFilter: target.projectKey ?? '',
+  };
+}
+
 export function EvaluationPanel({
   windowDays,
+  refreshSignal,
   leaderboard,
   experience,
   localLaunchEnabled,
@@ -87,7 +136,9 @@ export function EvaluationPanel({
   const [modelFilter, setModelFilter] = useState<string>('');
   const [difficultyGroup, setDifficultyGroup] =
     useState<EvalSessionSummaryDifficultyGroup>('all');
+  const [difficultyTierFilter, setDifficultyTierFilter] = useState<EvalDifficultyTier | ''>('');
   const [judgeFilter, setJudgeFilter] = useState<string>('');
+  const [judgeCrossFamilyOnly, setJudgeCrossFamilyOnly] = useState<boolean>(false);
   const [projectFilter, setProjectFilter] = useState<string>('');
 
   const [summaryRes, setSummaryRes] = useState<EvalSessionSummaryResponse | null>(null);
@@ -106,11 +157,22 @@ export function EvaluationPanel({
   const [evalEnabled, setEvalEnabled] = useState<boolean>(true);
   const didInitialAutoExpand = useRef(false);
   const didAutoFallbackEmpty = useRef(false);
+  const summaryReqGuardRef = useRef(createSummaryRequestGuard());
+  const loadedCountRef = useRef(PAGE_SIZE);
+  const expandedSessionIdRef = useRef<string | null>(null);
+  const activeWindowDaysRef = useRef<7 | 30>(windowDays);
+  const prevRefreshSignalRef = useRef<number | undefined>(refreshSignal);
+  const detailsMapRef = useRef(detailsMap);
+
+  loadedCountRef.current = Math.max(PAGE_SIZE, items.length);
+  expandedSessionIdRef.current = expandedSessionId;
+  activeWindowDaysRef.current = windowDays;
+  detailsMapRef.current = detailsMap;
 
   const loadSessionDetail = useCallback(async (sessionId: string, force = false) => {
     setDetailsMap((prev) => {
       if (!force && (prev[sessionId]?.data || prev[sessionId]?.loading)) return prev;
-      return { ...prev, [sessionId]: { loading: true } };
+      return { ...prev, [sessionId]: { loading: true, data: prev[sessionId]?.data } };
     });
     try {
       const res = await getSessionEvalApi(sessionId);
@@ -127,9 +189,18 @@ export function EvaluationPanel({
   }, []);
 
   const loadSummaries = useCallback(
-    async (opts: { append?: boolean; offset?: number; overrideFilter?: EvalSessionSummaryFilter } = {}) => {
+    async (
+      opts: {
+        append?: boolean;
+        offset?: number;
+        limit?: number;
+        overrideFilter?: EvalSessionSummaryFilter;
+      } = {},
+    ) => {
+      const reqId = summaryReqGuardRef.current.next();
       const activeFilter = opts.overrideFilter ?? filter;
       const offset = opts.offset ?? 0;
+      const limit = Math.min(100, Math.max(1, opts.limit ?? PAGE_SIZE));
       if (opts.append) setLoadingMore(true);
       else setListLoading(true);
 
@@ -138,12 +209,16 @@ export function EvaluationPanel({
           windowDays,
           filter: activeFilter,
           difficultyGroup,
-          limit: PAGE_SIZE,
+          limit,
           offset,
+          ...(difficultyTierFilter ? { difficultyTier: difficultyTierFilter } : {}),
           ...(modelFilter ? { modelId: modelFilter } : {}),
           ...(judgeFilter ? { judgeModel: judgeFilter } : {}),
+          ...(judgeFilter && judgeCrossFamilyOnly ? { crossFamilyOnly: true } : {}),
           ...(projectFilter ? { projectKey: projectFilter } : {}),
         });
+        if (!summaryReqGuardRef.current.isCurrent(reqId)) return;
+
         setSummaryRes(res);
         setListError(null);
 
@@ -158,6 +233,7 @@ export function EvaluationPanel({
           !modelFilter &&
           !judgeFilter &&
           !projectFilter &&
+          !difficultyTierFilter &&
           difficultyGroup === 'all'
         ) {
           didAutoFallbackEmpty.current = true;
@@ -180,18 +256,50 @@ export function EvaluationPanel({
           }
         }
       } catch (err) {
+        if (!summaryReqGuardRef.current.isCurrent(reqId)) return;
         setListError(describeError(err).text);
       } finally {
-        setListLoading(false);
-        setLoadingMore(false);
+        if (summaryReqGuardRef.current.isCurrent(reqId)) {
+          setListLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
-    [windowDays, filter, difficultyGroup, modelFilter, judgeFilter, projectFilter, loadSessionDetail],
+    [
+      windowDays,
+      filter,
+      difficultyGroup,
+      difficultyTierFilter,
+      modelFilter,
+      judgeFilter,
+      judgeCrossFamilyOnly,
+      projectFilter,
+      loadSessionDetail,
+    ],
   );
+
+  const loadSummariesRef = useRef(loadSummaries);
+  loadSummariesRef.current = loadSummaries;
 
   useEffect(() => {
     void loadSummaries({ append: false, offset: 0 });
   }, [loadSummaries]);
+
+  useEffect(() => {
+    if (refreshSignal === undefined || refreshSignal === prevRefreshSignalRef.current) return;
+    prevRefreshSignalRef.current = refreshSignal;
+    const preserveLimit = computePreservedPageLimit(loadedCountRef.current);
+    const currentExpanded = expandedSessionIdRef.current;
+    setDetailsMap((prev) =>
+      currentExpanded && prev[currentExpanded]
+        ? { [currentExpanded]: prev[currentExpanded]! }
+        : {},
+    );
+    void loadSummariesRef.current({ append: false, offset: 0, limit: preserveLimit });
+    if (currentExpanded) {
+      void loadSessionDetail(currentExpanded, true);
+    }
+  }, [refreshSignal, loadSessionDetail]);
 
   useEffect(() => {
     if (!localLaunchEnabled) return;
@@ -211,12 +319,19 @@ export function EvaluationPanel({
   }, [localLaunchEnabled]);
 
   const refreshLocalMetrics = useCallback(async () => {
+    const reqWindow = activeWindowDaysRef.current;
+    const preserveLimit = computePreservedPageLimit(loadedCountRef.current);
     const [lb] = await Promise.all([
-      getEvalLeaderboardApi({ windowDays }).catch(() => null),
-      loadSummaries({ append: false, offset: 0 }),
+      getEvalLeaderboardApi({ windowDays: reqWindow }).catch(() => null),
+      loadSummariesRef.current({ append: false, offset: 0, limit: preserveLimit }),
     ]);
-    if (lb) onLeaderboardUpdated(lb);
-  }, [windowDays, loadSummaries, onLeaderboardUpdated]);
+    if (lb && activeWindowDaysRef.current === reqWindow) {
+      onLeaderboardUpdated(lb);
+    }
+  }, [onLeaderboardUpdated]);
+
+  const refreshLatestRef = useRef(refreshLocalMetrics);
+  refreshLatestRef.current = refreshLocalMetrics;
 
   const handleToggleExpand = (sessionId: string) => {
     if (expandedSessionId === sessionId) {
@@ -231,18 +346,18 @@ export function EvaluationPanel({
     setQuickBusySession(sessionId);
     try {
       await updateSessionHumanOutcomeApi(sessionId, outcome);
-      setDetailsMap((prev) => {
-        const cur = prev[sessionId]?.data;
-        if (!cur) return prev;
-        return { ...prev, [sessionId]: { data: { ...cur, humanOutcome: outcome } } };
-      });
       onNotice?.(
         pick(
           `Updated acceptance to "${humanOutcomeLabel(outcome, pick)}".`,
           `已将验收状态更新为「${humanOutcomeLabel(outcome, pick)}」。`,
         ),
       );
-      await refreshLocalMetrics();
+      const shouldReloadDetail =
+        expandedSessionIdRef.current === sessionId || Boolean(detailsMapRef.current[sessionId]?.data);
+      await Promise.all([
+        shouldReloadDetail ? loadSessionDetail(sessionId, true) : Promise.resolve(),
+        refreshLatestRef.current(),
+      ]);
     } catch (err) {
       onNotice?.(describeError(err).text);
     } finally {
@@ -251,18 +366,24 @@ export function EvaluationPanel({
   };
 
   const handleDrilldown = (target: EvalDrilldownTarget) => {
+    const next = resolveEvalDrilldownState(target);
     setSubView('recent');
-    setFilter(target.filter ?? 'all');
-    setModelFilter(target.modelId ?? '');
-    setDifficultyGroup(target.difficultyGroup ?? 'all');
-    setJudgeFilter(target.judgeModel ?? '');
+    setFilter(next.filter);
+    setModelFilter(next.modelFilter);
+    setDifficultyGroup(next.difficultyGroup);
+    setDifficultyTierFilter(next.difficultyTierFilter);
+    setJudgeFilter(next.judgeFilter);
+    setJudgeCrossFamilyOnly(next.judgeCrossFamilyOnly);
+    setProjectFilter(next.projectFilter);
     setExpandedSessionId(null);
   };
 
   const clearSecondaryFilters = () => {
     setModelFilter('');
     setDifficultyGroup('all');
+    setDifficultyTierFilter('');
     setJudgeFilter('');
+    setJudgeCrossFamilyOnly(false);
     setProjectFilter('');
   };
 
@@ -275,7 +396,11 @@ export function EvaluationPanel({
   };
 
   const hasSecondaryFilter = Boolean(
-    modelFilter || judgeFilter || projectFilter || difficultyGroup !== 'all',
+    modelFilter ||
+      judgeFilter ||
+      projectFilter ||
+      difficultyTierFilter ||
+      difficultyGroup !== 'all',
   );
 
   const availableModels = useMemo(() => {
@@ -286,8 +411,9 @@ export function EvaluationPanel({
       const m = it.modelId || it.harness;
       if (m) set.add(m);
     }
+    if (modelFilter) set.add(modelFilter);
     return [...set].sort();
-  }, [leaderboard, items]);
+  }, [leaderboard, items, modelFilter]);
 
   const availableProjects = useMemo(() => {
     const set = new Set<string>();
@@ -295,8 +421,9 @@ export function EvaluationPanel({
     for (const it of items) {
       if (it.projectKey) set.add(it.projectKey);
     }
+    if (projectFilter) set.add(projectFilter);
     return [...set].sort();
-  }, [leaderboard, items]);
+  }, [leaderboard, items, projectFilter]);
 
   return (
     <div className="evo-panel-stack eval-hub">
@@ -505,9 +632,10 @@ export function EvaluationPanel({
                   <span>{pick('Difficulty', '任务难度')}</span>
                   <select
                     value={difficultyGroup}
-                    onChange={(e) =>
-                      setDifficultyGroup(e.target.value as EvalSessionSummaryDifficultyGroup)
-                    }
+                    onChange={(e) => {
+                      setDifficultyGroup(e.target.value as EvalSessionSummaryDifficultyGroup);
+                      setDifficultyTierFilter('');
+                    }}
                   >
                     <option value="all">{pick('All levels', '全部难度')}</option>
                     <option value="routine">{pick('Routine (L1–L2)', '日常任务')}</option>
@@ -552,7 +680,18 @@ export function EvaluationPanel({
                   {pick('Model', '模型')}: {modelFilter} ✕
                 </button>
               ) : null}
-              {difficultyGroup !== 'all' ? (
+              {difficultyTierFilter ? (
+                <button
+                  type="button"
+                  className="eval-chip-btn is-active"
+                  onClick={() => {
+                    setDifficultyTierFilter('');
+                    setDifficultyGroup('all');
+                  }}
+                >
+                  {pick('Tier', '难度')}: {difficultyTierFilter} ✕
+                </button>
+              ) : difficultyGroup !== 'all' ? (
                 <button
                   type="button"
                   className="eval-chip-btn is-active"
@@ -568,7 +707,10 @@ export function EvaluationPanel({
                 <button
                   type="button"
                   className="eval-chip-btn is-active"
-                  onClick={() => setJudgeFilter('')}
+                  onClick={() => {
+                    setJudgeFilter('');
+                    setJudgeCrossFamilyOnly(false);
+                  }}
                 >
                   {pick('Judge', '评委')}: {judgeFilter} ✕
                 </button>
@@ -758,11 +900,11 @@ export function EvaluationPanel({
 
                       {isExpanded ? (
                         <div className="eval-session-expand-body">
-                          {detailState?.loading ? (
+                          {detailState?.loading && !detailState?.data ? (
                             <p className="muted" style={{ margin: 0 }}>
                               {pick('Loading blind review details…', '正在加载盲审详情…')}
                             </p>
-                          ) : detailState?.error ? (
+                          ) : detailState?.error && !detailState?.data ? (
                             <div className="eval-error-state">
                               <span>{detailState.error}</span>
                               <button
@@ -784,7 +926,7 @@ export function EvaluationPanel({
                                   ...prev,
                                   [row.sessionId]: { data: next },
                                 }));
-                                void refreshLocalMetrics();
+                                void refreshLatestRef.current();
                               }}
                               onNotice={onNotice}
                             />

@@ -45,8 +45,19 @@ import { ItemExternalOrigins } from './ItemExternalOrigins';
 import { ItemPlainOverview } from './ItemPlainOverview';
 import { LaunchButtons } from './LaunchButtons';
 import { QuickTagBar, type QuickTagFeedback } from './QuickTagBar';
-import { SessionEvalCard } from './SessionEvalCard';
+import { describeJudgeRunNotice, SessionEvalCard } from './SessionEvalCard';
 import { BlockedBadge, StatusBadge } from './StatusBadge';
+
+export function resolveDrawerCanMarkOutcome(
+  sessionEvalRes: Pick<SessionEvalResponse, 'canMarkOutcome'> | null | undefined,
+  activeSessionId: string | null | undefined,
+  harvestSessionId: string | null | undefined,
+): boolean {
+  if (typeof sessionEvalRes?.canMarkOutcome === 'boolean') {
+    return sessionEvalRes.canMarkOutcome;
+  }
+  return Boolean(activeSessionId && harvestSessionId && harvestSessionId === activeSessionId);
+}
 
 export interface DrawerStatusFeedback {
   tone: 'ok' | 'error';
@@ -316,8 +327,13 @@ export function ItemWorkbenchDrawer({
     setEvalBusy('run');
     try {
       const res = await runSessionEvalApi(activeSession.sessionId, { forceJudges: true });
-      setSessionEvalRes({ status: 'evaluated', evalDetail: res.evalDetail, stagedCandidate: null });
-      onNotice?.(pick('Session evaluation updated.', '会话体检卡已生成。'));
+      setSessionEvalRes((prev) => ({
+        status: 'evaluated',
+        evalDetail: res.evalDetail,
+        stagedCandidate: null,
+        canMarkOutcome: res.canMarkOutcome ?? prev?.canMarkOutcome,
+      }));
+      onNotice?.(describeJudgeRunNotice(res.judgeRun, pick));
     } catch (err) {
       onNotice?.(describeError(err).text);
     } finally {
@@ -326,6 +342,11 @@ export function ItemWorkbenchDrawer({
   };
 
   const evalDetail: SessionEvalDetail | null = sessionEvalRes?.evalDetail ?? null;
+  const canMarkEvalOutcome = resolveDrawerCanMarkOutcome(
+    sessionEvalRes,
+    activeSession?.sessionId,
+    harvest?.sessionId,
+  );
 
   const subSessions = useMemo(() => {
     if (!data) return [];
@@ -1561,7 +1582,7 @@ export function ItemWorkbenchDrawer({
                       {evalDetail?.eval.modelId ? (
                         <span className="badge mono">{evalDetail.eval.modelId}</span>
                       ) : null}
-                      {localLaunchEnabled ? (
+                      {localLaunchEnabled && !evalDetail ? (
                         <button
                           type="button"
                           className="btn btn-quiet"
@@ -1570,9 +1591,7 @@ export function ItemWorkbenchDrawer({
                         >
                           {evalBusy === 'run'
                             ? pick('Evaluating…', '体检中…')
-                            : evalDetail
-                              ? t('eval.reEvaluate')
-                              : t('eval.generateCard')}
+                            : t('eval.generateCard')}
                         </button>
                       ) : null}
                     </div>
@@ -1594,11 +1613,16 @@ export function ItemWorkbenchDrawer({
                     <SessionEvalCard
                       sessionId={activeSession.sessionId}
                       detail={evalDetail}
-                      canMarkOutcome
+                      canMarkOutcome={canMarkEvalOutcome}
                       localLaunchEnabled={localLaunchEnabled}
                       compact
                       onDetailUpdated={(next) => {
-                        setSessionEvalRes({ status: 'evaluated', evalDetail: next, stagedCandidate: null });
+                        setSessionEvalRes((prev) => ({
+                          status: 'evaluated',
+                          evalDetail: next,
+                          stagedCandidate: null,
+                          canMarkOutcome: prev?.canMarkOutcome,
+                        }));
                       }}
                       onOutcomeUpdated={() => {
                         if (item) void loadDetail(item.id, true);

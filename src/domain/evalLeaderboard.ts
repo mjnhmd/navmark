@@ -272,6 +272,7 @@ export function computeEvalLeaderboard(
       passedCount: number;
       awaitingVerificationCount: number;
       failedCount: number;
+      abandonedCount: number;
       survivals: number[];
       rescueWins: number;
       scores: number[];
@@ -289,6 +290,7 @@ export function computeEvalLeaderboard(
         passedCount: 0,
         awaitingVerificationCount: 0,
         failedCount: 0,
+        abandonedCount: 0,
         survivals: [],
         rescueWins: 0,
         scores: [],
@@ -300,17 +302,21 @@ export function computeEvalLeaderboard(
       r.verification_tier === 'host_attested' ||
       r.verification_tier === 'hook_attested' ||
       r.verification_tier === 'human';
+    const abandoned = r.human_outcome === 'abandoned';
     const explicitFailed =
-      r.reverted === 1 ||
-      r.review_verdict === 'block' ||
-      r.human_outcome === 'rolled_back' ||
-      r.human_outcome === 'reworked';
-    const passed = !explicitFailed && (r.human_outcome === 'accepted' || verified);
-    if (passed) {
+      !abandoned &&
+      (r.reverted === 1 ||
+        r.review_verdict === 'block' ||
+        r.human_outcome === 'rolled_back' ||
+        r.human_outcome === 'reworked');
+    const passed = !abandoned && !explicitFailed && (r.human_outcome === 'accepted' || verified);
+    if (abandoned) {
+      acc.abandonedCount += 1;
+    } else if (passed) {
       acc.passedCount += 1;
     } else if (explicitFailed) {
       acc.failedCount += 1;
-    } else if (r.human_outcome !== 'abandoned') {
+    } else {
       acc.awaitingVerificationCount += 1;
     }
 
@@ -356,6 +362,7 @@ export function computeEvalLeaderboard(
         passedCount: acc.passedCount,
         awaitingVerificationCount: acc.awaitingVerificationCount,
         failedCount: acc.failedCount,
+        abandonedCount: acc.abandonedCount,
         passRate:
           acc.totalCount > 0 ? Number((acc.passedCount / acc.totalCount).toFixed(4)) : null,
         survivalRate7d: mean(acc.survivals),
@@ -378,13 +385,14 @@ export function computeEvalLeaderboard(
   // ------------------------------------------------------------------ 3. Judge Board
   const judgeReviewRows = db
     .prepare<{
+      judge_id: string;
       judge_model: string;
       judge_family: string;
       findings_json: string;
       filtered_no_triple_count: number;
       fn_penalized: number;
     }>(
-      `SELECT r.judge_model, r.judge_family, r.findings_json,
+      `SELECT r.judge_id, r.judge_model, r.judge_family, r.findings_json,
               r.filtered_no_triple_count, r.fn_penalized
          FROM session_eval_review r
          JOIN latest_session_eval se ON se.id = r.eval_id
@@ -400,6 +408,7 @@ export function computeEvalLeaderboard(
       acc = {
         judgeModel: r.judge_model,
         judgeFamily: r.judge_family,
+        judgeIds: [],
         reviewsCount: 0,
         validFindingsCount: 0,
         confirmedCount: 0,
@@ -408,6 +417,9 @@ export function computeEvalLeaderboard(
         fnPenalizedCount: 0,
       };
       judgeMap.set(key, acc);
+    }
+    if (r.judge_id && !acc.judgeIds!.includes(r.judge_id)) {
+      acc.judgeIds!.push(r.judge_id);
     }
     acc.reviewsCount += 1;
     const findings = parseJsonArray<EvalReviewFindingItem>(r.findings_json);

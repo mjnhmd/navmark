@@ -6,10 +6,23 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 
 import { EvalMemoryPanel } from '../../web/src/components/EvalMemoryPanel.js';
-import { EvalModelComparison } from '../../web/src/components/EvalModelComparison.js';
+import {
+  EvalModelComparison,
+  mergeConfiguredJudges,
+} from '../../web/src/components/EvalModelComparison.js';
+import {
+  computePreservedPageLimit,
+  createSummaryRequestGuard,
+  resolveEvalDrilldownState,
+} from '../../web/src/components/EvaluationPanel.js';
 import { ItemExternalOrigins } from '../../web/src/components/ItemExternalOrigins.js';
 import { ItemPlainOverview } from '../../web/src/components/ItemPlainOverview.js';
-import { SessionEvalCard } from '../../web/src/components/SessionEvalCard.js';
+import { resolveDrawerCanMarkOutcome } from '../../web/src/components/ItemWorkbenchDrawer.js';
+import {
+  describeJudgeRunNotice,
+  SessionEvalCard,
+  submitSessionOutcomeAndRefresh,
+} from '../../web/src/components/SessionEvalCard.js';
 import {
   normalizeOriginImages,
   safeOriginImageUrl,
@@ -498,6 +511,235 @@ describe('web/ Workbench 2.0 purification, schema-driven components & bilingual 
     expect(html).not.toContain('findings_json');
     expect(html).not.toContain('静滤');
     expect(html).not.toContain('N&lt;5');
+    applyLocaleToDocument('en');
+  });
+
+  it('regression: judge merge keeps unreviewed same-family models, hard breakdown shows abandoned/not-met, drilldown resets project, and outcome refreshes detail', async () => {
+    // I9: same-family unreviewed model must NOT be hidden; judge_id & -ga aliases still merge cleanly
+    const merged = mergeConfiguredJudges(
+      [
+        {
+          judgeModel: 'family-large',
+          judgeFamily: 'google',
+          judgeIds: ['j-google-large'],
+          reviewsCount: 4,
+          validFindingsCount: 2,
+          confirmedCount: 1,
+          falsePositiveCount: 0,
+          filteredNoTripleCount: 0,
+          fnPenalizedCount: 0,
+        },
+        {
+          judgeModel: 'deepseek-v4.1-flash-1214',
+          judgeFamily: 'deepseek',
+          judgeIds: ['j-ds'],
+          reviewsCount: 2,
+          validFindingsCount: 0,
+          confirmedCount: 0,
+          falsePositiveCount: 0,
+          filteredNoTripleCount: 0,
+          fnPenalizedCount: 0,
+        },
+        {
+          judgeModel: 'gpt-6.1-terra-2026-10-26',
+          judgeFamily: 'openai',
+          judgeIds: ['j-gpt'],
+          reviewsCount: 3,
+          validFindingsCount: 1,
+          confirmedCount: 1,
+          falsePositiveCount: 0,
+          filteredNoTripleCount: 0,
+          fnPenalizedCount: 0,
+        },
+      ],
+      [
+        { id: 'j-google-large', kind: 'openai-compatible', model: 'family-large', family: 'google' },
+        { id: 'j-google-flash', kind: 'openai-compatible', model: 'family-flash', family: 'google' },
+        { id: 'j-ds', kind: 'openai-compatible', model: 'deepseek-v4-flash', family: 'deepseek' },
+        { id: 'j-gpt', kind: 'openai-compatible', model: 'gpt-6.1-terra-ga', family: 'openai' },
+      ],
+    );
+    expect(merged.map((m) => m.judgeModel)).toEqual([
+      'family-large',
+      'deepseek-v4.1-flash-1214',
+      'gpt-6.1-terra-2026-10-26',
+      'family-flash',
+    ]);
+    expect(merged.find((m) => m.judgeModel === 'family-flash')?.configuredOnly).toBe(true);
+
+    // I7 + I9 rendering check
+    applyLocaleToDocument('zh-CN');
+    const compHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(EvalModelComparison, {
+          windowDays: 30,
+          configuredJudges: [
+            { id: 'j-google-large', kind: 'openai-compatible', model: 'family-large', family: 'google' },
+            { id: 'j-google-flash', kind: 'openai-compatible', model: 'family-flash', family: 'google' },
+          ],
+          leaderboard: {
+            windowDays: 30,
+            totalEvaluatedSessions: 5,
+            routineBoard: [],
+            hardBoard: [
+              {
+                modelId: 'gpt-6.1-terra',
+                modelFamily: 'openai',
+                totalCount: 3,
+                passedCount: 1,
+                awaitingVerificationCount: 0,
+                failedCount: 1,
+                abandonedCount: 1,
+                passRate: 0.3333,
+                survivalRate7d: null,
+                survivalSamples: 0,
+                rescueWins: 0,
+                avgScoreDelta: null,
+              },
+            ],
+            judgeBoard: [
+              {
+                judgeModel: 'family-large',
+                judgeFamily: 'google',
+                judgeIds: ['j-google-large'],
+                reviewsCount: 2,
+                validFindingsCount: 1,
+                confirmedCount: 0,
+                falsePositiveCount: 0,
+                filteredNoTripleCount: 0,
+                fnPenalizedCount: 0,
+              },
+            ],
+            memoryContrast: [],
+            memoryGovernance: { topHelpful: [], staleMisleading: [], noisyFalseTrigger: [] },
+          },
+          onDrilldown: () => {},
+          onOpenSettings: () => {},
+        }),
+      ),
+    );
+    expect(compHtml).toContain('family-flash');
+    expect(compHtml).toContain('0 场（轮转待命）');
+    expect(compHtml).toContain('1 场未达标');
+    expect(compHtml).toContain('1 场已放弃');
+    expect(compHtml).not.toContain('返工/回滚');
+
+    // I8: drilldown state sets projectKey + difficultyTier for memory buckets, and clears stale projectKey for global leaderboards
+    const memDrill = resolveEvalDrilldownState({
+      filter: 'all',
+      projectKey: 'github.com/acme/repo-a',
+      difficultyTier: 'L3',
+    });
+    expect(memDrill.projectFilter).toBe('github.com/acme/repo-a');
+    expect(memDrill.difficultyTierFilter).toBe('L3');
+    expect(memDrill.difficultyGroup).toBe('hard');
+
+    const judgeDrill = resolveEvalDrilldownState({
+      filter: 'pending_findings',
+      judgeModel: 'judge-A',
+      crossFamilyOnly: true,
+    });
+    expect(judgeDrill.projectFilter).toBe('');
+    expect(judgeDrill.difficultyTierFilter).toBe('');
+    expect(judgeDrill.judgeCrossFamilyOnly).toBe(true);
+
+    // I4 + I5: preserved page limit & stale request sequence guard
+    expect(computePreservedPageLimit(20, 10)).toBe(20);
+    expect(computePreservedPageLimit(4, 10)).toBe(10);
+    expect(computePreservedPageLimit(140, 10)).toBe(100);
+    const guard = createSummaryRequestGuard();
+    const r1 = guard.next();
+    const r2 = guard.next();
+    expect(guard.isCurrent(r1)).toBe(false);
+    expect(guard.isCurrent(r2)).toBe(true);
+
+    // I6: drawer canMarkOutcome strictly requires matching session harvest or explicit API flag
+    expect(resolveDrawerCanMarkOutcome(null, 'sess-2', 'sess-1')).toBe(false);
+    expect(resolveDrawerCanMarkOutcome(null, 'sess-1', 'sess-1')).toBe(true);
+    expect(resolveDrawerCanMarkOutcome({ canMarkOutcome: false }, 'sess-1', 'sess-1')).toBe(false);
+    expect(resolveDrawerCanMarkOutcome({ canMarkOutcome: true }, 'sess-2', 'sess-1')).toBe(true);
+
+    // I3: outcome update refetches full detail so revoked memory verdicts replace stale 'helped'
+    const baseDetail = {
+      humanOutcome: 'pending' as const,
+      memories: [
+        {
+          id: 1,
+          evalId: 1,
+          sessionId: 'sess-rework',
+          projectKey: 'github.com/acme/demo',
+          assetKind: 'rule' as const,
+          assetId: '10',
+          mountMode: 'inline' as const,
+          codeRefFresh: true,
+          scopeOverlapped: true,
+          modelComplied: true,
+          verdict: 'helped' as const,
+          evalSource: 'blind_judge' as const,
+          evidence: 'followed',
+          evaluatedAt: '2026-12-21T10:00:00Z',
+        },
+      ],
+      reviews: [],
+      aggregatedDimensions: {
+        understanding: { score: null, status: 'no_judge' as const, panelSize: 0, sameFamilyOnly: false, notes: [] },
+        tool_use: { score: null, status: 'no_judge' as const, panelSize: 0, sameFamilyOnly: false, notes: [] },
+        reasoning: { score: 5 as const, status: 'scored' as const, panelSize: 1, sameFamilyOnly: false, notes: [] },
+        problem_solving: { score: null, status: 'no_judge' as const, panelSize: 0, sameFamilyOnly: false, notes: [] },
+      },
+      eval: { id: 1, sessionId: 'sess-rework' } as never,
+    };
+    const refreshedDetail = {
+      ...baseDetail,
+      humanOutcome: 'reworked' as const,
+      memories: [{ ...baseDetail.memories[0]!, verdict: 'confounded' as const }],
+      aggregatedDimensions: {
+        ...baseDetail.aggregatedDimensions,
+        reasoning: { score: 3 as const, status: 'scored' as const, panelSize: 1, sameFamilyOnly: false, notes: [] },
+      },
+    };
+    let fetchedAfterOutcome = false;
+    const updatedDetail = await submitSessionOutcomeAndRefresh('sess-rework', 'reworked', baseDetail, {
+      updateOutcome: async () => ({ harvest: {} as never }),
+      fetchEval: async () => {
+        fetchedAfterOutcome = true;
+        return { status: 'evaluated', evalDetail: refreshedDetail, stagedCandidate: null };
+      },
+    });
+    expect(fetchedAfterOutcome).toBe(true);
+    expect(updatedDetail.humanOutcome).toBe('reworked');
+    expect(updatedDetail.memories[0]?.verdict).toBe('confounded');
+    expect(updatedDetail.aggregatedDimensions.reasoning.score).toBe(3);
+
+    // Optional #2: judgeRun notices distinguish disabled/no_judges/failed from completed
+    const pickZh = (_en: string, zh: string) => zh;
+    expect(
+      describeJudgeRunNotice(
+        { status: 'disabled', attempted: 0, succeeded: 0, failed: 0, skipped: 0, judgeModels: [] },
+        pickZh,
+      ),
+    ).toContain('关闭');
+    expect(
+      describeJudgeRunNotice(
+        { status: 'no_judges', attempted: 0, succeeded: 0, failed: 0, skipped: 0, judgeModels: [] },
+        pickZh,
+      ),
+    ).toContain('没有可用的评委');
+    expect(
+      describeJudgeRunNotice(
+        { status: 'failed', attempted: 1, succeeded: 0, failed: 1, skipped: 0, judgeModels: [], reason: 'HTTP 503' },
+        pickZh,
+      ),
+    ).toContain('失败');
+    expect(
+      describeJudgeRunNotice(
+        { status: 'completed', attempted: 1, succeeded: 1, failed: 0, skipped: 0, judgeModels: ['gpt-6.1-terra'] },
+        pickZh,
+      ),
+    ).toContain('gpt-6.1-terra');
+
     applyLocaleToDocument('en');
   });
 });

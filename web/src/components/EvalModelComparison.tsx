@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import {
+  type EvalDifficultyTier,
   type EvalJudgeConfig,
+  type EvalLeaderboardJudgeRow,
   type EvalLeaderboardSummary,
   type EvalSessionSummaryDifficultyGroup,
   type EvalSessionSummaryFilter,
@@ -24,7 +26,60 @@ export interface EvalDrilldownTarget {
   filter?: EvalSessionSummaryFilter;
   modelId?: string;
   difficultyGroup?: EvalSessionSummaryDifficultyGroup;
+  difficultyTier?: EvalDifficultyTier;
   judgeModel?: string;
+  crossFamilyOnly?: boolean;
+  projectKey?: string;
+}
+
+export interface MergedJudgeRow {
+  key: string;
+  judgeModel: string;
+  judgeFamily: string;
+  reviewsCount: number;
+  validFindingsCount: number;
+  confirmedCount: number;
+  falsePositiveCount: number;
+  filteredNoTripleCount: number;
+  fnPenalizedCount: number;
+  configuredOnly: boolean;
+}
+
+export function mergeConfiguredJudges(
+  judgeRows: readonly EvalLeaderboardJudgeRow[],
+  configuredJudges: readonly EvalJudgeConfig[],
+): MergedJudgeRow[] {
+  const byKey = new Map<string, MergedJudgeRow>();
+  for (const j of judgeRows) {
+    const key = `${j.judgeModel}:${j.judgeFamily}`;
+    byKey.set(key, { ...j, key, configuredOnly: false });
+  }
+  for (const cfg of configuredJudges) {
+    const fam = cfg.family ?? 'unknown';
+    const gaStem = cfg.model.endsWith('-ga') ? cfg.model.slice(0, -3) : null;
+    const alreadyMatched = judgeRows.some(
+      (j) =>
+        (cfg.id && j.judgeIds?.includes(cfg.id)) ||
+        j.judgeModel === cfg.model ||
+        (gaStem !== null && (j.judgeModel === gaStem || j.judgeModel.startsWith(`${gaStem}-`))),
+    );
+    if (!alreadyMatched) {
+      const key = `cfg:${cfg.id}`;
+      byKey.set(key, {
+        key,
+        judgeModel: cfg.model,
+        judgeFamily: fam,
+        reviewsCount: 0,
+        validFindingsCount: 0,
+        confirmedCount: 0,
+        falsePositiveCount: 0,
+        filteredNoTripleCount: 0,
+        fnPenalizedCount: 0,
+        configuredOnly: true,
+      });
+    }
+  }
+  return [...byKey.values()];
 }
 
 export interface EvalModelComparisonProps {
@@ -55,53 +110,7 @@ export function EvalModelComparison({
   const hasHardSurvival = hardRows.some((r) => r.survivalRate7d !== null);
 
   // Merge configured judges with actual cross-family judge records in window
-  const mergedJudges = (() => {
-    const byModel = new Map<
-      string,
-      {
-        key: string;
-        judgeModel: string;
-        judgeFamily: string;
-        reviewsCount: number;
-        validFindingsCount: number;
-        confirmedCount: number;
-        falsePositiveCount: number;
-        filteredNoTripleCount: number;
-        fnPenalizedCount: number;
-        configuredOnly: boolean;
-      }
-    >();
-    for (const j of judgeRows) {
-      const key = `${j.judgeModel}:${j.judgeFamily}`;
-      byModel.set(key, { ...j, key, configuredOnly: false });
-    }
-    const coveredFamilies = new Set(judgeRows.map((j) => j.judgeFamily));
-    for (const cfg of configuredJudges) {
-      const fam = cfg.family ?? 'unknown';
-      const alreadyMatched = judgeRows.some(
-        (j) =>
-          j.judgeModel === cfg.model ||
-          j.judgeModel.startsWith(cfg.model.replace(/-ga$/, '')) ||
-          (fam !== 'unknown' && coveredFamilies.has(fam)),
-      );
-      if (!alreadyMatched) {
-        const key = `cfg:${cfg.id}`;
-        byModel.set(key, {
-          key,
-          judgeModel: cfg.model,
-          judgeFamily: fam,
-          reviewsCount: 0,
-          validFindingsCount: 0,
-          confirmedCount: 0,
-          falsePositiveCount: 0,
-          filteredNoTripleCount: 0,
-          fnPenalizedCount: 0,
-          configuredOnly: true,
-        });
-      }
-    }
-    return [...byModel.values()];
-  })();
+  const mergedJudges = mergeConfiguredJudges(judgeRows, configuredJudges);
 
   return (
     <div className="evo-panel-stack">
@@ -303,12 +312,16 @@ export function EvalModelComparison({
                 {hardRows.map((row) => {
                   const awaiting = row.awaitingVerificationCount ?? 0;
                   const failed = row.failedCount ?? 0;
+                  const abandoned = row.abandonedCount ?? 0;
                   const breakdownParts: string[] = [];
                   if (awaiting > 0) {
                     breakdownParts.push(pick(`${awaiting} awaiting verification`, `${awaiting} 场待验证`));
                   }
                   if (failed > 0) {
-                    breakdownParts.push(pick(`${failed} reworked/reverted`, `${failed} 场返工/回滚`));
+                    breakdownParts.push(pick(`${failed} not met`, `${failed} 场未达标`));
+                  }
+                  if (abandoned > 0) {
+                    breakdownParts.push(pick(`${abandoned} abandoned`, `${abandoned} 场已放弃`));
                   }
                   return (
                     <tr key={row.modelId}>
@@ -333,7 +346,14 @@ export function EvalModelComparison({
                               )}
                         </button>
                         {breakdownParts.length > 0 ? (
-                          <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
+                          <div
+                            className="muted"
+                            style={{ fontSize: 11.5, marginTop: 2 }}
+                            title={pick(
+                              'Not met includes reworked, rolled back, reverted, or review-blocked sessions.',
+                              '未达标包含返工、已回滚、代码撤回或评审拦截场次。',
+                            )}
+                          >
                             {breakdownParts.join(' · ')}
                           </div>
                         ) : null}
@@ -469,6 +489,7 @@ export function EvalModelComparison({
                                   onDrilldown({
                                     filter: 'reviewed',
                                     judgeModel: row.judgeModel,
+                                    crossFamilyOnly: true,
                                   })
                                 }
                               >
@@ -503,6 +524,7 @@ export function EvalModelComparison({
                               onDrilldown({
                                 filter: 'pending_findings',
                                 judgeModel: row.judgeModel,
+                                crossFamilyOnly: true,
                               })
                             }
                           >
@@ -542,8 +564,8 @@ export function EvalModelComparison({
           <p>
             <strong>{pick('Routine vs Complex denominators', '日常与高难通过率口径区别')}</strong>：
             {pick(
-              'Routine first-pass rate divides strictly by confirmed sessions (excluding awaiting acceptance). Complex delivery rate divides by all complex sessions and shows awaiting-verification vs reworked counts separately so missing checks are never mistaken for failures.',
-              '日常一次通过率严格只用已验收场次作分母；高难达标率以全部高难场次作分母，并同步拆出「待验证」与「返工/回滚」场次，避免把尚未验证误当成失败。',
+              'Routine first-pass rate divides strictly by confirmed sessions (excluding awaiting acceptance). Complex delivery rate divides by all complex sessions and shows awaiting-verification, not-met (reworked/rolled back/reverted/review-blocked), and abandoned counts separately so missing checks are never mistaken for failures.',
+              '日常一次通过率严格只用已验收场次作分母；高难达标率以全部高难场次作分母，并同步拆出「待验证」、「未达标」（含返工、已回滚、代码撤回或评审拦截）与「已放弃」场次，避免把尚未验证误当成失败。',
             )}
           </p>
           <p>

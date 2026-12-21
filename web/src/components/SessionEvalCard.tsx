@@ -1,15 +1,65 @@
 import { useState } from 'react';
 import {
   describeError,
+  getSessionEvalApi,
   runSessionEvalApi,
   submitEvalFindingVerdictApi,
   updateSessionHumanOutcomeApi,
   type EvalDimensionKey,
+  type EvalJudgeRunSummary,
   type EvalReviewFindingItem,
   type HumanOutcome,
   type SessionEvalDetail,
 } from '../api';
 import { useI18n } from '../i18n';
+
+export function describeJudgeRunNotice(
+  judgeRun: EvalJudgeRunSummary | undefined,
+  pick: (en: string, zh: string) => string,
+): string {
+  if (!judgeRun) {
+    return pick('Session evaluation updated.', '本场评测已更新。');
+  }
+  switch (judgeRun.status) {
+    case 'completed': {
+      const models = judgeRun.judgeModels.join(', ');
+      return models
+        ? pick(`Blind review completed (${models}).`, `本场盲审已完成（${models}）。`)
+        : pick('Blind review completed.', '本场盲审评测已完成。');
+    }
+    case 'partial':
+      return pick(
+        `Blind review partially completed (${judgeRun.succeeded} succeeded, ${judgeRun.failed + judgeRun.skipped} failed/skipped).`,
+        `部分评委完成了盲审（成功 ${judgeRun.succeeded} 位，失败或跳过 ${judgeRun.failed + judgeRun.skipped} 位）。`,
+      );
+    case 'disabled':
+      return pick(
+        'Blind review is disabled in System Settings; only baseline checks were updated.',
+        '盲审已在系统设置中关闭，本次仅更新了基础检查记录。',
+      );
+    case 'no_judges':
+      return pick(
+        'No available blind judge configured; only baseline checks were kept.',
+        '当前没有可用的评委配置，本次未执行盲审（可在系统设置中添加评委）。',
+      );
+    case 'budget_exceeded':
+      return pick(
+        'Blind review skipped: daily evaluation token budget has been reached.',
+        '盲审未执行：今日评测 Token 额度已达上限。',
+      );
+    case 'failed':
+      return pick(
+        `Blind judge execution failed${judgeRun.reason ? ` (${judgeRun.reason})` : ''}; previous card was kept.`,
+        `评委调用失败，未能产出新盲审结果${judgeRun.reason ? `（${judgeRun.reason}）` : ''}。`,
+      );
+    case 'skipped':
+    default:
+      return pick(
+        'Blind review was skipped for this session; baseline evaluation record is shown.',
+        '本场未执行新的评委盲审，当前展示已有检查记录。',
+      );
+  }
+}
 
 const DIMENSION_ORDER: EvalDimensionKey[] = [
   'understanding',
@@ -17,6 +67,22 @@ const DIMENSION_ORDER: EvalDimensionKey[] = [
   'reasoning',
   'problem_solving',
 ];
+
+export async function submitSessionOutcomeAndRefresh(
+  sessionId: string,
+  outcome: HumanOutcome,
+  fallbackDetail: SessionEvalDetail,
+  deps: {
+    updateOutcome?: typeof updateSessionHumanOutcomeApi;
+    fetchEval?: typeof getSessionEvalApi;
+  } = {},
+): Promise<SessionEvalDetail> {
+  const updateOutcome = deps.updateOutcome ?? updateSessionHumanOutcomeApi;
+  const fetchEval = deps.fetchEval ?? getSessionEvalApi;
+  await updateOutcome(sessionId, outcome);
+  const refreshed = await fetchEval(sessionId).catch(() => null);
+  return refreshed?.evalDetail ?? { ...fallbackDetail, humanOutcome: outcome };
+}
 
 export function formatStars(score: 1 | 3 | 5 | null): string {
   if (score === 5) return '★★★★★';
@@ -254,8 +320,8 @@ export function SessionEvalCard({
   const handleOutcome = async (outcome: HumanOutcome) => {
     setBusyKey(`outcome:${outcome}`);
     try {
-      await updateSessionHumanOutcomeApi(sessionId, outcome);
-      onDetailUpdated({ ...detail, humanOutcome: outcome });
+      const nextDetail = await submitSessionOutcomeAndRefresh(sessionId, outcome, detail);
+      onDetailUpdated(nextDetail);
       onOutcomeUpdated?.(outcome);
       setShowMoreOutcomes(false);
       onNotice?.(
@@ -276,7 +342,7 @@ export function SessionEvalCard({
     try {
       const res = await runSessionEvalApi(sessionId, { runJudges: true, forceJudges: true });
       onDetailUpdated(res.evalDetail);
-      onNotice?.(pick('Blind review completed.', '本场盲审评测已完成。'));
+      onNotice?.(describeJudgeRunNotice(res.judgeRun, pick));
     } catch (err) {
       onNotice?.(describeError(err).text);
     } finally {

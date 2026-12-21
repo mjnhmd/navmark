@@ -1580,6 +1580,7 @@ export interface EvalLeaderboardHardRow {
   passedCount: number;
   awaitingVerificationCount?: number;
   failedCount?: number;
+  abandonedCount?: number;
   passRate: number | null;
   survivalRate7d: number | null;
   survivalSamples: number;
@@ -1639,9 +1640,27 @@ export interface EvalSessionSummaryResponse {
   };
 }
 
+export interface EvalJudgeRunSummary {
+  status:
+    | 'completed'
+    | 'partial'
+    | 'disabled'
+    | 'no_judges'
+    | 'budget_exceeded'
+    | 'failed'
+    | 'skipped';
+  attempted: number;
+  succeeded: number;
+  failed: number;
+  skipped: number;
+  judgeModels: string[];
+  reason?: string | null;
+}
+
 export interface EvalLeaderboardJudgeRow {
   judgeModel: string;
   judgeFamily: string;
+  judgeIds?: string[];
   reviewsCount: number;
   validFindingsCount: number;
   confirmedCount: number;

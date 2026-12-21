@@ -1011,9 +1011,9 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
         title: string,
         model: string,
         family: string,
-        tier: 'L1' | 'L3',
+        tier: 'L1' | 'L2' | 'L3' | 'L4',
         withHarvest: boolean,
-        humanOutcome: 'pending' | 'reworked' = 'pending',
+        humanOutcome: 'pending' | 'accepted' | 'reworked' | 'rolled_back' | 'abandoned' = 'pending',
       ) => {
         upsertAgentSession(db, {
           sessionId: sid,
@@ -1101,7 +1101,7 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
       expect(sumJson.counts).toEqual({
         evaluated: 3,
         reviewed: 1,
-        pendingOutcome: 2,
+        pendingOutcome: 1,
         pendingFindings: 1,
         sessionsWithPendingFindings: 1,
       });
@@ -1112,6 +1112,23 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
       expect(sumJson.evals[0]?.pendingFindingCount).toBe(1);
       expect(sumJson.evals[0]?.judgeModels).toEqual(['claude-sonnet-5-5']);
       expect(sumJson.evals[0]?.dimensions.understanding?.score).toBe(5);
+
+      // I6: pending_outcome excludes sessions without session_harvest; GET /sessions/:id/eval reports canMarkOutcome
+      const pendingRes = await app.request('/api/eval/sessions?view=summary&windowDays=30&filter=pending_outcome&limit=10');
+      const pendingJson = (await pendingRes.json()) as {
+        evals: Array<{ sessionId: string; canMarkOutcome: boolean }>;
+        total: number;
+      };
+      expect(pendingJson.total).toBe(1);
+      expect(pendingJson.evals.map((e) => e.sessionId)).toEqual(['sum-hard-1']);
+
+      const noHarvestEvalRes = await app.request('/api/sessions/sum-routine-1/eval');
+      expect(noHarvestEvalRes.status).toBe(200);
+      expect(((await noHarvestEvalRes.json()) as { canMarkOutcome?: boolean }).canMarkOutcome).toBe(false);
+
+      const withHarvestEvalRes = await app.request('/api/sessions/sum-hard-1/eval');
+      expect(withHarvestEvalRes.status).toBe(200);
+      expect(((await withHarvestEvalRes.json()) as { canMarkOutcome?: boolean }).canMarkOutcome).toBe(true);
 
       // Filter = all includes session without harvest -> canMarkOutcome = false
       const allRes = await app.request('/api/eval/sessions?view=summary&windowDays=30&filter=all&limit=10');
@@ -1129,7 +1146,8 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
       expect(legacyJson.evals.length).toBe(3);
       expect(legacyJson.counts).toBeUndefined();
 
-      // 2. Leaderboard hardBoard reports awaitingVerificationCount, failedCount & scoreSamples
+      // 2. Leaderboard hardBoard reports awaitingVerificationCount, failedCount, abandonedCount & scoreSamples,
+      //    and judgeBoard includes judgeIds (I9)
       const lbRes = await app.request('/api/eval/leaderboard?windowDays=30');
       expect(lbRes.status).toBe(200);
       const lbJson = (await lbRes.json()) as {
@@ -1139,7 +1157,12 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
           passedCount: number;
           awaitingVerificationCount?: number;
           failedCount?: number;
+          abandonedCount?: number;
           scoreSamples?: number;
+        }>;
+        judgeBoard: Array<{
+          judgeModel: string;
+          judgeIds?: string[];
         }>;
       };
       const gptHard = lbJson.hardBoard.find((r) => r.modelId === 'gpt-6.1-terra');
@@ -1147,7 +1170,121 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
       expect(gptHard?.passedCount).toBe(0);
       expect(gptHard?.awaitingVerificationCount).toBe(1);
       expect(gptHard?.failedCount).toBe(1);
+      expect(gptHard?.abandonedCount).toBe(0);
       expect(gptHard?.scoreSamples).toBe(1);
+      expect(lbJson.judgeBoard.find((j) => j.judgeModel === 'claude-sonnet-5-5')?.judgeIds).toEqual([
+        'j-claude',
+      ]);
+
+      // I2 + I7 + I8: per-judge pending drilldown, abandoned hard-task split, and projectKey+difficultyTier drilldown
+      const evalJ1 = seedSess('judge-s1', 'Judge split 1', 'gpt-6.1-terra', 'openai', 'L3', true, 'pending');
+      const evalJ2 = seedSess('judge-s2', 'Judge split 2', 'gpt-6.1-terra', 'openai', 'L4', true, 'pending');
+      const evalJ3 = seedSess('judge-s3', 'Judge same-family', 'claude-opus-5-5', 'anthropic', 'L3', true, 'pending');
+      const insertReview = (
+        evalId: number,
+        sid: string,
+        judgeId: string,
+        judgeModel: string,
+        sameFamily: 0 | 1,
+        findings: unknown[],
+      ) => {
+        db.prepare(
+          `INSERT INTO session_eval_review (
+             eval_id, session_id, judge_id, judge_runtime, judge_model, judge_family,
+             same_family, panel_size, snapshot_mode, blind_packet_digest, proposed_difficulty,
+             dimensions_json, findings_json, filtered_no_triple_count, fn_penalized, created_at, updated_at
+           ) VALUES (?, ?, ?, 'api:openai-compatible', ?, 'anthropic',
+             ?, 2, 'diff_only_snapshot', 'digest-j', 'L3', '[]', ?, 0, 0, ?, ?)`,
+        ).run(evalId, sid, judgeId, judgeModel, sameFamily, JSON.stringify(findings), now, now);
+      };
+      const mkFinding = (id: string) => ({
+        findingId: id,
+        severity: 'should_fix',
+        filePath: 'src/base.ts',
+        lineStart: 2,
+        trigger: `Trigger ${id}`,
+        consequence: `Consequence ${id}`,
+      });
+      // S1: Judge-A has 1 pending, Judge-B has 1 pending
+      insertReview(evalJ1, 'judge-s1', 'ja', 'judge-A', 0, [mkFinding('A1')]);
+      insertReview(evalJ1, 'judge-s1', 'jb', 'judge-B', 0, [mkFinding('B1')]);
+      // S2: Judge-A has 0 pending, Judge-B has 1 pending
+      insertReview(evalJ2, 'judge-s2', 'ja', 'judge-A', 0, []);
+      insertReview(evalJ2, 'judge-s2', 'jb', 'judge-B', 0, [mkFinding('B2')]);
+      // S3: Judge-A has 1 pending on same_family=1 review
+      insertReview(evalJ3, 'judge-s3', 'ja', 'judge-A', 1, [mkFinding('A-sf')]);
+
+      const judgeAPendingRes = await app.request(
+        '/api/eval/sessions?view=summary&windowDays=30&filter=pending_findings&judgeModel=judge-A&crossFamilyOnly=1&limit=10',
+      );
+      const judgeAPendingJson = (await judgeAPendingRes.json()) as {
+        total: number;
+        evals: Array<{ sessionId: string; pendingFindingCount: number }>;
+      };
+      expect(judgeAPendingJson.total).toBe(1);
+      expect(judgeAPendingJson.evals).toHaveLength(1);
+      expect(judgeAPendingJson.evals[0]?.sessionId).toBe('judge-s1');
+      expect(judgeAPendingJson.evals[0]?.pendingFindingCount).toBe(1);
+
+      const judgeAReviewedRes = await app.request(
+        '/api/eval/sessions?view=summary&windowDays=30&filter=reviewed&judgeModel=judge-A&crossFamilyOnly=1&limit=10',
+      );
+      const judgeAReviewedJson = (await judgeAReviewedRes.json()) as {
+        total: number;
+        evals: Array<{ sessionId: string }>;
+      };
+      expect(judgeAReviewedJson.total).toBe(2);
+      expect(judgeAReviewedJson.evals.map((e) => e.sessionId).sort()).toEqual(['judge-s1', 'judge-s2']);
+
+      // I8: projectKey + exact difficultyTier=L4 excludes L3 sessions
+      const tierRes = await app.request(
+        '/api/eval/sessions?view=summary&windowDays=30&filter=all&projectKey=github.com/local/eval-p3&difficultyTier=L4&limit=10',
+      );
+      const tierJson = (await tierRes.json()) as {
+        total: number;
+        evals: Array<{ sessionId: string; difficultyTier: string }>;
+      };
+      expect(tierJson.total).toBe(1);
+      expect(tierJson.evals[0]?.sessionId).toBe('judge-s2');
+      expect(tierJson.evals[0]?.difficultyTier).toBe('L4');
+
+      // I7: abandoned hard tasks never count as passed and reconcile in abandonedCount
+      const ab1 = seedSess('ab-hard-1', 'Abandoned verified', 'abandoned-model', 'google', 'L3', true, 'abandoned');
+      seedSess('ab-hard-2', 'Abandoned unverified', 'abandoned-model', 'google', 'L3', true, 'abandoned');
+      db.prepare("UPDATE session_eval SET verification_tier = 'host_attested' WHERE id = ?").run(ab1);
+      const abLb = computeEvalLeaderboard(db, { windowDays: 30 });
+      const abRow = abLb.hardBoard.find((r) => r.modelId === 'abandoned-model');
+      expect(abRow?.totalCount).toBe(2);
+      expect(abRow?.passedCount).toBe(0);
+      expect(abRow?.awaitingVerificationCount).toBe(0);
+      expect(abRow?.failedCount).toBe(0);
+      expect(abRow?.abandonedCount).toBe(2);
+
+      // Optional #2: POST /sessions/:id/eval distinguishes no_judges & disabled from completed
+      const noJudgesRunRes = await app.request('/api/sessions/sum-hard-1/eval', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ runJudges: true, forceJudges: true }),
+      });
+      expect(noJudgesRunRes.status).toBe(200);
+      const noJudgesRunJson = (await noJudgesRunRes.json()) as {
+        canMarkOutcome?: boolean;
+        judgeRun?: { status: string; attempted: number; succeeded: number };
+      };
+      expect(noJudgesRunJson.canMarkOutcome).toBe(true);
+      expect(noJudgesRunJson.judgeRun?.status).toBe('no_judges');
+      expect(noJudgesRunJson.judgeRun?.succeeded).toBe(0);
+
+      let disabledSummaryStatus: string | null = null;
+      await runSessionEvaluation(db, 'sum-hard-1', {
+        runJudges: true,
+        forceJudges: true,
+        evalConfigOverride: { enabled: false },
+        onRunSummary: (s) => {
+          disabledSummaryStatus = s.status;
+        },
+      });
+      expect(disabledSummaryStatus).toBe('disabled');
 
       // 3. Single-topic AI recompile: seed doc source + chunk + topic
       const projId = db
@@ -1191,6 +1328,57 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
       expect(okRecompile.ok).toBe(true);
       expect(okRecompile.topic?.verification).toBe('verified');
       expect(okRecompile.topic?.codeRefs).toBe(1);
+
+      // B1: concurrent human /write during AI transport must NOT be overwritten (returns topic_changed)
+      const humanConflictRes = await recompileTopicWithAi(db, topic.id, {
+        model: 'mock-ai',
+        transport: async () => {
+          const writeHttp = await app.request(`/api/knowledge/topics/${topic.id}/write`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              text: 'Corrected by maintainer',
+              verification: 'conflicted',
+              conflictNote: 'API path changed',
+              by: 'human:maintainer',
+            }),
+          });
+          expect(writeHttp.status).toBe(200);
+          return {
+            text: `Old automatic result citing [code:src/base.ts:1].`,
+            model: 'mock-ai',
+          };
+        },
+      });
+      expect(humanConflictRes.ok).toBe(false);
+      expect(humanConflictRes.code).toBe('topic_changed');
+      const afterHumanRace = showTopic(db, topic.id);
+      expect(afterHumanRace.summary).toBe('Corrected by maintainer');
+      expect(afterHumanRace.verification).toBe('conflicted');
+      expect(afterHumanRace.conflictNote).toBe('API path changed');
+
+      // I1: when stale evidence exists and AI output fails citation validation, evidence MUST remain stale!
+      db.prepare('UPDATE doc_chunk SET body = ? WHERE source_id = ?').run(
+        'Updated retry logic moved to src/base.ts line 2.',
+        Number(srcInfo.lastInsertRowid),
+      );
+      const staleBefore = showTopic(db, topic.id);
+      expect(staleBefore.staleEvidence).toBe(1);
+      expect(staleBefore.evidence[0]?.fresh).toBe(false);
+
+      const failedCitationRes = await recompileTopicWithAi(db, topic.id, {
+        model: 'mock-ai',
+        transport: async () => ({
+          text: 'Broken summary citing [code:src/nonexistent-file.ts:999].',
+          model: 'mock-ai',
+        }),
+      });
+      expect(failedCitationRes.ok).toBe(false);
+      expect(failedCitationRes.code).toBe('compile_failed');
+      const staleAfterFail = showTopic(db, topic.id);
+      expect(staleAfterFail.summary).toBe('Corrected by maintainer');
+      expect(staleAfterFail.staleEvidence).toBe(1);
+      expect(staleAfterFail.evidence[0]?.fresh).toBe(false);
 
       // Concurrency guard: if evidence changes during transport call, old summary is preserved
       const beforeMutate = showTopic(db, topic.id).summary;

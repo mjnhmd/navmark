@@ -700,6 +700,14 @@ export interface TopicWriteResult {
   error?: string;
 }
 
+class TopicFenceError extends Error {
+  readonly code: 'evidence_changed' | 'topic_changed';
+  constructor(code: 'evidence_changed' | 'topic_changed', message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
 export function recordTopicSummary(
   db: Db,
   topicId: number,
@@ -709,6 +717,7 @@ export function recordTopicSummary(
     conflictNote?: string | null;
     generatedBy?: string;
     assertFence?: () => void;
+    refreshLiveEvidenceDigests?: boolean;
   },
 ): TopicWriteResult {
   const row = db
@@ -764,12 +773,29 @@ export function recordTopicSummary(
     return { ok: false, error: resolvedCode.error };
   }
 
-  const evidenceDigest = computeEvidenceDigestFromLoaded(evidence);
+  let evidenceDigest = computeEvidenceDigestFromLoaded(evidence);
   const cDigest = resolvedCode.refs.length > 0 ? codeRefsDigest(resolvedCode.refs) : null;
   const now = nowIso();
 
   withTx(db, () => {
     input.assertFence?.();
+    if (input.refreshLiveEvidenceDigests) {
+      const liveChunks = db
+        .prepare<{ source_id: number; ordinal: number; heading: string; body: string }>(
+          `SELECT e.source_id, e.ordinal, c.heading, c.body
+             FROM knowledge_topic_evidence e
+             JOIN doc_chunk c ON c.source_id = e.source_id AND c.ordinal = e.ordinal
+            WHERE e.topic_id = ?`,
+        )
+        .all(topicId);
+      const updateEvDigest = db.prepare(
+        'UPDATE knowledge_topic_evidence SET chunk_digest = ? WHERE topic_id = ? AND source_id = ? AND ordinal = ?',
+      );
+      for (const ch of liveChunks) {
+        updateEvDigest.run(chunkFingerprint(ch.heading, ch.body), topicId, ch.source_id, ch.ordinal);
+      }
+      evidenceDigest = computeEvidenceDigestFromLoaded(loadTopicEvidence(db, topicId));
+    }
     db.prepare('DELETE FROM knowledge_topic_code_ref WHERE topic_id = ?').run(topicId);
     const insertCode = db.prepare(
       `INSERT INTO knowledge_topic_code_ref (
@@ -830,8 +856,46 @@ export function recordTopicSummary(
 export interface TopicRecompileResult {
   ok: boolean;
   topic?: TopicView;
-  code?: 'ai_disabled' | 'no_evidence' | 'evidence_changed' | 'budget_exceeded' | 'compile_failed';
+  code?:
+    | 'ai_disabled'
+    | 'no_evidence'
+    | 'evidence_changed'
+    | 'topic_changed'
+    | 'budget_exceeded'
+    | 'compile_failed';
   error?: string;
+}
+
+function topicStateFingerprint(db: Db, topicId: number): string | null {
+  const row = db
+    .prepare<{
+      summary: string | null;
+      summary_digest: string | null;
+      verification: string;
+      conflict_note: string | null;
+      generated_by: string | null;
+      generated_at: string | null;
+      updated_at: string;
+    }>(
+      `SELECT summary, summary_digest, verification, conflict_note, generated_by, generated_at, updated_at
+         FROM knowledge_topic
+        WHERE id = ?`,
+    )
+    .get(topicId);
+  if (!row) return null;
+  const hash = createHash('sha256');
+  hash.update(
+    JSON.stringify([
+      row.summary ?? null,
+      row.summary_digest ?? null,
+      row.verification,
+      row.conflict_note ?? null,
+      row.generated_by ?? null,
+      row.generated_at ?? null,
+      row.updated_at,
+    ]),
+  );
+  return hash.digest('hex').slice(0, 32);
 }
 
 function liveEvidenceDigest(db: Db, topicId: number): string {
@@ -880,6 +944,7 @@ export async function recompileTopicWithAi(
     };
   }
   const initialLiveDigest = liveEvidenceDigest(db, topicId);
+  const initialTopicFp = topicStateFingerprint(db, topicId);
 
   let transport = options.transport;
   let model = options.model;
@@ -923,29 +988,29 @@ export async function recompileTopicWithAi(
     return { ok: false, code: 'compile_failed', error: msg };
   }
 
-  // Concurrency guard: if source evidence or doc chunks changed while regenerating, preserve existing topic.
-  if (liveEvidenceDigest(db, topicId) !== initialLiveDigest) {
-    return {
-      ok: false,
-      code: 'evidence_changed',
-      error: 'Source evidence changed while regenerating; existing topic content was kept. Please retry.',
-    };
-  }
+  const assertConcurrentFence = (): void => {
+    if (liveEvidenceDigest(db, topicId) !== initialLiveDigest) {
+      throw new TopicFenceError(
+        'evidence_changed',
+        'Source evidence changed while regenerating; existing topic content was kept. Please retry.',
+      );
+    }
+    if (topicStateFingerprint(db, topicId) !== initialTopicFp) {
+      throw new TopicFenceError(
+        'topic_changed',
+        'Topic was updated or marked conflicted elsewhere while regenerating; newer content was kept. Please retry.',
+      );
+    }
+  };
 
-  // Refresh stored evidence chunk digests to match the live doc chunks just compiled.
-  const liveChunks = db
-    .prepare<{ source_id: number; ordinal: number; heading: string; body: string }>(
-      `SELECT e.source_id, e.ordinal, c.heading, c.body
-         FROM knowledge_topic_evidence e
-         JOIN doc_chunk c ON c.source_id = e.source_id AND c.ordinal = e.ordinal
-        WHERE e.topic_id = ?`,
-    )
-    .all(topicId);
-  const updateEvDigest = db.prepare(
-    'UPDATE knowledge_topic_evidence SET chunk_digest = ? WHERE topic_id = ? AND source_id = ? AND ordinal = ?',
-  );
-  for (const ch of liveChunks) {
-    updateEvDigest.run(chunkFingerprint(ch.heading, ch.body), topicId, ch.source_id, ch.ordinal);
+  // Early fence check before running validation/compile audit so concurrent updates return 409 cleanly.
+  try {
+    assertConcurrentFence();
+  } catch (err) {
+    if (err instanceof TopicFenceError) {
+      return { ok: false, code: err.code, error: err.message };
+    }
+    throw err;
   }
 
   const latestEvidence = loadTopicEvidence(db, topicId);
@@ -954,11 +1019,21 @@ export async function recompileTopicWithAi(
   const verification: TopicVerification =
     citations.length > 0 && hasCurrentEvidence ? 'verified' : 'unverified';
 
-  const writeRes = recordTopicSummary(db, topicId, {
-    summary: generatedText,
-    verification,
-    generatedBy: options.actor ?? `ai:${generatedModel}`,
-  });
+  let writeRes: TopicWriteResult;
+  try {
+    writeRes = recordTopicSummary(db, topicId, {
+      summary: generatedText,
+      verification,
+      generatedBy: options.actor ?? `ai:${generatedModel}`,
+      assertFence: assertConcurrentFence,
+      refreshLiveEvidenceDigests: true,
+    });
+  } catch (err) {
+    if (err instanceof TopicFenceError) {
+      return { ok: false, code: err.code, error: err.message };
+    }
+    throw err;
+  }
   if (!writeRes.ok || !writeRes.topic) {
     return {
       ok: false,

@@ -730,6 +730,8 @@ export function EvalMemoryPanel({
                           onClick={() =>
                             onDrilldown({
                               filter: 'all',
+                              projectKey: b.projectKey,
+                              difficultyTier: b.difficultyTier,
                               difficultyGroup:
                                 b.difficultyTier === 'L3' || b.difficultyTier === 'L4' ? 'hard' : 'routine',
                             })
