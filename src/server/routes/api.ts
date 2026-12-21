@@ -178,6 +178,7 @@ import {
   listTopics,
   projectKnowledgeNav,
   proposeTopics,
+  recompileTopicWithAi,
   recordTopicSummary,
   showTopic,
   synthesizeDeterministicTopicOutline,
@@ -1805,6 +1806,31 @@ export function createApiRoutes(db: Db): Hono {
           : {}),
       }),
     });
+  });
+
+  api.post('/knowledge/topics/:id/recompile', async (c) => {
+    if (!isOwnMachineRequest(c)) return localOnlyError(c);
+    const id = parseIntegerParam(c.req.param('id'), 'Topic ID');
+    const result = await recompileTopicWithAi(db, id);
+    if (!result.ok) {
+      const status =
+        result.code === 'ai_disabled' || result.code === 'no_evidence'
+          ? 400
+          : result.code === 'evidence_changed'
+            ? 409
+            : result.code === 'budget_exceeded'
+              ? 429
+              : 502;
+      return c.json(
+        {
+          ok: false,
+          code: result.code ?? 'compile_failed',
+          message: result.error ?? 'Topic recompilation failed',
+        },
+        status,
+      );
+    }
+    return c.json({ ok: true, topic: result.topic });
   });
 
   api.get('/knowledge/nav', (c) => {

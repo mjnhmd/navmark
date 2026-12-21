@@ -15,7 +15,9 @@
 import { createHash } from 'node:crypto';
 
 import { withTx, type Db } from '../db/index.js';
-import { assertSafeForLlm, type LlmMessage } from '../indexer/summarize.js';
+import { assertSafeForLlm, type LlmMessage, type LlmTransport } from '../indexer/summarize.js';
+import { aiConfigOf, createAiTransport, TokenBudgetExceededError } from './aiProvider.js';
+import { createDatabaseTelemetrySink } from './automationAudit.js';
 import { canonicalDocSources } from './checkouts.js';
 import {
   codeRefsDigest,
@@ -28,6 +30,7 @@ import {
 import { chunkFingerprint } from './docDigest.js';
 import { NotFoundError, ValidationError } from './errors.js';
 import { nowIso } from './ids.js';
+import { readInstallation } from './installation.js';
 import { classifyKnowledgePath } from './knowledge.js';
 import { recordCompileAttempt } from './knowledgeMetrics.js';
 import { redactText } from './projectKey.js';
@@ -822,6 +825,148 @@ export function recordTopicSummary(
     actor,
   });
   return { ok: true, topic: showTopic(db, topicId) };
+}
+
+export interface TopicRecompileResult {
+  ok: boolean;
+  topic?: TopicView;
+  code?: 'ai_disabled' | 'no_evidence' | 'evidence_changed' | 'budget_exceeded' | 'compile_failed';
+  error?: string;
+}
+
+function liveEvidenceDigest(db: Db, topicId: number): string {
+  const rows = db
+    .prepare<{
+      source_id: number;
+      ordinal: number;
+      role: string;
+      state: string;
+      heading: string | null;
+      body: string | null;
+    }>(
+      `SELECT e.source_id, e.ordinal, e.role, s.state, c.heading, c.body
+         FROM knowledge_topic_evidence e
+         JOIN source s ON s.id = e.source_id
+         LEFT JOIN doc_chunk c ON c.source_id = e.source_id AND c.ordinal = e.ordinal
+        WHERE e.topic_id = ?
+        ORDER BY e.source_id, e.ordinal`,
+    )
+    .all(topicId);
+  const hash = createHash('sha256');
+  for (const r of rows) {
+    const liveFp = r.heading !== null && r.body !== null ? chunkFingerprint(r.heading, r.body) : '';
+    hash.update(`${r.source_id}:${r.ordinal}:${r.role}:${r.state}:${liveFp}\n`);
+  }
+  return hash.digest('hex').slice(0, 32);
+}
+
+export async function recompileTopicWithAi(
+  db: Db,
+  topicId: number,
+  options: {
+    transport?: LlmTransport;
+    model?: string;
+    actor?: string;
+    timeoutMs?: number;
+  } = {},
+): Promise<TopicRecompileResult> {
+  const prompt = buildTopicPrompt(db, topicId);
+  const initialEvidence = loadTopicEvidence(db, topicId);
+  if (initialEvidence.length === 0) {
+    return {
+      ok: false,
+      code: 'no_evidence',
+      error: 'No source documentation evidence attached to this topic; update docs or re-scan first.',
+    };
+  }
+  const initialLiveDigest = liveEvidenceDigest(db, topicId);
+
+  let transport = options.transport;
+  let model = options.model;
+  if (!transport) {
+    const installAi = readInstallation().config?.ai;
+    const cfg = installAi
+      ? aiConfigOf(installAi, {
+          source: 'navmark_brain',
+          feature: 'knowledge_topic',
+          targetRef: `topic:${topicId}`,
+          sink: createDatabaseTelemetrySink(db),
+        })
+      : null;
+    if (!cfg) {
+      return {
+        ok: false,
+        code: 'ai_disabled',
+        error: 'AI is not configured; enable an OpenAI-compatible provider in System Settings to recompile topics.',
+      };
+    }
+    transport = createAiTransport({ ...cfg, timeoutMs: options.timeoutMs ?? 60_000 });
+    model = model ?? cfg.model;
+  }
+
+  let generatedText: string;
+  let generatedModel = model ?? 'ai';
+  try {
+    const res = await transport({
+      model: generatedModel,
+      messages: prompt.messages,
+      maxTokens: 4096,
+    });
+    generatedText = res.text;
+    if (res.model) generatedModel = res.model;
+  } catch (err) {
+    if (err instanceof TokenBudgetExceededError) {
+      return { ok: false, code: 'budget_exceeded', error: err.message };
+    }
+    const msg = err instanceof Error ? redactText(err.message) : 'Topic recompilation failed';
+    recordCompileAttempt(db, { topicId, ok: false, error: msg, actor: options.actor ?? 'ai:recompile' });
+    return { ok: false, code: 'compile_failed', error: msg };
+  }
+
+  // Concurrency guard: if source evidence or doc chunks changed while regenerating, preserve existing topic.
+  if (liveEvidenceDigest(db, topicId) !== initialLiveDigest) {
+    return {
+      ok: false,
+      code: 'evidence_changed',
+      error: 'Source evidence changed while regenerating; existing topic content was kept. Please retry.',
+    };
+  }
+
+  // Refresh stored evidence chunk digests to match the live doc chunks just compiled.
+  const liveChunks = db
+    .prepare<{ source_id: number; ordinal: number; heading: string; body: string }>(
+      `SELECT e.source_id, e.ordinal, c.heading, c.body
+         FROM knowledge_topic_evidence e
+         JOIN doc_chunk c ON c.source_id = e.source_id AND c.ordinal = e.ordinal
+        WHERE e.topic_id = ?`,
+    )
+    .all(topicId);
+  const updateEvDigest = db.prepare(
+    'UPDATE knowledge_topic_evidence SET chunk_digest = ? WHERE topic_id = ? AND source_id = ? AND ordinal = ?',
+  );
+  for (const ch of liveChunks) {
+    updateEvDigest.run(chunkFingerprint(ch.heading, ch.body), topicId, ch.source_id, ch.ordinal);
+  }
+
+  const latestEvidence = loadTopicEvidence(db, topicId);
+  const citations = parseCodeCitations(generatedText);
+  const hasCurrentEvidence = latestEvidence.some((e) => e.role === 'current');
+  const verification: TopicVerification =
+    citations.length > 0 && hasCurrentEvidence ? 'verified' : 'unverified';
+
+  const writeRes = recordTopicSummary(db, topicId, {
+    summary: generatedText,
+    verification,
+    generatedBy: options.actor ?? `ai:${generatedModel}`,
+  });
+  if (!writeRes.ok || !writeRes.topic) {
+    return {
+      ok: false,
+      code: 'compile_failed',
+      error: writeRes.error ?? 'Generated topic summary failed validation; existing content was kept.',
+    };
+  }
+  return { ok: true, topic: writeRes.topic };
 }
 
 export interface ProjectKnowledgeNav {

@@ -54,7 +54,13 @@ import {
   type EvalMemoryVerdict,
   type EvalModelFamily,
   type EvalReviewFindingItem,
+  type EvalSessionSummary,
+  type EvalSessionSummaryDifficultyGroup,
+  type EvalSessionSummaryFilter,
+  type EvalSessionSummaryResponse,
   type EvalSnapshotMode,
+  type EvalTaskKind,
+  type EvalVerificationTier,
   type HumanOutcome,
   type InstallationEvalConfig,
   type SessionEvalDetail,
@@ -983,6 +989,228 @@ export function listLatestSessionEvals(
     if (rec) results.push(rec);
   }
   return results;
+}
+
+export function listEvalSessionSummaries(
+  db: Db,
+  opts: {
+    windowDays?: number;
+    filter?: EvalSessionSummaryFilter;
+    projectKey?: string;
+    modelId?: string;
+    difficultyGroup?: EvalSessionSummaryDifficultyGroup;
+    judgeModel?: string;
+    limit?: number;
+    offset?: number;
+    now?: Date;
+  } = {},
+): EvalSessionSummaryResponse {
+  const windowDays = Math.min(Math.max(Math.round(opts.windowDays ?? 30), 1), 365);
+  const now = opts.now ?? new Date();
+  const since = new Date(now.getTime() - windowDays * 24 * 60 * 60 * 1000).toISOString();
+  const filter: EvalSessionSummaryFilter = opts.filter ?? 'reviewed';
+  const difficultyGroup: EvalSessionSummaryDifficultyGroup = opts.difficultyGroup ?? 'all';
+  const limit = Math.min(Math.max(Math.round(opts.limit ?? 10), 1), 100);
+  const offset = Math.max(Math.round(opts.offset ?? 0), 0);
+  const projectKey = opts.projectKey?.trim() || undefined;
+  const modelFilter = opts.modelId?.trim() || undefined;
+  const judgeFilter = opts.judgeModel?.trim() || undefined;
+
+  const baseClauses = ['se.evaluated_at >= ?'];
+  const baseParams: unknown[] = [since];
+  if (projectKey) {
+    baseClauses.push('se.project_key = ?');
+    baseParams.push(projectKey);
+  }
+  const whereSql = baseClauses.join(' AND ');
+
+  interface SummaryJoinRow {
+    id: number;
+    session_id: string;
+    item_id: string | null;
+    project_key: string | null;
+    harness: string;
+    model_id: string | null;
+    model_family: EvalModelFamily;
+    difficulty_tier: EvalDifficultyTier | null;
+    task_kind: EvalTaskKind;
+    verification_tier: EvalVerificationTier;
+    survival_rate_7d: number | null;
+    reverted: number;
+    evaluated_at: string;
+    item_title: string | null;
+    session_title: string | null;
+    last_user_message: string | null;
+    human_outcome: HumanOutcome | null;
+    has_harvest: number;
+  }
+
+  const rows = db
+    .prepare<SummaryJoinRow>(
+      `SELECT se.id,
+              se.session_id,
+              se.item_id,
+              se.project_key,
+              se.harness,
+              se.model_id,
+              se.model_family,
+              se.difficulty_tier,
+              se.task_kind,
+              se.verification_tier,
+              se.survival_rate_7d,
+              se.reverted,
+              se.evaluated_at,
+              i.title AS item_title,
+              s.title AS session_title,
+              s.last_user_message AS last_user_message,
+              sh.human_outcome AS human_outcome,
+              CASE WHEN sh.session_id IS NOT NULL THEN 1 ELSE 0 END AS has_harvest
+         FROM latest_session_eval se
+         LEFT JOIN agent_session s ON s.session_id = se.session_id
+         LEFT JOIN item i ON i.id = se.item_id
+         LEFT JOIN session_harvest sh ON sh.session_id = se.session_id
+        WHERE ${whereSql}
+        ORDER BY se.evaluated_at DESC, se.id DESC`,
+    )
+    .all(...baseParams);
+
+  const reviewRows = db
+    .prepare<{ eval_id: number; judge_model: string; findings_json: string }>(
+      `SELECT r.eval_id, r.judge_model, r.findings_json
+         FROM session_eval_review r
+         JOIN latest_session_eval se ON se.id = r.eval_id
+        WHERE ${whereSql}
+        ORDER BY r.id ASC`,
+    )
+    .all(...baseParams);
+
+  const reviewMeta = new Map<
+    number,
+    { judgeModels: string[]; reviewCount: number; findingCount: number; pendingFindingCount: number }
+  >();
+  for (const r of reviewRows) {
+    let meta = reviewMeta.get(r.eval_id);
+    if (!meta) {
+      meta = { judgeModels: [], reviewCount: 0, findingCount: 0, pendingFindingCount: 0 };
+      reviewMeta.set(r.eval_id, meta);
+    }
+    meta.reviewCount += 1;
+    if (r.judge_model && !meta.judgeModels.includes(r.judge_model)) {
+      meta.judgeModels.push(r.judge_model);
+    }
+    const findings = parseJsonArray<EvalReviewFindingItem>(r.findings_json);
+    meta.findingCount += findings.length;
+    for (const f of findings) {
+      if (!f.userVerdict) meta.pendingFindingCount += 1;
+    }
+  }
+
+  let reviewed = 0;
+  let pendingOutcome = 0;
+  let pendingFindings = 0;
+  let sessionsWithPendingFindings = 0;
+
+  for (const row of rows) {
+    const meta = reviewMeta.get(row.id);
+    if (meta && meta.reviewCount > 0) reviewed += 1;
+    if (meta && meta.pendingFindingCount > 0) {
+      pendingFindings += meta.pendingFindingCount;
+      sessionsWithPendingFindings += 1;
+    }
+    const outcome = row.human_outcome ?? 'pending';
+    if (outcome === 'pending') pendingOutcome += 1;
+  }
+
+  const filtered = rows.filter((row) => {
+    const meta = reviewMeta.get(row.id);
+    if (filter === 'reviewed' && (!meta || meta.reviewCount === 0)) return false;
+    if (filter === 'pending_findings' && (!meta || meta.pendingFindingCount === 0)) return false;
+    if (filter === 'pending_outcome' && (row.human_outcome ?? 'pending') !== 'pending') {
+      return false;
+    }
+    if (modelFilter) {
+      const effectiveModel = (row.model_id ?? '').trim() || row.harness;
+      if (effectiveModel !== modelFilter) return false;
+    }
+    if (difficultyGroup === 'routine') {
+      if (row.difficulty_tier !== 'L1' && row.difficulty_tier !== 'L2') return false;
+    } else if (difficultyGroup === 'hard') {
+      if (row.difficulty_tier !== 'L3' && row.difficulty_tier !== 'L4') return false;
+    }
+    if (judgeFilter && !(meta?.judgeModels.includes(judgeFilter) ?? false)) return false;
+    return true;
+  });
+
+  const pageRows = filtered.slice(offset, offset + limit);
+  const summaries: EvalSessionSummary[] = [];
+  for (const row of pageRows) {
+    const evalRec = getSessionEvalById(db, row.id);
+    if (!evalRec) continue;
+    const humanOutcome: HumanOutcome = row.human_outcome ?? 'pending';
+    const memories = listSessionMemoryEvals(db, evalRec.id);
+    const rawReviews = listSessionEvalReviews(db, evalRec.id);
+    const reviews = rawReviews.map((rev) => ({
+      ...rev,
+      dimensions: computeEffectiveReviewDimensions(evalRec, rev, memories, humanOutcome),
+    }));
+    const agg = aggregateDimensions(evalRec, reviews, memories, humanOutcome);
+    const meta = reviewMeta.get(row.id) ?? {
+      judgeModels: [],
+      reviewCount: 0,
+      findingCount: 0,
+      pendingFindingCount: 0,
+    };
+
+    const rawTitle =
+      row.item_title?.trim() ||
+      row.session_title?.trim() ||
+      row.last_user_message?.split(/\r?\n/)[0]?.trim() ||
+      '';
+    const shortRepo = row.project_key ? row.project_key.split('/').pop() || row.project_key : 'Session';
+    const title = rawTitle ? redactText(rawTitle).slice(0, 110) : `${shortRepo} · ${row.session_id.slice(0, 8)}`;
+
+    summaries.push({
+      id: row.id,
+      sessionId: row.session_id,
+      itemId: row.item_id,
+      title,
+      projectKey: row.project_key,
+      modelId: row.model_id,
+      modelFamily: row.model_family,
+      harness: row.harness,
+      difficultyTier: row.difficulty_tier,
+      taskKind: row.task_kind,
+      evaluatedAt: row.evaluated_at,
+      humanOutcome: row.has_harvest === 1 ? humanOutcome : null,
+      verificationTier: row.verification_tier,
+      canMarkOutcome: row.has_harvest === 1,
+      judgeModels: meta.judgeModels,
+      reviewCount: meta.reviewCount,
+      findingCount: meta.findingCount,
+      pendingFindingCount: meta.pendingFindingCount,
+      survivalRate7d: typeof row.survival_rate_7d === 'number' ? row.survival_rate_7d : null,
+      reverted: Number(row.reverted ?? 0) === 1,
+      dimensions: {
+        understanding: { score: agg.understanding.score, status: agg.understanding.status },
+        tool_use: { score: agg.tool_use.score, status: agg.tool_use.status },
+        reasoning: { score: agg.reasoning.score, status: agg.reasoning.status },
+        problem_solving: { score: agg.problem_solving.score, status: agg.problem_solving.status },
+      },
+    });
+  }
+
+  return {
+    evals: summaries,
+    total: filtered.length,
+    windowDays,
+    counts: {
+      evaluated: rows.length,
+      reviewed,
+      pendingOutcome,
+      pendingFindings,
+      sessionsWithPendingFindings,
+    },
+  };
 }
 
 /**

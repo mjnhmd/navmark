@@ -27,6 +27,12 @@ import {
   updateSessionHumanOutcome,
 } from '../../src/domain/sessionHarvest.js';
 import { settleSessionMemoryVerdicts } from '../../src/domain/sessionMemoryEval.js';
+import {
+  listTopics,
+  proposeTopics,
+  recompileTopicWithAi,
+  showTopic,
+} from '../../src/domain/topics.js';
 import { captureWorkspaceRunmark } from '../../src/domain/workspaceRunmark.js';
 import { createApp } from '../../src/server/app.js';
 import type { AgentRuntimePlugin } from '../../src/shared/pluginSdk.js';
@@ -988,6 +994,220 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
       } finally {
         parityDb.close();
       }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('serves lightweight GET /api/eval/sessions?view=summary, hardBoard breakdown, and POST /api/knowledge/topics/:id/recompile', async () => {
+    const { root, repoDir, db } = setupEnv();
+    try {
+      const app = createApp(db);
+      const now = new Date().toISOString();
+
+      // Seed 2 hard L3 sessions (1 awaiting verification, 1 explicit rework) + 1 routine L1 session
+      const seedSess = (
+        sid: string,
+        title: string,
+        model: string,
+        family: string,
+        tier: 'L1' | 'L3',
+        withHarvest: boolean,
+        humanOutcome: 'pending' | 'reworked' = 'pending',
+      ) => {
+        upsertAgentSession(db, {
+          sessionId: sid,
+          runtimePlugin: 'codex-cli',
+          cwd: repoDir,
+          projectKey: 'github.com/local/eval-p3',
+          title,
+          status: 'idle',
+          model,
+          settled: true,
+        });
+        if (withHarvest) {
+          db.prepare(
+            `INSERT INTO session_harvest (
+               session_id, project_key, harvest_source, human_outcome, created_at, updated_at
+             ) VALUES (?, 'github.com/local/eval-p3', 'hook_events', ?, ?, ?)`,
+          ).run(sid, humanOutcome, now, now);
+        }
+        const info = db
+          .prepare(
+            `INSERT INTO session_eval (
+               session_id, eval_epoch, project_key, harness, model_id, model_family,
+               end_reason, difficulty_tier, snapshot_mode, diff_files_count, evaluated_at
+             ) VALUES (?, 'ep-1', 'github.com/local/eval-p3', 'codex-cli', ?, ?, 'idle_lease', ?, 'diff_only_snapshot', 1, ?)`,
+          )
+          .run(sid, model, family, tier, now);
+        return Number(info.lastInsertRowid);
+      };
+
+      const evalAwait = seedSess('sum-hard-1', 'Fix retry jitter', 'gpt-6.1-terra', 'openai', 'L3', true, 'pending');
+      seedSess('sum-hard-2', 'Refactor cache lock', 'gpt-6.1-terra', 'openai', 'L3', true, 'reworked');
+      seedSess('sum-routine-1', 'Minor label tweak', 'claude-sonnet-5-5', 'anthropic', 'L1', false, 'pending');
+
+      // Attach a cross-family blind review with 1 pending finding on evalAwait
+      db.prepare(
+        `INSERT INTO session_eval_review (
+           eval_id, session_id, judge_id, judge_runtime, judge_model, judge_family,
+           same_family, panel_size, snapshot_mode, blind_packet_digest, proposed_difficulty,
+           dimensions_json, findings_json, filtered_no_triple_count, fn_penalized, created_at, updated_at
+         ) VALUES (?, 'sum-hard-1', 'j-claude', 'api:openai-compatible', 'claude-sonnet-5-5', 'anthropic',
+           0, 1, 'diff_only_snapshot', 'digest-1', 'L3', ?, ?, 0, 0, ?, ?)`,
+      ).run(
+        evalAwait,
+        JSON.stringify([
+          { dimension: 'understanding', baseAnchorScore: 5, penalizedByFindingIds: [], confidence: 'high', evidenceRefs: [], rationale: 'clear' },
+          { dimension: 'tool_use', baseAnchorScore: 5, penalizedByFindingIds: [], confidence: 'high', evidenceRefs: [], rationale: 'good' },
+          { dimension: 'reasoning', baseAnchorScore: 3, penalizedByFindingIds: ['F1'], confidence: 'high', evidenceRefs: [], rationale: 'missed edge' },
+          { dimension: 'problem_solving', baseAnchorScore: 3, penalizedByFindingIds: ['F1'], confidence: 'high', evidenceRefs: [], rationale: 'needs fix' },
+        ]),
+        JSON.stringify([
+          {
+            findingId: 'F1',
+            severity: 'should_fix',
+            filePath: 'src/base.ts',
+            lineStart: 5,
+            trigger: 'Negative timeout passed',
+            consequence: 'Immediate abort loop',
+          },
+        ]),
+        now,
+        now,
+      );
+
+      // 1. Summary view returns unified counts + accurate per-filter results
+      const sumRes = await app.request('/api/eval/sessions?view=summary&windowDays=30&filter=reviewed&limit=10');
+      expect(sumRes.status).toBe(200);
+      const sumJson = (await sumRes.json()) as {
+        evals: Array<{
+          sessionId: string;
+          title: string;
+          canMarkOutcome: boolean;
+          pendingFindingCount: number;
+          judgeModels: string[];
+          dimensions: Record<string, { score: number | null; status: string }>;
+        }>;
+        total: number;
+        counts: {
+          evaluated: number;
+          reviewed: number;
+          pendingOutcome: number;
+          pendingFindings: number;
+          sessionsWithPendingFindings: number;
+        };
+      };
+      expect(sumJson.counts).toEqual({
+        evaluated: 3,
+        reviewed: 1,
+        pendingOutcome: 2,
+        pendingFindings: 1,
+        sessionsWithPendingFindings: 1,
+      });
+      expect(sumJson.total).toBe(1);
+      expect(sumJson.evals[0]?.sessionId).toBe('sum-hard-1');
+      expect(sumJson.evals[0]?.title).toBe('Fix retry jitter');
+      expect(sumJson.evals[0]?.canMarkOutcome).toBe(true);
+      expect(sumJson.evals[0]?.pendingFindingCount).toBe(1);
+      expect(sumJson.evals[0]?.judgeModels).toEqual(['claude-sonnet-5-5']);
+      expect(sumJson.evals[0]?.dimensions.understanding?.score).toBe(5);
+
+      // Filter = all includes session without harvest -> canMarkOutcome = false
+      const allRes = await app.request('/api/eval/sessions?view=summary&windowDays=30&filter=all&limit=10');
+      const allJson = (await allRes.json()) as {
+        evals: Array<{ sessionId: string; canMarkOutcome: boolean }>;
+        counts: { evaluated: number };
+      };
+      expect(allJson.counts.evaluated).toBe(3);
+      expect(allJson.evals.find((e) => e.sessionId === 'sum-routine-1')?.canMarkOutcome).toBe(false);
+
+      // Legacy GET /api/eval/sessions stays backward-compatible
+      const legacyRes = await app.request('/api/eval/sessions?limit=5');
+      expect(legacyRes.status).toBe(200);
+      const legacyJson = (await legacyRes.json()) as { evals: unknown[]; counts?: unknown };
+      expect(legacyJson.evals.length).toBe(3);
+      expect(legacyJson.counts).toBeUndefined();
+
+      // 2. Leaderboard hardBoard reports awaitingVerificationCount, failedCount & scoreSamples
+      const lbRes = await app.request('/api/eval/leaderboard?windowDays=30');
+      expect(lbRes.status).toBe(200);
+      const lbJson = (await lbRes.json()) as {
+        hardBoard: Array<{
+          modelId: string;
+          totalCount: number;
+          passedCount: number;
+          awaitingVerificationCount?: number;
+          failedCount?: number;
+          scoreSamples?: number;
+        }>;
+      };
+      const gptHard = lbJson.hardBoard.find((r) => r.modelId === 'gpt-6.1-terra');
+      expect(gptHard?.totalCount).toBe(2);
+      expect(gptHard?.passedCount).toBe(0);
+      expect(gptHard?.awaitingVerificationCount).toBe(1);
+      expect(gptHard?.failedCount).toBe(1);
+      expect(gptHard?.scoreSamples).toBe(1);
+
+      // 3. Single-topic AI recompile: seed doc source + chunk + topic
+      const projId = db
+        .prepare<{ id: number }>("SELECT id FROM project WHERE project_key = 'github.com/local/eval-p3'")
+        .get()!.id;
+      const checkoutId = db
+        .prepare<{ id: number }>('SELECT id FROM checkout WHERE project_id = ? LIMIT 1')
+        .get(projId)!.id;
+      const srcInfo = db
+        .prepare(
+          `INSERT INTO source (kind, project_id, checkout_id, path, content_digest, body_text, byte_size, observed_at, state)
+           VALUES ('doc', ?, ?, 'docs/retry.md', 'dig-retry-1', 'Retry logic lives in src/base.ts line 1.', 40, ?, 'available')`,
+        )
+        .run(projId, checkoutId, now);
+      db.prepare(
+        `INSERT INTO doc_chunk (source_id, project_id, ordinal, heading, body, char_count, created_at)
+         VALUES (?, ?, 0, 'Retry Engine', 'Retry logic lives in src/base.ts line 1.', 40, ?)`,
+      ).run(Number(srcInfo.lastInsertRowid), projId, now);
+      proposeTopics(db, 'github.com/local/eval-p3', { synthesizeDeterministic: true });
+      const topic = listTopics(db, 'github.com/local/eval-p3')[0]!;
+      expect(topic).toBeTruthy();
+
+      // Without AI config, route returns 400 ai_disabled and preserves existing summary
+      const origSummary = showTopic(db, topic.id).summary;
+      const disabledRes = await app.request(`/api/knowledge/topics/${topic.id}/recompile`, {
+        method: 'POST',
+      });
+      expect(disabledRes.status).toBe(400);
+      const disabledJson = (await disabledRes.json()) as { ok: boolean; code: string };
+      expect(disabledJson.code).toBe('ai_disabled');
+      expect(showTopic(db, topic.id).summary).toBe(origSummary);
+
+      // With mock transport: verifies code citation and marks verified
+      const okRecompile = await recompileTopicWithAi(db, topic.id, {
+        model: 'mock-ai',
+        transport: async () => ({
+          text: `Retry Engine verified at [code:src/base.ts:1] and [s${Number(srcInfo.lastInsertRowid)}:c0].`,
+          model: 'mock-ai',
+        }),
+      });
+      expect(okRecompile.ok).toBe(true);
+      expect(okRecompile.topic?.verification).toBe('verified');
+      expect(okRecompile.topic?.codeRefs).toBe(1);
+
+      // Concurrency guard: if evidence changes during transport call, old summary is preserved
+      const beforeMutate = showTopic(db, topic.id).summary;
+      const conflictRes = await recompileTopicWithAi(db, topic.id, {
+        model: 'mock-ai',
+        transport: async () => {
+          db.prepare('UPDATE doc_chunk SET body = ? WHERE source_id = ?').run(
+            'Retry logic moved to src/new.ts line 99.',
+            Number(srcInfo.lastInsertRowid),
+          );
+          return { text: 'Stale output that must not overwrite', model: 'mock-ai' };
+        },
+      });
+      expect(conflictRes.ok).toBe(false);
+      expect(conflictRes.code).toBe('evidence_changed');
+      expect(showTopic(db, topic.id).summary).toBe(beforeMutate);
+      expect(root).toBeTruthy();
     } finally {
       db.close();
     }

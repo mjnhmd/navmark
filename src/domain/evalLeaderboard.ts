@@ -246,6 +246,7 @@ export function computeEvalLeaderboard(
           routineBucketMean !== null && mScore !== null
             ? Number((mScore - routineBucketMean).toFixed(2))
             : null,
+        scoreSamples: acc.scores.length,
       };
     })
     .sort(
@@ -269,6 +270,8 @@ export function computeEvalLeaderboard(
       modelFamily: EvalModelFamily;
       totalCount: number;
       passedCount: number;
+      awaitingVerificationCount: number;
+      failedCount: number;
       survivals: number[];
       rescueWins: number;
       scores: number[];
@@ -284,6 +287,8 @@ export function computeEvalLeaderboard(
         modelFamily: r.model_family,
         totalCount: 0,
         passedCount: 0,
+        awaitingVerificationCount: 0,
+        failedCount: 0,
         survivals: [],
         rescueWins: 0,
         scores: [],
@@ -295,13 +300,19 @@ export function computeEvalLeaderboard(
       r.verification_tier === 'host_attested' ||
       r.verification_tier === 'hook_attested' ||
       r.verification_tier === 'human';
-    const passed =
-      r.reverted === 0 &&
-      r.review_verdict !== 'block' &&
-      r.human_outcome !== 'rolled_back' &&
-      r.human_outcome !== 'reworked' &&
-      (r.human_outcome === 'accepted' || verified);
-    if (passed) acc.passedCount += 1;
+    const explicitFailed =
+      r.reverted === 1 ||
+      r.review_verdict === 'block' ||
+      r.human_outcome === 'rolled_back' ||
+      r.human_outcome === 'reworked';
+    const passed = !explicitFailed && (r.human_outcome === 'accepted' || verified);
+    if (passed) {
+      acc.passedCount += 1;
+    } else if (explicitFailed) {
+      acc.failedCount += 1;
+    } else if (r.human_outcome !== 'abandoned') {
+      acc.awaitingVerificationCount += 1;
+    }
 
     if (typeof r.survival_rate_7d === 'number') {
       acc.survivals.push(r.survival_rate_7d);
@@ -343,6 +354,8 @@ export function computeEvalLeaderboard(
         modelFamily: acc.modelFamily,
         totalCount: acc.totalCount,
         passedCount: acc.passedCount,
+        awaitingVerificationCount: acc.awaitingVerificationCount,
+        failedCount: acc.failedCount,
         passRate:
           acc.totalCount > 0 ? Number((acc.passedCount / acc.totalCount).toFixed(4)) : null,
         survivalRate7d: mean(acc.survivals),
@@ -352,6 +365,7 @@ export function computeEvalLeaderboard(
           hardBucketMean !== null && mScore !== null
             ? Number((mScore - hardBucketMean).toFixed(2))
             : null,
+        scoreSamples: acc.scores.length,
       };
     })
     .sort(

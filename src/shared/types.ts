@@ -1570,6 +1570,7 @@ export interface EvalLeaderboardRoutineRow {
   survivalRate7d: number | null;
   survivalSamples: number;
   avgScoreDelta: number | null;
+  scoreSamples?: number;
 }
 
 export interface EvalLeaderboardHardRow {
@@ -1577,11 +1578,65 @@ export interface EvalLeaderboardHardRow {
   modelFamily: EvalModelFamily;
   totalCount: number;
   passedCount: number;
+  awaitingVerificationCount?: number;
+  failedCount?: number;
   passRate: number | null;
   survivalRate7d: number | null;
   survivalSamples: number;
   rescueWins: number;
   avgScoreDelta: number | null;
+  scoreSamples?: number;
+}
+
+export type EvalSessionSummaryFilter =
+  | 'reviewed'
+  | 'pending_findings'
+  | 'pending_outcome'
+  | 'all';
+
+export type EvalSessionSummaryDifficultyGroup = 'routine' | 'hard' | 'all';
+
+export interface EvalSessionSummary {
+  id: number;
+  sessionId: string;
+  itemId: string | null;
+  title: string;
+  projectKey: string | null;
+  modelId: string | null;
+  modelFamily: EvalModelFamily;
+  harness: string;
+  difficultyTier: EvalDifficultyTier | null;
+  taskKind: EvalTaskKind;
+  evaluatedAt: string;
+  humanOutcome: HumanOutcome | null;
+  verificationTier: EvalVerificationTier;
+  canMarkOutcome: boolean;
+  judgeModels: string[];
+  reviewCount: number;
+  findingCount: number;
+  pendingFindingCount: number;
+  survivalRate7d: number | null;
+  reverted: boolean;
+  dimensions: Record<
+    EvalDimensionKey,
+    {
+      score: 1 | 3 | 5 | null;
+      status: 'scored' | 'na' | 'no_judge';
+    }
+  >;
+}
+
+export interface EvalSessionSummaryResponse {
+  evals: EvalSessionSummary[];
+  total: number;
+  windowDays: number;
+  counts: {
+    evaluated: number;
+    reviewed: number;
+    pendingOutcome: number;
+    pendingFindings: number;
+    sessionsWithPendingFindings: number;
+  };
 }
 
 export interface EvalLeaderboardJudgeRow {

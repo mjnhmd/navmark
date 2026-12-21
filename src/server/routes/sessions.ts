@@ -21,6 +21,7 @@ import { nowIso } from '../../domain/ids.js';
 import { readInstallation } from '../../domain/installation.js';
 import {
   getSessionEvalDetail,
+  listEvalSessionSummaries,
   listLatestSessionEvals,
   runSessionEvaluation,
   submitFindingFeedback,
@@ -405,6 +406,35 @@ export function createSessionRoutes(db: Db): Hono {
   api.get('/eval/sessions', (c) => {
     const projectKey = c.req.query('projectKey') || undefined;
     const modelId = c.req.query('modelId') || undefined;
+    if (c.req.query('view') === 'summary') {
+      const windowDays = Math.min(Math.max(Number(c.req.query('windowDays') ?? 30) || 30, 1), 365);
+      const rawFilter = c.req.query('filter');
+      const filter =
+        rawFilter === 'reviewed' ||
+        rawFilter === 'pending_findings' ||
+        rawFilter === 'pending_outcome' ||
+        rawFilter === 'all'
+          ? rawFilter
+          : 'reviewed';
+      const rawGroup = c.req.query('difficultyGroup');
+      const difficultyGroup =
+        rawGroup === 'routine' || rawGroup === 'hard' || rawGroup === 'all' ? rawGroup : 'all';
+      const judgeModel = c.req.query('judgeModel') || undefined;
+      const limit = Math.min(Math.max(Number(c.req.query('limit') ?? 10) || 10, 1), 100);
+      const offset = Math.max(Number(c.req.query('offset') ?? 0) || 0, 0);
+      return c.json(
+        listEvalSessionSummaries(db, {
+          windowDays,
+          filter,
+          difficultyGroup,
+          limit,
+          offset,
+          ...(projectKey ? { projectKey } : {}),
+          ...(modelId ? { modelId } : {}),
+          ...(judgeModel ? { judgeModel } : {}),
+        }),
+      );
+    }
     const limit = Math.min(Math.max(Number(c.req.query('limit') ?? 50) || 50, 1), 200);
     const evals = listLatestSessionEvals(db, {
       ...(projectKey ? { projectKey } : {}),

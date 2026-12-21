@@ -640,6 +640,7 @@ export function App() {
               {loaded && route.name === 'evolution' ? (
                 <EvolutionPage
                   tab={route.tab}
+                  localLaunchEnabled={launchLocal}
                   onNavigate={navigate}
                   onNotice={setNotice}
                 />

@@ -29,11 +29,22 @@ import type {
   EvalDimensionEntry,
   EvalDimensionKey,
   EvalJudgeConfig,
+  EvalLeaderboardHardRow,
+  EvalLeaderboardJudgeRow,
+  EvalLeaderboardRoutineRow,
   EvalLeaderboardSummary,
   EvalMemoryAssetKind,
+  EvalMemoryContrastBucket,
+  EvalMemoryGovernanceItem,
   EvalMemoryVerdict,
   EvalReviewFindingItem,
+  EvalSessionSummary,
+  EvalSessionSummaryDifficultyGroup,
+  EvalSessionSummaryFilter,
+  EvalSessionSummaryResponse,
   EvalSnapshotMode,
+  EvalTaskKind,
+  EvalVerificationTier,
   EvidenceRef,
   EvolutionPulse24h,
   EvolutionPulseStepSummary,
@@ -948,11 +959,22 @@ export type {
   EvalDimensionEntry,
   EvalDimensionKey,
   EvalJudgeConfig,
+  EvalLeaderboardHardRow,
+  EvalLeaderboardJudgeRow,
+  EvalLeaderboardRoutineRow,
   EvalLeaderboardSummary,
   EvalMemoryAssetKind,
+  EvalMemoryContrastBucket,
+  EvalMemoryGovernanceItem,
   EvalMemoryVerdict,
   EvalReviewFindingItem,
+  EvalSessionSummary,
+  EvalSessionSummaryDifficultyGroup,
+  EvalSessionSummaryFilter,
+  EvalSessionSummaryResponse,
   EvalSnapshotMode,
+  EvalTaskKind,
+  EvalVerificationTier,
   EvidenceRef,
   EvolutionPulse24h,
   EvolutionPulseStepSummary,
@@ -2824,6 +2846,26 @@ export function listEvalSessionsApi(opts: {
   limit?: number;
 } = {}): Promise<{ evals: SessionEvalRecord[] }> {
   return request(`/api/eval/sessions${query(opts)}`);
+}
+
+export function listEvalSessionSummariesApi(opts: {
+  windowDays?: number;
+  filter?: EvalSessionSummaryFilter;
+  projectKey?: string;
+  modelId?: string;
+  difficultyGroup?: EvalSessionSummaryDifficultyGroup;
+  judgeModel?: string;
+  limit?: number;
+  offset?: number;
+} = {}): Promise<EvalSessionSummaryResponse> {
+  return request(`/api/eval/sessions${query({ view: 'summary', ...opts })}`);
+}
+
+export function recompileTopicApi(topicId: number): Promise<{ ok: true; topic: TopicView }> {
+  return request(`/api/knowledge/topics/${topicId}/recompile`, {
+    method: 'POST',
+    timeoutMs: 90_000,
+  });
 }
 
 export function getEvalLeaderboardApi(opts: {
