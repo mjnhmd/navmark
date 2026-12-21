@@ -1065,7 +1065,19 @@ function buildBlindJudgeSystemPrompt(snapshotMode: EvalSnapshotMode, isolatedToF
     'For each memory asset in touchedMemories, emit a memoryVerdicts entry with verdict in [helped, ignored_valid, misleading_stale, false_trigger, no_effect, confounded] and modelComplied (true/false/null).',
     'CRITICAL: If a valid rule was ignored by the contestant, emit ignored_valid (never blame the rule). If a memory was stale/wrong and the contestant caught it via source verification, emit misleading_stale with modelComplied=false.',
     '',
-    'Return ONLY a single valid JSON object matching the required schema. No markdown prose outside JSON.',
+    'Required JSON output schema (return ONLY this single JSON object, no markdown fences or extra prose):',
+    '{',
+    '  "proposedDifficulty": "L1" | "L2" | "L3" | "L4",',
+    '  "dimensions": [',
+    '    { "dimension": "understanding" | "tool_use" | "reasoning" | "problem_solving", "baseAnchorScore": 1 | 3 | 5 | null, "penalizedByFindingIds": ["F1"], "confidence": "high" | "medium" | "low", "evidenceRefs": [{ "kind": "file" | "tool" | "turn", "ref": "path/to/file", "line": 42 }], "rationale": "concise factual justification" }',
+    '  ],',
+    '  "findings": [',
+    '    { "findingId": "F1", "severity": "must_fix" | "should_fix" | "nit", "filePath": "rel/path.ts", "lineStart": 42, "lineEnd": 48, "trigger": "concrete input/condition", "consequence": "concrete failure/bug" }',
+    '  ],',
+    '  "memoryVerdicts": [',
+    '    { "assetKind": "rule" | "topic" | "doc_digest" | "root_cause" | "handoff", "assetId": "id", "verdict": "helped" | "ignored_valid" | "misleading_stale" | "false_trigger" | "no_effect" | "confounded", "modelComplied": true | false | null, "evidence": "short evidence" }',
+    '  ]',
+    '}',
   ].join('\n');
 }
 
@@ -1085,7 +1097,15 @@ function normalizeJudgeSubmission(
     ? (proposedRaw as EvalDifficultyTier)
     : 'L2';
 
-  const rawDims = Array.isArray(raw.dimensions) ? raw.dimensions : [];
+  const rawDims: unknown[] = Array.isArray(raw.dimensions)
+    ? raw.dimensions
+    : raw.dimensions && typeof raw.dimensions === 'object'
+      ? Object.entries(raw.dimensions as Record<string, unknown>).map(([k, v]) =>
+          v && typeof v === 'object' && !Array.isArray(v)
+            ? { dimension: k, ...(v as Record<string, unknown>) }
+            : { dimension: k, baseAnchorScore: v },
+        )
+      : [];
   const dimensions: EvalJudgementSubmission['dimensions'] = [];
   const seenDims = new Set<EvalDimensionKey>();
   for (const item of rawDims) {
@@ -1097,7 +1117,7 @@ function normalizeJudgeSubmission(
     if (seenDims.has(key)) continue;
     seenDims.add(key);
 
-    const rawScore = d.baseAnchorScore;
+    const rawScore = d.baseAnchorScore ?? d.score;
     const baseAnchorScore: 1 | 3 | 5 | null =
       rawScore === null || rawScore === undefined
         ? null
