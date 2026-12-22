@@ -9,6 +9,7 @@ import { runCodeSurvivalPatrol } from '../domain/codeSurvival.js';
 import {
   drainPendingEvalEscalations,
   ensureEvalAutoEscalateCutover,
+  reconcileEscalationVerdicts,
 } from '../domain/evalEscalation.js';
 import { ensureInboxAutoDispatchCutoverMs } from '../domain/inbox.js';
 import {
@@ -199,6 +200,13 @@ export function startMaintenanceScheduler(
       if (!stopped) {
         const evalCfg = readInstallation().config?.eval ?? defaultEvalConfig();
         if (evalCfg.enabled) {
+          // Write verification verdicts back to the ledger BEFORE dispatching anything new, so a
+          // confirmed false positive cannot be re-escalated in the same tick.
+          try {
+            reconcileEscalationVerdicts(db, { shouldStop: () => stopped });
+          } catch {
+            // ignore verdict reconcile failure; next tick retries
+          }
           const surface = await getActivePluginSurface().catch(() => null);
           await drainPendingBlindEvaluations(db, {
             batchLimit: 3,

@@ -192,6 +192,30 @@ describe('Host-Driven AgentRuntimePlugin SPI, Git Guards, Worktree Quotas & Mult
     });
     expect(pushRes.status).not.toBe(0);
     expect(pushRes.stderr).toContain('NavMark Guard: git push is blocked');
+
+    // The `core.hooksPath` hook alone is bypassable: `-c core.hooksPath=` and `--no-verify` both
+    // skip it (both were verified to push successfully before the PATH shim was added). The shim
+    // intercepts the `git` command itself, so these must be blocked too.
+    for (const bypassArgs of [
+      ['-c', 'core.hooksPath=', 'push', 'origin', 'main'],
+      ['push', '--no-verify', 'origin', 'main'],
+    ]) {
+      const bypass = spawnSync('git', bypassArgs, {
+        cwd: repoDir,
+        env: guardedEnv,
+        encoding: 'utf8',
+      });
+      expect(bypass.status).not.toBe(0);
+      expect(bypass.stderr).toContain('NavMark Guard: git push is blocked');
+    }
+
+    // Non-push git commands still work through the shim.
+    const statusRes = spawnSync('git', ['status', '--porcelain'], {
+      cwd: repoDir,
+      env: guardedEnv,
+      encoding: 'utf8',
+    });
+    expect(statusRes.status).toBe(0);
   });
 
   it('allocates isolated worktrees when primary checkout is dirty, downgrades to read-only on quota exhaustion, and sweeps clean finished worktrees', async () => {

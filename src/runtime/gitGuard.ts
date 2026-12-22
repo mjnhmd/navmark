@@ -23,6 +23,8 @@ export interface InstalledGitHooksGuard {
   prePushPath: string;
   chainedHooks: string[];
   envOverrides: Record<string, string>;
+  /** Directory prepended to `PATH` holding a `git` shim that refuses `push`. */
+  shimBinDir: string;
 }
 
 function shellSingleQuote(raw: string): string {
@@ -129,10 +131,51 @@ export function installReadOnlyGitHooksGuard(
   }
 
   const gitConfigOverrides = appendGitConfigEnv(baseEnv, 'core.hooksPath', absHooksDir);
+  // The `core.hooksPath` hook above is NOT sufficient on its own: `git -c core.hooksPath= push`
+  // and `git push --no-verify` both skip it (both verified to push successfully). A `git` shim
+  // earlier in `PATH` intercepts the command itself, so those bypasses cannot reach a real push.
+  // Residual gap: an absolute `/usr/bin/git push` skips the shim; the Claude adapter's
+  // `--disallowedTools "Bash(git push*)"` covers that for Claude sessions, Codex relies on this.
+  const shimBinDir = join(absHooksDir, 'bin');
+  mkdirSync(shimBinDir, { recursive: true, mode: 0o700 });
+  const shimPath = join(shimBinDir, 'git');
+  if (existsSync(shimPath)) {
+    try {
+      chmodSync(shimPath, 0o700);
+    } catch {
+      // ignore chmod errors before unlink
+    }
+    unlinkSync(shimPath);
+  }
+  writeFileSync(
+    shimPath,
+    [
+      '#!/bin/sh',
+      '# NavMark Guard: block push inside automated agent runtime sessions.',
+      'for arg in "$@"; do',
+      '  case "$arg" in',
+      '    push)',
+      '      echo "NavMark Guard: git push is blocked inside automated agent runtime sessions." >&2',
+      '      exit 1',
+      '      ;;',
+      '  esac',
+      'done',
+      'exec /usr/bin/git "$@"',
+      '',
+    ].join('\n'),
+    { encoding: 'utf8', mode: 0o555 },
+  );
+  try {
+    chmodSync(shimPath, 0o555);
+  } catch {
+    // ignore platform chmod differences
+  }
+
   const envOverrides: Record<string, string> = {
     ...gitConfigOverrides,
     NAVMARK_ACTIVE_PIPELINE: '1',
     GIT_TERMINAL_PROMPT: '0',
+    PATH: `${shimBinDir}:${baseEnv.PATH ?? ''}`,
   };
 
   return {
@@ -140,5 +183,6 @@ export function installReadOnlyGitHooksGuard(
     prePushPath,
     chainedHooks,
     envOverrides,
+    shimBinDir,
   };
 }

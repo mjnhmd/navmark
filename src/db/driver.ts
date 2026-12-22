@@ -276,7 +276,10 @@ interface RawBetterSqliteDb {
   prepare(sql: string): RawBetterSqliteStatement;
   exec(sql: string): unknown;
   pragma(source: string, options?: { simple?: boolean }): unknown;
-  transaction<TFn extends (...args: never[]) => unknown>(fn: TFn): TFn;
+  transaction<TFn extends (...args: never[]) => unknown>(fn: TFn): TFn & {
+    /** Runs the transaction with `BEGIN IMMEDIATE` instead of the default `BEGIN` (DEFERRED). */
+    immediate: TFn;
+  };
   close(): void;
 }
 
@@ -329,7 +332,12 @@ class BetterSqliteAdapter implements SqliteDatabase {
   }
 
   transaction<TFn extends (...args: never[]) => unknown>(fn: TFn): TFn {
-    return this.raw.transaction(fn);
+    const tx = this.raw.transaction(fn);
+    // `better-sqlite3`'s bare `transaction(fn)` issues a DEFERRED `BEGIN`, whose read->write
+    // upgrade does not honour `busy_timeout` (SQLite returns SQLITE_BUSY immediately). Use
+    // `BEGIN IMMEDIATE` so writers queue on the 5s busy timeout instead of failing — this matches
+    // the node:sqlite adapter. `tx.immediate` still handles nesting via SAVEPOINT.
+    return tx.immediate as TFn;
   }
 
   backupTo(destinationPath: string): void {

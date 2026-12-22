@@ -45,10 +45,10 @@ import {
   readInstallation,
 } from './installation.js';
 import { saveItemRelation } from './itemRelations.js';
-import { createItem, findItem } from './items.js';
+import { createItem, findItem, updateItem } from './items.js';
 import { parseUnifiedDiffAddedLines } from './evalSnapshot.js';
 import { redactText } from './projectKey.js';
-import { getSessionEvalDetail } from './sessionEval.js';
+import { getSessionEvalDetail, submitFindingFeedback } from './sessionEval.js';
 import { getSessionEvalById } from './sessionHarvest.js';
 
 export const EVAL_AUTO_ESCALATE_CUTOVER_META_KEY = 'eval_auto_escalate_cutover_at';
@@ -355,6 +355,161 @@ export function selectAutoEscalationFindings(
   return { eligible: true, entries: corroborated.flat() };
 }
 
+/** Fixed prefixes the dispatched verification session must put at the start of `progress`. */
+export const EVAL_VERDICT_FALSE_POSITIVE_PREFIX = 'EVAL_FALSE_POSITIVE: ';
+export const EVAL_VERDICT_CONFIRMED_FIXED_PREFIX = 'EVAL_CONFIRMED_FIXED: ';
+
+/**
+ * Write a dispatched verification session's verdict back into the evaluation ledger.
+ *
+ * Before this existed, an escalated finding that verified as a judge false positive left the Bug
+ * `developing` forever and the finding's `userVerdict` empty, so the same defect could be
+ * re-escalated and the judge board never learned the judge was wrong.
+ */
+export function reconcileEscalationVerdicts(
+  db: Db,
+  options: { now?: Date; shouldStop?: () => boolean } = {},
+): { reconciled: number; falsePositives: number; confirmedFixed: number; itemIds: string[] } {
+  const rows = db
+    .prepare<{
+      session_id: string;
+      metadata_json: string;
+    }>(
+      `SELECT s.session_id, s.metadata_json
+         FROM agent_session s
+        WHERE s.session_role = 'main'
+          AND json_extract(s.metadata_json, '$.evalEscalation') = 1
+          AND json_extract(s.metadata_json, '$.evalEscalationVerdictReconciled') IS NULL
+        ORDER BY s.updated_at DESC
+        LIMIT 50`,
+    )
+    .all();
+
+  let falsePositives = 0;
+  let confirmedFixed = 0;
+  const itemIds: string[] = [];
+
+  for (const row of rows) {
+    if (options.shouldStop?.()) break;
+    let meta: Record<string, unknown>;
+    try {
+      meta = JSON.parse(row.metadata_json || '{}') as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const itemId = typeof meta.evalEscalationItemId === 'string' ? meta.evalEscalationItemId : null;
+    const sourceEvalId =
+      typeof meta.evalEscalationSourceEvalId === 'number' ? meta.evalEscalationSourceEvalId : null;
+    if (!itemId || sourceEvalId === null) continue;
+
+    // The verification session reports its verdict through `navmark_item_checkpoint` progress.
+    const latestProgress = db
+      .prepare<{ new_value: string | null }>(
+        `SELECT new_value
+           FROM item_revision
+          WHERE item_id = ? AND field = 'progress' AND new_value IS NOT NULL
+          ORDER BY at DESC, id DESC
+          LIMIT 20`,
+      )
+      .all(itemId)
+      .map((r) => r.new_value ?? '')
+      .find(
+        (v) =>
+          v.startsWith(EVAL_VERDICT_FALSE_POSITIVE_PREFIX) ||
+          v.startsWith(EVAL_VERDICT_CONFIRMED_FIXED_PREFIX),
+      );
+    if (!latestProgress) continue;
+
+    const isFalsePositive = latestProgress.startsWith(EVAL_VERDICT_FALSE_POSITIVE_PREFIX);
+    const evidence = latestProgress.slice(
+      isFalsePositive
+        ? EVAL_VERDICT_FALSE_POSITIVE_PREFIX.length
+        : EVAL_VERDICT_CONFIRMED_FIXED_PREFIX.length,
+    );
+
+    // Mark reconciled first so a partial failure cannot loop forever on the same session.
+    const nextMeta = { ...meta, evalEscalationVerdictReconciled: new Date().toISOString() };
+    db.prepare('UPDATE agent_session SET metadata_json = ?, updated_at = ? WHERE session_id = ?').run(
+      JSON.stringify(nextMeta),
+      new Date().toISOString(),
+      row.session_id,
+    );
+
+    // Write the verdict onto every finding this escalation was built from.
+    const evalRec = getSessionEvalById(db, sourceEvalId);
+    const escalations =
+      evalRec?.difficultyBasis &&
+      typeof evalRec.difficultyBasis === 'object' &&
+      (evalRec.difficultyBasis as Record<string, unknown>).escalations &&
+      typeof (evalRec.difficultyBasis as Record<string, unknown>).escalations === 'object'
+        ? ((evalRec.difficultyBasis as Record<string, unknown>).escalations as Record<string, unknown>)
+        : {};
+    let wrote = false;
+    for (const [key, entry] of Object.entries(escalations)) {
+      if (!entry || typeof entry !== 'object') continue;
+      if ((entry as { itemId?: unknown }).itemId !== itemId) continue;
+      const [reviewIdRaw, findingId] = key.split(':');
+      const reviewId = Number(reviewIdRaw);
+      if (!Number.isInteger(reviewId) || !findingId) continue;
+      try {
+        submitFindingFeedback(db, {
+          reviewId,
+          findingId,
+          verdict: isFalsePositive ? 'false_positive' : 'confirmed',
+        });
+        wrote = true;
+      } catch {
+        // finding no longer present on that review (re-run replaced it); skip
+      }
+    }
+
+    if (isFalsePositive) {
+      falsePositives += 1;
+      // Close the Bug: a verified false positive must not stay open forever.
+      const item = findItem(db, itemId);
+      if (item && item.status !== 'released') {
+        try {
+          updateItem(
+            db,
+            itemId,
+            {
+              status: 'released',
+              latestProgress: `Judge false positive confirmed by verification session ${row.session_id}. ${evidence}`.slice(0, 2000),
+            },
+            { actor: 'ai', source: 'eval_verdict_reconcile' },
+          );
+        } catch {
+          // non-fatal
+        }
+      }
+    } else {
+      confirmedFixed += 1;
+    }
+    if (wrote) itemIds.push(itemId);
+
+    recordAutomationStep(db, {
+      stage: 'guard',
+      module: 'session_eval',
+      action: 'eval_escalation_verdict_reconciled',
+      targetKind: 'session_eval',
+      targetId: `eval:${sourceEvalId}`,
+      title: isFalsePositive
+        ? `核实会话判定评委误报，已回灌并关闭 ${itemId}`
+        : `核实会话确认真实缺陷并已修复：${itemId}`,
+      reason: evidence.slice(0, 300),
+      outputJson: { itemId, sourceEvalId, sessionId: row.session_id, falsePositive: isFalsePositive, wrote },
+      status: 'ok',
+    });
+  }
+
+  return {
+    reconciled: falsePositives + confirmedFixed,
+    falsePositives,
+    confirmedFixed,
+    itemIds,
+  };
+}
+
 export function countTodayAutoEscalations(db: Db, now = new Date()): number {
   const since = startOfLocalDayIso(now);
   const row = db
@@ -530,6 +685,10 @@ function buildEscalationBugFields(params: {
           '执行要求（严格按两步走）：',
           '1. 【第一步：独立源码审核】先读取上述精确文件行号及上下游调用链，判断评审模型指出的问题在当前代码里是否真实成立。如果证实是评委漏看上下文导致的误报，请**不要修改任何代码**，直接说明误报依据并记录检查点。',
           '2. 【第二步：确认真 Bug 后修复验证】如果确认问题真实成立，按最小侵入原则定位根因并修复，运行项目可信构建/单测验证通过后做本地 `git commit`（严禁 `git push`），并给出简洁结论。',
+          '',
+          '【结论回执（必须执行）】完成核实后，调用 `navmark_item_checkpoint` 记录结论，`progress` 字段以固定前缀开头，宿主据此回灌评测台账：',
+          '- 判定为评委误报：`progress` 以 `EVAL_FALSE_POSITIVE: ` 开头，后接误报依据；此时**不要**修改代码。',
+          '- 判定为真实缺陷并已修复：`progress` 以 `EVAL_CONFIRMED_FIXED: ` 开头，后接修复与验证结论。',
         ].join('\n')
       : [
           `Please verify and resolve this defect raised during code review (source branch: ${branch ?? 'current branch'}):`,
@@ -539,6 +698,10 @@ function buildEscalationBugFields(params: {
           'Execution protocol (strict two-step workflow):',
           '1. [Step 1: Independent Source Verification] Read the exact cited lines and callers to verify whether this defect truly exists in the current branch. If it is a judge false positive, make ZERO code edits and explain why.',
           '2. [Step 2: Fix & Verify if Confirmed] If confirmed real, apply a minimal root-cause fix, run local build/tests to verify, create a local git commit (NEVER git push), and report a concise summary.',
+          '',
+          '[Mandatory verdict receipt] When done, call `navmark_item_checkpoint` with a `progress` value that starts with a fixed prefix so the host can write the verdict back to the evaluation ledger:',
+          '- Judge false positive: prefix `EVAL_FALSE_POSITIVE: ` followed by the evidence; make NO code changes.',
+          '- Confirmed and fixed: prefix `EVAL_CONFIRMED_FIXED: ` followed by the fix and verification summary.',
         ].join('\n');
 
   return { title, description, reproductionSteps, acceptance, prompt };

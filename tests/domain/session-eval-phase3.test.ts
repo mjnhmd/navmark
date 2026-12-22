@@ -14,13 +14,15 @@ import {
   drainPendingEvalEscalations,
   ensureEvalAutoEscalateCutover,
   escalateEvalFindingsToBug,
+  EVAL_VERDICT_FALSE_POSITIVE_PREFIX,
   isEvalEscalationDescendant,
+  reconcileEscalationVerdicts,
   selectAutoEscalationFindings,
   type EvalEscalationDispatcher,
 } from '../../src/domain/evalEscalation.js';
 import { computeEvalLeaderboard } from '../../src/domain/evalLeaderboard.js';
 import { computeEvolutionScorecard } from '../../src/domain/evolutionScorecard.js';
-import { createItem } from '../../src/domain/items.js';
+import { createItem, findItem } from '../../src/domain/items.js';
 import { addProjectByRemote } from '../../src/domain/projects.js';
 import { recordRuleInjections } from '../../src/domain/ruleAttribution.js';
 import { confirmRule, createRule, listRules } from '../../src/domain/rules.js';
@@ -2319,6 +2321,149 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
       );
       expect(outOfDiff.eligible).toBe(false);
       expect(outOfDiff.reason).toBe('no_cross_family_must_fix');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('writes a dispatched verification verdict back to the ledger, closes false-positive bugs, and blocks re-escalation', async () => {
+    const { repoDir, db } = setupEnv();
+    try {
+      const projectKey = 'github.com/local/eval-p3';
+      const nowMs = Date.now();
+      const isoAt = (offsetMs: number) => new Date(nowMs + offsetMs).toISOString();
+      ensureEvalAutoEscalateCutover(db, new Date(nowMs - 60_000));
+
+      upsertAgentSession(db, {
+        sessionId: 'sess-verdict',
+        runtimePlugin: 'kettu',
+        projectKey,
+        cwd: repoDir,
+        branch: 'feature/nertc-key',
+        title: 'Session sess-verdict',
+        model: 'gemini-4-neon',
+        status: 'idle',
+        settled: true,
+      });
+      const ev = db
+        .prepare(
+          `INSERT INTO session_eval (
+             session_id, eval_epoch, project_key, harness, model_id, model_family,
+             task_kind, end_reason, difficulty_tier, diff_files_count, lines_added, lines_removed,
+             frozen_diff_text, evaluated_at
+           ) VALUES ('sess-verdict', 'ep-verdict', ?, 'kettu', 'gemini-4-neon', 'google',
+             'coding', 'idle_lease', 'L3', 1, 5, 1, ?, ?)`,
+        )
+        .run(
+          projectKey,
+          ['--- a/src/base.ts', '+++ b/src/base.ts', '@@ -1,1 +1,2 @@', ' ctx', '+added', ''].join('\n'),
+          isoAt(-10_000),
+        );
+      const evalId = Number(ev.lastInsertRowid);
+      for (const judge of [
+        { id: 'judge-a', family: 'anthropic', model: 'claude-sonnet-5-5' },
+        { id: 'judge-b', family: 'openai', model: 'gpt-6.1-terra-2026-10-26' },
+      ]) {
+        db.prepare(
+          `INSERT INTO session_eval_review (
+             eval_id, session_id, judge_id, judge_runtime, judge_model, judge_family,
+             same_family, panel_size, snapshot_mode, blind_packet_digest, proposed_difficulty,
+             dimensions_json, findings_json, filtered_no_triple_count, fn_penalized,
+             created_at, updated_at
+           ) VALUES (?, 'sess-verdict', ?, 'api:openai-compatible', ?, ?, 0, 2, 'live_workspace',
+             'dig-v', 'L3', ?, ?, 0, 0, ?, ?)`,
+        ).run(
+          evalId,
+          judge.id,
+          judge.model,
+          judge.family,
+          JSON.stringify([
+            {
+              dimension: 'problem_solving',
+              baseAnchorScore: 3,
+              penalizedByFindingIds: ['F1'],
+              confidence: 'high',
+              evidenceRefs: [],
+              rationale: '存在高危问题',
+            },
+          ]),
+          JSON.stringify([
+            {
+              findingId: 'F1',
+              severity: 'must_fix',
+              title: '高危缺陷',
+              filePath: 'src/base.ts',
+              lineStart: 10,
+              trigger: '触发条件',
+              consequence: '严重后果',
+            },
+          ]),
+          isoAt(-10_000),
+          isoAt(-10_000),
+        );
+      }
+
+      const dispatched: Array<{ itemId: string }> = [];
+      const dispatcher: EvalEscalationDispatcher = async (input) => {
+        dispatched.push({ itemId: input.itemId });
+        upsertAgentSession(db, {
+          sessionId: 'verify-sess-1',
+          runtimePlugin: 'kettu',
+          origin: 'navmark_auto',
+          projectKey,
+          cwd: repoDir,
+          itemId: input.itemId,
+          title: 'verify',
+          status: 'running',
+          settled: false,
+        });
+        return { sessionId: 'verify-sess-1', runtimeId: 'kettu' };
+      };
+
+      const esc = await escalateEvalFindingsToBug(db, {
+        sessionId: 'sess-verdict',
+        mode: 'auto',
+        dispatchSession: dispatcher,
+        now: new Date(nowMs),
+      });
+      expect(esc.escalated).toBe(true);
+      const bugId = esc.item!.id;
+      expect(dispatched).toHaveLength(1);
+
+      // Before any verdict: nothing reconciled, bug still open, finding has no userVerdict.
+      expect(reconcileEscalationVerdicts(db).reconciled).toBe(0);
+      expect(findItem(db, bugId)?.status).toBe('developing');
+
+      // The verification session reports a judge false positive via item_checkpoint progress.
+      db.prepare(
+        `INSERT INTO item_revision (item_id, version, actor, source, field, old_value, new_value, at)
+         VALUES (?, 1, 'ai', 'mcp', 'progress', NULL, ?, ?)`,
+      ).run(
+        bugId,
+        `${EVAL_VERDICT_FALSE_POSITIVE_PREFIX}评审模型漏看了上游调用链，缺陷不成立`,
+        isoAt(1000),
+      );
+
+      const res = reconcileEscalationVerdicts(db);
+      expect(res.reconciled).toBe(1);
+      expect(res.falsePositives).toBe(1);
+      expect(res.itemIds).toContain(bugId);
+
+      // Both corroborating findings are now marked false positive...
+      const detail = getSessionEvalDetail(db, 'sess-verdict')!;
+      expect(detail.reviews).toHaveLength(2);
+      for (const rev of detail.reviews) {
+        expect(rev.findings[0]?.userVerdict).toBe('false_positive');
+      }
+      // ...the bug is closed...
+      expect(findItem(db, bugId)?.status).toBe('released');
+      // ...and re-escalation is impossible.
+      const again = selectAutoEscalationFindings(db, detail, { ignoreCutover: true });
+      expect(again.eligible).toBe(false);
+      expect(again.reason).toBe('no_cross_family_must_fix');
+
+      // Idempotent: a second reconcile does nothing.
+      expect(reconcileEscalationVerdicts(db).reconciled).toBe(0);
     } finally {
       db.close();
     }

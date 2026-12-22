@@ -516,4 +516,59 @@ describe('Zero-Prompt MCP Server (6 Token-Budgeted Tools, Resources, Stdio Frami
     expect(collected).toContain('Content-Length:');
     expect(collected).toContain('"name":"navmark"');
   });
+
+  it('bounds navmark_drilldown output by maxChars for item and rule refs instead of returning full text', async () => {
+    const repoDir = join(tempDir, 'repos', 'mcp-drilldown-budget');
+    initTestGitRepo(repoDir, { 'src/app.ts': 'export const v = 1;\n' });
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/mcp-drilldown.git');
+    registerCheckoutRow(db, project.id, repoDir);
+
+    // A deliberately huge item description: real items carry long specs, and drilldown used to
+    // return them in full regardless of maxChars (a 200KB description produced a 400KB response).
+    const hugeDescription = 'SPEC-LINE '.repeat(20_000);
+    const bigItem = createItem(db, {
+      kind: 'requirement',
+      title: 'Huge spec item',
+      description: hugeDescription,
+      projects: [project.projectKey],
+      actor: 'human',
+    }).item;
+
+    const server = new NavmarkMcpServer({
+      db,
+      historyDb,
+      cwd: repoDir,
+      navmarkHome: navHome,
+      userHome: agentHome,
+    });
+    server.start();
+
+    const maxChars = 4000;
+    const payload = await callToolJson(server, 50, 'navmark_drilldown', {
+      ref: `item:${bigItem.id}`,
+      maxChars,
+    });
+    const serialized = JSON.stringify(payload);
+    // The paged response must stay near the requested budget, not the full ~200KB description.
+    expect(serialized.length).toBeLessThan(maxChars * 4);
+    expect(serialized.length).toBeLessThan(hugeDescription.length / 4);
+    // Structure is preserved and the caller is told there is more.
+    expect(payload.ref).toBe(`item:${bigItem.id}`);
+    expect((payload.item as { id: string }).id).toBe(bigItem.id);
+    expect(payload.hasMore).toBe(true);
+    expect((payload.budget as { truncated: boolean }).truncated).toBe(true);
+
+    // Page 2 must return a different slice of the same content.
+    const page2 = await callToolJson(server, 51, 'navmark_drilldown', {
+      ref: `item:${bigItem.id}`,
+      maxChars,
+      page: 2,
+    });
+    expect(page2.page).toBe(2);
+    expect((page2.item as { description: string }).description).not.toBe(
+      (payload.item as { description: string }).description,
+    );
+
+    await server.close();
+  });
 });

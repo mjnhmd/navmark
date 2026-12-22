@@ -373,6 +373,58 @@ function truncatePayloadToBudget(
   };
 }
 
+/**
+ * Page an over-budget drilldown payload without destroying its shape.
+ *
+ * `truncatePayloadToBudget` drops fields to fit a budget, which is wrong for `navmark_drilldown`:
+ * the tool exists to fetch full text, so a caller asking for a ref must still get a usable object.
+ * Instead, long string fields are sliced by `page` and the response says how much remains.
+ */
+function pageDrilldownPayload(
+  payload: Record<string, unknown>,
+  maxChars: number,
+  page: number,
+): Record<string, unknown> {
+  const raw = JSON.stringify(payload, null, 2);
+  if (raw.length <= maxChars) return payload;
+
+  const budgetPerPage = Math.max(maxChars - 400, 500);
+  const pageStart = (page - 1) * budgetPerPage;
+  let offset = 0;
+  let hasMore = false;
+
+  // Walk nested objects/arrays and slice every long string field, preserving the shape: drilldown
+  // callers need the structure (item.id, item.status, ...) even when text fields are paged.
+  const walk = (val: unknown): unknown => {
+    if (typeof val === 'string') {
+      const start = Math.max(0, pageStart - offset);
+      const slice = val.slice(start, start + budgetPerPage);
+      offset += val.length;
+      if (start + budgetPerPage < val.length) hasMore = true;
+      return slice;
+    }
+    if (Array.isArray(val)) return val.map(walk);
+    if (val && typeof val === 'object') {
+      return Object.fromEntries(
+        Object.entries(val as Record<string, unknown>).map(([k, v]) => [k, walk(v)]),
+      );
+    }
+    return val;
+  };
+
+  const sliced = walk(payload) as Record<string, unknown>;
+  return {
+    ...sliced,
+    page,
+    hasMore,
+    budget: {
+      maxChars,
+      truncated: true,
+      note: 'Payload exceeded maxChars; long text fields are paged. Re-call with page+1 for more, or raise maxChars (max 32000).',
+    },
+  };
+}
+
 export async function executeMcpTool(
   env: McpExecutionEnv,
   toolName: string,
@@ -690,10 +742,14 @@ export async function executeMcpTool(
         : 12000;
 
     if (ref === 'doctor') {
-      return {
-        ref: 'doctor',
-        ...buildRedactedDoctorReport(env),
-      };
+      return pageDrilldownPayload(
+        {
+          ref: 'doctor',
+          ...buildRedactedDoctorReport(env),
+        },
+        maxChars,
+        page,
+      );
     }
 
     if (ref.startsWith('rule:')) {
@@ -713,12 +769,16 @@ export async function executeMcpTool(
           onDemandReadRuleIds: [rule.id],
         });
       }
-      return {
-        ref,
-        ruleId: rule.id,
-        status: rule.status,
-        markdown: renderRuleDetailMarkdown(rule),
-      };
+      return pageDrilldownPayload(
+        {
+          ref,
+          ruleId: rule.id,
+          status: rule.status,
+          markdown: renderRuleDetailMarkdown(rule),
+        },
+        maxChars,
+        page,
+      );
     }
 
     if (ref.startsWith('topic:')) {
@@ -785,27 +845,31 @@ export async function executeMcpTool(
       if (rcIds.length > 0) {
         env.windowManager.recordKnowledgeDelivered({ rootCauseIds: rcIds });
       }
-      return {
-        ref: `item:${detail.id}`,
-        item: {
-          id: detail.id,
-          kind: detail.kind,
-          title: redactText(detail.title),
-          status: detail.status,
-          version: detail.version,
-          trackerKey: detail.trackerKey,
-          description: redactText(detail.description),
-          acceptance: detail.acceptance ? redactText(detail.acceptance) : null,
-          reproductionSteps: detail.reproductionSteps ? redactText(detail.reproductionSteps) : null,
-          latestProgress: detail.latestProgress ? redactText(detail.latestProgress) : null,
-          nextStep: detail.nextStep ? redactText(detail.nextStep) : null,
-          blockedReason: detail.blockedReason ? redactText(detail.blockedReason) : null,
-          projects: detail.projects.map((p) => p.projectKey),
-          branches: detail.branches,
-          verifications: detail.verificationChecks ?? [],
-          rootCauses: detail.rootCauses,
+      return pageDrilldownPayload(
+        {
+          ref: `item:${detail.id}`,
+          item: {
+            id: detail.id,
+            kind: detail.kind,
+            title: redactText(detail.title),
+            status: detail.status,
+            version: detail.version,
+            trackerKey: detail.trackerKey,
+            description: redactText(detail.description),
+            acceptance: detail.acceptance ? redactText(detail.acceptance) : null,
+            reproductionSteps: detail.reproductionSteps ? redactText(detail.reproductionSteps) : null,
+            latestProgress: detail.latestProgress ? redactText(detail.latestProgress) : null,
+            nextStep: detail.nextStep ? redactText(detail.nextStep) : null,
+            blockedReason: detail.blockedReason ? redactText(detail.blockedReason) : null,
+            projects: detail.projects.map((p) => p.projectKey),
+            branches: detail.branches,
+            verifications: detail.verificationChecks ?? [],
+            rootCauses: detail.rootCauses,
+          },
         },
-      };
+        maxChars,
+        page,
+      );
     }
 
     if (ref.startsWith('session:')) {
@@ -835,14 +899,18 @@ export async function executeMcpTool(
       if (hasHarvestForSession) {
         env.windowManager.recordKnowledgeDelivered({ handoffSessionIds: [sessionId] });
       }
-      return {
-        ref,
-        session: histRead.session,
+      return pageDrilldownPayload(
+        {
+          ref,
+          session: histRead.session,
+          page,
+          totalMessages: histRead.window.total,
+          hasMore: histRead.window.hasMore,
+          messages: histRead.messages,
+        },
+        maxChars,
         page,
-        totalMessages: histRead.window.total,
-        hasMore: histRead.window.hasMore,
-        messages: histRead.messages,
-      };
+      );
     }
 
     throw new ValidationError(
