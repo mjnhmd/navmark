@@ -64,6 +64,7 @@ import {
   type EvalVerificationTier,
   type HumanOutcome,
   type InstallationEvalConfig,
+  type LocaleCode,
   type SessionEvalDetail,
   type SessionEvalRecord,
   type SessionEvalReviewRecord,
@@ -153,6 +154,7 @@ export const BLIND_EVAL_OUTPUT_SCHEMA: Record<string, unknown> = {
   additionalProperties: false,
   properties: {
     proposedDifficulty: { type: 'string', enum: ['L1', 'L2', 'L3', 'L4'] },
+    summary: { type: 'string' },
     dimensions: {
       type: 'array',
       items: {
@@ -200,6 +202,7 @@ export const BLIND_EVAL_OUTPUT_SCHEMA: Record<string, unknown> = {
         properties: {
           findingId: { type: 'string' },
           severity: { type: 'string', enum: ['must_fix', 'should_fix', 'nit'] },
+          title: { type: 'string' },
           filePath: { type: 'string' },
           lineStart: { type: 'integer' },
           lineEnd: { type: 'integer' },
@@ -679,6 +682,7 @@ export function validateAndFilterFindings(params: {
     }
     const findingId = typeof raw.findingId === 'string' ? raw.findingId.trim() : '';
     const severity = typeof raw.severity === 'string' ? raw.severity.trim() : '';
+    const rawTitle = typeof raw.title === 'string' ? raw.title.trim() : '';
     const normPath = typeof raw.filePath === 'string' ? normalizeRelPath(raw.filePath) : '';
     const lineStart = Number(raw.lineStart);
     const lineEnd =
@@ -707,9 +711,11 @@ export function validateAndFilterFindings(params: {
     }
 
     seenIds.add(findingId);
+    const cleanTitle = rawTitle ? redactText(rawTitle).slice(0, 120) : undefined;
     validFindings.push({
       findingId,
       severity: severity as EvalReviewFindingItem['severity'],
+      ...(cleanTitle ? { title: cleanTitle } : {}),
       filePath: normPath,
       lineStart,
       ...(lineEnd !== undefined ? { lineEnd } : {}),
@@ -942,20 +948,58 @@ export function listSessionEvalReviews(db: Db, evalId: number): SessionEvalRevie
 export function getSessionEvalDetail(db: Db, sessionId: string): SessionEvalDetail | null {
   const evalRec = getLatestSessionEval(db, sessionId);
   if (!evalRec) return null;
+  const session = getAgentSession(db, sessionId);
+  const item = evalRec.itemId ? getItem(db, evalRec.itemId) : null;
   const harvest = getSessionHarvest(db, sessionId);
   const humanOutcome: HumanOutcome = harvest?.humanOutcome ?? evalRec.humanOutcome ?? 'pending';
   const memories = listSessionMemoryEvals(db, evalRec.id);
   const rawReviews = listSessionEvalReviews(db, evalRec.id);
-  const reviews = rawReviews.map((rev) => ({
-    ...rev,
-    dimensions: computeEffectiveReviewDimensions(evalRec, rev, memories, humanOutcome),
-  }));
+  const judgeSummaries =
+    evalRec.difficultyBasis &&
+    typeof evalRec.difficultyBasis === 'object' &&
+    evalRec.difficultyBasis.judgeSummaries &&
+    typeof evalRec.difficultyBasis.judgeSummaries === 'object' &&
+    !Array.isArray(evalRec.difficultyBasis.judgeSummaries)
+      ? (evalRec.difficultyBasis.judgeSummaries as Record<string, unknown>)
+      : null;
+  const reviews = rawReviews.map((rev) => {
+    const storedSummary =
+      judgeSummaries && typeof judgeSummaries[rev.judgeId] === 'string'
+        ? (judgeSummaries[rev.judgeId] as string).trim()
+        : '';
+    return {
+      ...rev,
+      ...(storedSummary ? { summary: storedSummary } : {}),
+      dimensions: computeEffectiveReviewDimensions(evalRec, rev, memories, humanOutcome),
+    };
+  });
   const aggregatedDimensions = aggregateDimensions(evalRec, reviews, memories, humanOutcome);
+  const rawTitle =
+    item?.title?.trim() ||
+    session?.title?.trim() ||
+    session?.lastUserMessage?.split(/\r?\n/)[0]?.trim() ||
+    '';
+  const shortRepo = evalRec.projectKey
+    ? evalRec.projectKey.split('/').pop() || evalRec.projectKey
+    : 'Session';
+  const contextTitle = rawTitle
+    ? redactText(rawTitle).slice(0, 110)
+    : `${shortRepo} · ${sessionId.slice(0, 8)}`;
+  const rawTaskSummary =
+    item?.description?.trim() || session?.lastUserMessage?.trim() || '';
   return {
     eval: evalRec,
     humanOutcome,
     reviews,
     memories,
+    sessionContext: {
+      title: contextTitle,
+      taskSummary: rawTaskSummary ? redactText(rawTaskSummary).slice(0, 220) : null,
+      branch: session?.branch ?? null,
+      itemId: evalRec.itemId,
+      projectKey: evalRec.projectKey,
+      origin: session?.origin ?? null,
+    },
     aggregatedDimensions,
   };
 }
@@ -1360,7 +1404,11 @@ export function submitFindingFeedback(
   return detail;
 }
 
-function buildBlindJudgeSystemPrompt(snapshotMode: EvalSnapshotMode, isolatedToFrozenDiff: boolean): string {
+function buildBlindJudgeSystemPrompt(
+  snapshotMode: EvalSnapshotMode,
+  isolatedToFrozenDiff: boolean,
+  locale: LocaleCode = 'en',
+): string {
   const modeGuidance =
     snapshotMode === 'live_workspace' && !isolatedToFrozenDiff
       ? 'Snapshot mode: live_workspace. You may inspect repository files read-only to verify edge cases.'
@@ -1368,10 +1416,29 @@ function buildBlindJudgeSystemPrompt(snapshotMode: EvalSnapshotMode, isolatedToF
         ? 'Snapshot mode: git_commit_snapshot. The working tree has moved since this session; inspect repository files ONLY via the provided historical git commit tools, never live disk.'
         : 'Snapshot mode: diff_only_snapshot (workspace has drifted). DO NOT guess unseen files; evaluate strictly from the embedded frozenDiffText, deterministicSignals, and verificationSummary.';
 
+  const languageGuidance =
+    locale === 'zh-CN'
+      ? [
+          'Output Language & Readability (MANDATORY):',
+          '- Write ALL natural-language fields (`summary`, `dimensions[].rationale`, `findings[].title`, `findings[].trigger`, `findings[].consequence`, `memoryVerdicts[].evidence`) in clear, concise Simplified Chinese (简体中文).',
+          '- Explain user/business impact in plain language FIRST; keep exact symbol/variable/URL names in parentheses only where needed for precision. Do NOT write English paragraphs or raw variable-name dumps.',
+          '- `summary`: 1 plain-Chinese sentence (25-60 chars) stating overall quality and the top risk (if any).',
+          '- `findings[].title`: 10-26 Chinese characters summarizing the defect in plain words (e.g. "云端录制拉取 AppKey 失配后直接放弃重试"). NEVER put a raw URL, file path, or code snippet as `title`.',
+        ].join('\n')
+      : [
+          'Output Language & Readability (MANDATORY):',
+          '- Write ALL natural-language fields (`summary`, `dimensions[].rationale`, `findings[].title`, `findings[].trigger`, `findings[].consequence`, `memoryVerdicts[].evidence`) in clear, concise plain English.',
+          '- Lead with concrete behavior and user/system impact rather than raw symbol dumps.',
+          '- `summary`: 1 concise sentence stating overall quality and the top risk (if any).',
+          '- `findings[].title`: 5-12 words summarizing the defect cleanly. NEVER put a raw URL, file path, or code snippet as `title`.',
+        ].join('\n');
+
   return [
     'You are an anonymous, impartial principal engineering reviewer performing a BLIND evaluation of an AI coding session.',
     'The contestant model identity has been redacted. Judge purely from factual engineering evidence.',
     modeGuidance,
+    '',
+    languageGuidance,
     '',
     'Scoring rules (1 / 3 / 5 discrete anchors ONLY):',
     '- understanding: did the contestant follow task requirements and valid project constraints?',
@@ -1380,7 +1447,7 @@ function buildBlindJudgeSystemPrompt(snapshotMode: EvalSnapshotMode, isolatedToF
     '- problem_solving: final solution quality, edge-case coverage, and absence of defects.',
     '',
     'Strict Finding Triple Requirement:',
-    'Every entry in findings[] MUST cite an exact filePath, positive integer lineStart (within the reviewed code/diff), concrete trigger condition, and concrete failure consequence. Vague style nits without trigger+consequence will be rejected.',
+    'Every entry in findings[] MUST cite an exact filePath, positive integer lineStart (within the reviewed code/diff), a short human-readable title, concrete trigger condition, and concrete failure consequence. Vague style nits without trigger+consequence will be rejected.',
     'Link penalized dimensions cleanly via baseAnchorScore (before finding penalty) and penalizedByFindingIds[] referencing findingId values.',
     '',
     'Memory Attribution (if touchedMemories is provided):',
@@ -1390,11 +1457,16 @@ function buildBlindJudgeSystemPrompt(snapshotMode: EvalSnapshotMode, isolatedToF
     'Required JSON output schema (return ONLY this single JSON object, no markdown fences or extra prose):',
     '{',
     '  "proposedDifficulty": "L1" | "L2" | "L3" | "L4",',
+    locale === 'zh-CN'
+      ? '  "summary": "一句话中文总评：说明本次改动整体质量与最关键风险",'
+      : '  "summary": "One-sentence plain overview of overall quality and top risk",',
     '  "dimensions": [',
     '    { "dimension": "understanding" | "tool_use" | "reasoning" | "problem_solving", "baseAnchorScore": 1 | 3 | 5 | null, "penalizedByFindingIds": ["F1"], "confidence": "high" | "medium" | "low", "evidenceRefs": [{ "kind": "file" | "tool" | "turn", "ref": "path/to/file", "line": 42 }], "rationale": "concise factual justification" }',
     '  ],',
     '  "findings": [',
-    '    { "findingId": "F1", "severity": "must_fix" | "should_fix" | "nit", "filePath": "rel/path.ts", "lineStart": 42, "lineEnd": 48, "trigger": "concrete input/condition", "consequence": "concrete failure/bug" }',
+    locale === 'zh-CN'
+      ? '    { "findingId": "F1", "severity": "must_fix" | "should_fix" | "nit", "title": "简洁中文问题短标题", "filePath": "rel/path.ts", "lineStart": 42, "lineEnd": 48, "trigger": "什么操作或场景下会触发", "consequence": "会造成什么具体故障或业务后果" }'
+      : '    { "findingId": "F1", "severity": "must_fix" | "should_fix" | "nit", "title": "Short plain-language defect headline", "filePath": "rel/path.ts", "lineStart": 42, "lineEnd": 48, "trigger": "concrete input/condition", "consequence": "concrete failure/bug" }',
     '  ],',
     '  "memoryVerdicts": [',
     '    { "assetKind": "rule" | "topic" | "doc_digest" | "root_cause" | "handoff", "assetId": "id", "verdict": "helped" | "ignored_valid" | "misleading_stale" | "false_trigger" | "no_effect" | "confounded", "modelComplied": true | false | null, "evidence": "short evidence" }',
@@ -1499,17 +1571,26 @@ function normalizeJudgeSubmission(
   const rawFindings = Array.isArray(raw.findings) ? raw.findings : [];
   const findings: EvalJudgementSubmission['findings'] = rawFindings
     .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
-    .map((f) => ({
-      findingId: typeof f.findingId === 'string' ? f.findingId.trim() : '',
-      severity: String(f.severity ?? '').trim() as 'must_fix' | 'should_fix' | 'nit',
-      filePath: typeof f.filePath === 'string' ? f.filePath : '',
-      lineStart: Number(f.lineStart ?? 0),
-      ...(typeof f.lineEnd === 'number' && Number.isInteger(f.lineEnd)
-        ? { lineEnd: f.lineEnd }
-        : {}),
-      trigger: typeof f.trigger === 'string' ? f.trigger : '',
-      consequence: typeof f.consequence === 'string' ? f.consequence : '',
-    }));
+    .map((f) => {
+      const title = typeof f.title === 'string' && f.title.trim() ? redactText(f.title.trim()).slice(0, 120) : undefined;
+      return {
+        findingId: typeof f.findingId === 'string' ? f.findingId.trim() : '',
+        severity: String(f.severity ?? '').trim() as 'must_fix' | 'should_fix' | 'nit',
+        ...(title ? { title } : {}),
+        filePath: typeof f.filePath === 'string' ? f.filePath : '',
+        lineStart: Number(f.lineStart ?? 0),
+        ...(typeof f.lineEnd === 'number' && Number.isInteger(f.lineEnd)
+          ? { lineEnd: f.lineEnd }
+          : {}),
+        trigger: typeof f.trigger === 'string' ? f.trigger : '',
+        consequence: typeof f.consequence === 'string' ? f.consequence : '',
+      };
+    });
+
+  const summary =
+    typeof raw.summary === 'string' && raw.summary.trim()
+      ? redactText(raw.summary.trim()).slice(0, 300)
+      : undefined;
 
   const rawMem = Array.isArray(raw.memoryVerdicts) ? raw.memoryVerdicts : [];
   const memoryVerdicts: NonNullable<EvalJudgementSubmission['memoryVerdicts']> = [];
@@ -1546,6 +1627,7 @@ function normalizeJudgeSubmission(
         ? raw.judgeFamily
         : fallbackFamily,
     proposedDifficulty,
+    ...(summary ? { summary } : {}),
     dimensions,
     findings,
     ...(memoryVerdicts.length > 0 ? { memoryVerdicts } : {}),
@@ -1857,6 +1939,7 @@ export interface RunSessionEvalOptions {
   captureRunmarkImpl?: (cwd: string) => WorkspaceRunmark | null;
   securityPolicy?: PluginSecurityPolicy;
   runId?: string | null;
+  locale?: LocaleCode;
   onRunSummary?: (summary: EvalJudgeRunSummary) => void;
 }
 
@@ -2042,9 +2125,12 @@ async function executeSingleJudge(
   isolatedToFrozenDiff: boolean;
 }> {
   const isDrifted = packet.snapshotMode !== 'live_workspace';
+  const judgeLocale: LocaleCode =
+    options.locale ?? readInstallation().config?.locale ?? 'en';
   const systemPrompt = buildBlindJudgeSystemPrompt(
     packet.snapshotMode,
     isDrifted && (judge.kind === 'claude-cli' || judge.kind === 'codex-cli'),
+    judgeLocale,
   );
   const userPrompt = buildBlindJudgeUserPrompt(packet);
 
@@ -2405,6 +2491,7 @@ export async function runSessionEvaluation(
   let budgetExceeded = false;
   let lastFailureReason: string | null = null;
   const succeededJudgeModels: string[] = [];
+  const collectedJudgeSummaries: Record<string, string> = {};
   const collectedMemoryVerdicts = new Map<
     string,
     Array<{
@@ -2622,6 +2709,9 @@ export async function runSessionEvaluation(
         collectedMemoryVerdicts.set(key, list);
       }
       succeededJudges += 1;
+      if (outcome.submission.summary) {
+        collectedJudgeSummaries[judge.id] = outcome.submission.summary;
+      }
       if (outcome.submission.judgeModel && !succeededJudgeModels.includes(outcome.submission.judgeModel)) {
         succeededJudgeModels.push(outcome.submission.judgeModel);
       }
@@ -2721,21 +2811,34 @@ export async function runSessionEvaluation(
       : voteRows
           .filter((r) => (EVAL_DIFFICULTY_TIERS as readonly string[]).includes(r.proposed_difficulty))
           .map((r) => r.proposed_difficulty as EvalDifficultyTier);
-  if (effectiveVotes.length > 0) {
+  const hasJudgeSummaries = Object.keys(collectedJudgeSummaries).length > 0;
+  if (effectiveVotes.length > 0 || hasJudgeSummaries) {
     const basisObj = { ...(evalRec.difficultyBasis ?? {}) } as Record<string, unknown>;
-    const heuristicTierRaw =
-      typeof basisObj.heuristicTier === 'string' &&
-      (EVAL_DIFFICULTY_TIERS as readonly string[]).includes(basisObj.heuristicTier)
-        ? (basisObj.heuristicTier as EvalDifficultyTier)
-        : evalRec.difficultyTier ?? 'L2';
-    const fusedTier = fuseDifficultyWithJudgeVotes(heuristicTierRaw, effectiveVotes);
-    basisObj.heuristicTier = heuristicTierRaw;
-    basisObj.judgeVotes = effectiveVotes;
+    const existingSummaries =
+      basisObj.judgeSummaries &&
+      typeof basisObj.judgeSummaries === 'object' &&
+      !Array.isArray(basisObj.judgeSummaries)
+        ? { ...(basisObj.judgeSummaries as Record<string, string>) }
+        : {};
+    if (hasJudgeSummaries) {
+      basisObj.judgeSummaries = { ...existingSummaries, ...collectedJudgeSummaries };
+    }
+    let nextTier = evalRec.difficultyTier;
+    if (effectiveVotes.length > 0) {
+      const heuristicTierRaw =
+        typeof basisObj.heuristicTier === 'string' &&
+        (EVAL_DIFFICULTY_TIERS as readonly string[]).includes(basisObj.heuristicTier)
+          ? (basisObj.heuristicTier as EvalDifficultyTier)
+          : evalRec.difficultyTier ?? 'L2';
+      nextTier = fuseDifficultyWithJudgeVotes(heuristicTierRaw, effectiveVotes);
+      basisObj.heuristicTier = heuristicTierRaw;
+      basisObj.judgeVotes = effectiveVotes;
+    }
     db.prepare(
       `UPDATE session_eval
           SET difficulty_tier = ?, difficulty_basis_json = ?
         WHERE id = ?`,
-    ).run(fusedTier, JSON.stringify(basisObj), evalRec.id);
+    ).run(nextTier, JSON.stringify(basisObj), evalRec.id);
   }
 
   const runStatus: EvalJudgeRunSummary['status'] =
@@ -2854,6 +2957,47 @@ export async function drainPendingBlindEvaluations(
     if (preBudget && !preBudget.allowed) break;
 
     const targetKey = `eval:${row.id}`;
+    const evalCandidate = getSessionEvalById(db, row.id);
+    const sessionMeta = evalCandidate ? getAgentSession(db, row.session_id) : null;
+    const isUncontextualizedMcpBulk = Boolean(
+      evalCandidate &&
+        evalCandidate.harness === 'mcp-client' &&
+        !evalCandidate.modelId &&
+        !evalCandidate.itemId &&
+        evalCandidate.endReason === 'window_cutover' &&
+        evalCandidate.diffFilesCount >= 25 &&
+        !sessionMeta?.lastUserMessage?.trim(),
+    );
+    if (isUncontextualizedMcpBulk) {
+      recordAutomationStep(db, {
+        stage: 'guard',
+        module: 'session_eval',
+        action: 'eval_judge_skipped_uncontextualized_mcp',
+        targetKind: 'session_eval',
+        targetId: targetKey,
+        title: `Skipped auto blind review for uncontextualized MCP cutover (${evalCandidate!.diffFilesCount} files)`,
+        reason:
+          'Passive MCP window cutover has no linked item, no user prompt, unknown model, and >=25 changed files (likely branch switch bulk diff).',
+        outputJson: {
+          evalId: row.id,
+          sessionId: row.session_id,
+          diffFilesCount: evalCandidate!.diffFilesCount,
+        },
+        status: 'skipped',
+      });
+      recordAutomationStep(db, {
+        stage: 'dispatch',
+        module: 'session_eval',
+        action: 'eval_judge_dispatched',
+        targetKind: 'session_eval',
+        targetId: targetKey,
+        title: `Skipped blind evaluation for uncontextualized MCP bulk session ${row.session_id} (eval #${row.id})`,
+        outputJson: { evalId: row.id, reviewsRecorded: 0, skippedUncontextualizedMcp: true },
+        status: 'skipped',
+      });
+      continue;
+    }
+
     const dispatchStartStepId =
       db
         .prepare<{ max_id: number | null }>('SELECT MAX(id) AS max_id FROM automation_step')

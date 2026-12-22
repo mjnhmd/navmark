@@ -341,6 +341,54 @@ describe('Zero-Prompt MCP Server (6 Token-Budgeted Tools, Resources, Stdio Frami
     await server.close();
   });
 
+  it('does not attribute cross-branch history diff to an MCP window on non-linear branch switch', async () => {
+    const repoDir = join(tempDir, 'repos', 'mcp-branch-repo');
+    initTestGitRepo(repoDir, { 'src/a.ts': 'export const a = 1;\n' });
+    const git = (args: string[]) => {
+      const res = spawnSync('git', args, { cwd: repoDir, encoding: 'utf8' });
+      if (res.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${res.stderr}`);
+    };
+    // Create an unrelated diverged branch with its own commit
+    git(['checkout', '-b', 'feat/branch-b']);
+    writeFileSync(join(repoDir, 'src/b.ts'), 'export const b = 2;\n', 'utf8');
+    git(['add', '.']);
+    git(['commit', '-m', 'feat: branch b work']);
+    // Switch back to main and advance main so main and feat/branch-b diverge
+    git(['checkout', 'main']);
+    writeFileSync(join(repoDir, 'src/a.ts'), 'export const a = 2;\n', 'utf8');
+    git(['commit', '-am', 'feat: main work']);
+
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/mcp-repo.git');
+    registerCheckoutRow(db, project.id, repoDir);
+
+    const server = new NavmarkMcpServer({
+      db,
+      historyDb,
+      cwd: repoDir,
+      navmarkHome: navHome,
+      userHome: agentHome,
+    });
+    server.start();
+
+    await callToolJson(server, 30, 'navmark_context', { query: 'main branch context' });
+    const mainWin = server.windowManager.getActiveWindow();
+    expect(mainWin?.branch).toBe('main');
+
+    // Switch to diverged feat/branch-b and invoke MCP tool again -> settles mainWin without cross-branch diff pollution
+    git(['checkout', 'feat/branch-b']);
+    await callToolJson(server, 31, 'navmark_context', { query: 'branch b context' });
+
+    const settledMain = getAgentSession(db, mainWin!.sessionId);
+    expect(settledMain?.settled).toBe(true);
+    expect(settledMain?.changedFiles).toEqual([]);
+    const evalRow = db
+      .prepare<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM session_eval WHERE session_id = ?')
+      .get(mainWin!.sessionId);
+    expect(evalRow?.cnt ?? 0).toBe(0);
+
+    await server.close();
+  });
+
   it('supports both NDJSON and Content-Length framing over stdio streams', async () => {
     const input = new PassThrough();
     const output = new PassThrough();

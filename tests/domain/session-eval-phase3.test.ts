@@ -1400,4 +1400,200 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
       db.close();
     }
   });
+
+  it('persists localized zh-CN judge summary + finding title and skips auto blind review for uncontextualized MCP bulk cutovers', async () => {
+    const { repoDir, db } = setupEnv();
+    try {
+      const projectKey = 'github.com/local/eval-p3';
+      const now = '2026-12-22T01:00:00.000Z';
+
+      const pre = captureWorkspaceRunmark(repoDir);
+      writeFileSync(
+        join(repoDir, 'src', 'base.ts'),
+        'export function guardBoilerplate(x: number | null): string | null {\n  if (x === null) return null;\n  return `ok:${x}`;\n}\n',
+        'utf8',
+      );
+      git(repoDir, 'add', 'src/base.ts');
+      git(repoDir, 'commit', '-m', 'fix: simplify guardBoilerplate');
+
+      const sid = 'sess-zh-summary-1';
+      upsertAgentSession(db, {
+        sessionId: sid,
+        runtimePlugin: 'codex-cli',
+        projectKey,
+        cwd: repoDir,
+        branch: 'main',
+        title: '简化 guardBoilerplate 负数处理',
+        lastUserMessage: '请简化 guardBoilerplate 的返回值逻辑',
+        model: 'gpt-6.1-terra',
+        status: 'idle',
+        settled: true,
+        preRunmark: pre,
+      });
+      await ingestSettledSessionTree(
+        db,
+        {
+          runtimePlugin: 'codex-cli',
+          mainSessionId: sid,
+          harvestSource: 'hook_events',
+        },
+        { finalizeEndReason: 'manual' },
+      );
+
+      let capturedSystemPrompt = '';
+      const mockFetch: typeof fetch = async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          messages?: Array<{ role: string; content: string }>;
+        };
+        capturedSystemPrompt =
+          body.messages?.find((m) => m.role === 'system')?.content ?? '';
+        const payload = {
+          proposedDifficulty: 'L2',
+          summary: '改动简洁，但删除了负数判空分支，负值输入会返回非法字符串。',
+          dimensions: [
+            {
+              dimension: 'understanding',
+              baseAnchorScore: 3,
+              penalizedByFindingIds: [],
+              confidence: 'high',
+              evidenceRefs: [{ kind: 'file', ref: 'src/base.ts', line: 2 }],
+              rationale: '理解了简化要求，但遗漏了负数边界约束。',
+            },
+            {
+              dimension: 'tool_use',
+              baseAnchorScore: 3,
+              penalizedByFindingIds: [],
+              confidence: 'medium',
+              evidenceRefs: [],
+              rationale: '未见测试执行记录。',
+            },
+            {
+              dimension: 'reasoning',
+              baseAnchorScore: 3,
+              penalizedByFindingIds: ['F1'],
+              confidence: 'high',
+              evidenceRefs: [{ kind: 'file', ref: 'src/base.ts', line: 3 }],
+              rationale: '重构时忽略了原有 x < 0 的保护逻辑。',
+            },
+            {
+              dimension: 'problem_solving',
+              baseAnchorScore: 3,
+              penalizedByFindingIds: ['F1'],
+              confidence: 'high',
+              evidenceRefs: [{ kind: 'file', ref: 'src/base.ts', line: 3 }],
+              rationale: '需要补回负数校验。',
+            },
+          ],
+          findings: [
+            {
+              findingId: 'F1',
+              severity: 'should_fix',
+              title: '删除负数校验导致异常返回值',
+              filePath: 'src/base.ts',
+              lineStart: 3,
+              trigger: '调用方传入负数参数（例如 -1）时',
+              consequence: '函数不再返回 null，而是返回 "ok:-1" 导致上游校验失效',
+            },
+          ],
+          memoryVerdicts: [],
+        };
+        return new Response(
+          JSON.stringify({
+            model: 'deepseek-v4-flash',
+            choices: [{ message: { role: 'assistant', content: JSON.stringify(payload) } }],
+            usage: { prompt_tokens: 100, completion_tokens: 80, total_tokens: 180 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      };
+
+      const detail = await runSessionEvaluation(db, sid, {
+        endReason: 'manual',
+        forceJudges: true,
+        locale: 'zh-CN',
+        evalConfigOverride: {
+          enabled: true,
+          cliCrossJudge: false,
+          judges: [
+            {
+              id: 'judge-ds',
+              kind: 'openai-compatible',
+              baseUrl: 'https://api.example.org/v1',
+              model: 'deepseek-v4-flash',
+              family: 'deepseek',
+            },
+          ],
+        },
+        fetchImpl: mockFetch,
+      });
+
+      expect(capturedSystemPrompt).toContain('Simplified Chinese (简体中文)');
+      expect(detail.reviews).toHaveLength(1);
+      expect(detail.reviews[0]?.summary).toBe(
+        '改动简洁，但删除了负数判空分支，负值输入会返回非法字符串。',
+      );
+      expect(detail.reviews[0]?.findings[0]?.title).toBe('删除负数校验导致异常返回值');
+      expect(detail.sessionContext?.taskSummary).toContain('简化 guardBoilerplate');
+
+      // Re-fetching from DB preserves summary and finding title
+      const reloaded = getSessionEvalDetail(db, sid);
+      expect(reloaded?.reviews[0]?.summary).toBe(
+        '改动简洁，但删除了负数判空分支，负值输入会返回非法字符串。',
+      );
+      expect(reloaded?.reviews[0]?.findings[0]?.title).toBe('删除负数校验导致异常返回值');
+
+      // Uncontextualized passive MCP bulk cutover (>=25 files, no model, no item, no user prompt)
+      // MUST be skipped automatically by drainPendingBlindEvaluations without burning judge tokens!
+      const mcpSid = 'mcp:99999:1';
+      upsertAgentSession(db, {
+        sessionId: mcpSid,
+        runtimePlugin: 'mcp-client',
+        origin: 'mcp_passive',
+        projectKey,
+        cwd: repoDir,
+        branch: 'feature/huge-branch',
+        title: 'MCP session (feature/huge-branch)',
+        status: 'idle',
+        settled: true,
+      });
+      db.prepare(
+        `INSERT INTO session_eval (
+           session_id, eval_epoch, project_key, harness, model_id, model_family,
+           task_kind, end_reason, difficulty_tier, diff_files_count, lines_added, lines_removed,
+           evaluated_at
+         ) VALUES (?, 'ep-mcp-bulk', ?, 'mcp-client', NULL, 'unknown', 'coding', 'window_cutover', 'L4', 128, 840, 4510, ?)`,
+      ).run(mcpSid, projectKey, now);
+
+      let judgeCalledForBulk = false;
+      const drainRes = await drainPendingBlindEvaluations(db, {
+        evalConfigOverride: {
+          enabled: true,
+          cliCrossJudge: false,
+          judges: [
+            {
+              id: 'judge-ds',
+              kind: 'openai-compatible',
+              baseUrl: 'https://api.example.org/v1',
+              model: 'deepseek-v4-flash',
+              family: 'deepseek',
+            },
+          ],
+        },
+        fetchImpl: async () => {
+          judgeCalledForBulk = true;
+          throw new Error('should not be called');
+        },
+      });
+      expect(judgeCalledForBulk).toBe(false);
+      expect(drainRes.evaluatedSessionIds).not.toContain(mcpSid);
+      const skipStep = db
+        .prepare<{ action: string }>(
+          `SELECT action FROM automation_step WHERE module = 'session_eval' AND action = 'eval_judge_skipped_uncontextualized_mcp' LIMIT 1`,
+        )
+        .get();
+      expect(skipStep?.action).toBe('eval_judge_skipped_uncontextualized_mcp');
+    } finally {
+      db.close();
+    }
+  });
 });

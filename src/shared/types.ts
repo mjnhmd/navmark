@@ -1381,6 +1381,8 @@ export interface Context3ShingleEntry {
 export interface EvalReviewFindingItem {
   findingId: string;
   severity: 'must_fix' | 'should_fix' | 'nit';
+  /** Short plain-language summary headline (10-26 chars in zh-CN, 5-12 words in en). */
+  title?: string;
   filePath: string;
   lineStart: number;
   lineEnd?: number;
@@ -1470,6 +1472,8 @@ export interface SessionEvalReviewRecord {
   snapshotMode: EvalSnapshotMode;
   blindPacketDigest: string;
   proposedDifficulty: EvalDifficultyTier | null;
+  /** One-sentence plain-language overall takeaway from this judge. */
+  summary?: string;
   dimensions: EvalDimensionEntry[];
   findings: EvalReviewFindingItem[];
   filteredNoTripleCount: number;
@@ -1495,11 +1499,21 @@ export interface SessionMemoryEvalRecord {
   evaluatedAt: string;
 }
 
+export interface SessionEvalContextSummary {
+  title: string;
+  taskSummary: string | null;
+  branch: string | null;
+  itemId: string | null;
+  projectKey: string | null;
+  origin?: string | null;
+}
+
 export interface SessionEvalDetail {
   eval: SessionEvalRecord;
   humanOutcome: HumanOutcome;
   reviews: SessionEvalReviewRecord[];
   memories: SessionMemoryEvalRecord[];
+  sessionContext?: SessionEvalContextSummary;
   aggregatedDimensions: Record<
     EvalDimensionKey,
     {

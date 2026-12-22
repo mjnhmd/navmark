@@ -326,7 +326,10 @@ export function ItemWorkbenchDrawer({
     if (!activeSession) return;
     setEvalBusy('run');
     try {
-      const res = await runSessionEvalApi(activeSession.sessionId, { forceJudges: true });
+      const res = await runSessionEvalApi(activeSession.sessionId, {
+        forceJudges: true,
+        locale,
+      });
       setSessionEvalRes((prev) => ({
         status: 'evaluated',
         evalDetail: res.evalDetail,

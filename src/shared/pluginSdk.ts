@@ -654,6 +654,7 @@ export interface EvalJudgementSubmission {
   judgeModel: string;
   judgeFamily?: string;
   proposedDifficulty: EvalDifficultyTier;
+  summary?: string;
   dimensions: Array<Omit<EvalDimensionEntry, 'effectiveScore'>>;
   findings: Array<Omit<EvalReviewFindingItem, 'userVerdict'>>;
   memoryVerdicts?: Array<{

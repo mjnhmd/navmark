@@ -123,11 +123,13 @@ export function formatBreadcrumb(route: Route, locale: LocaleCode = getCurrentLo
           ? `${tGlobal('nav.atlas')} · ${tGlobal('atlas.modeArchitecture')}`
           : tGlobal('nav.atlas');
     case 'evolution':
-      return route.tab === 'audit'
-        ? `${tGlobal('nav.evolution')} · ${tGlobal('evo.tabAudit')}`
-        : route.tab === 'metrics'
-          ? `${tGlobal('nav.evolution')} · ${tGlobal('evo.tabMetrics')}`
-          : `${tGlobal('nav.evolution')} · ${tGlobal('evo.tabRules')}`;
+      return route.tab === 'eval'
+        ? `${tGlobal('nav.evolution')} · ${tGlobal('eval.leaderboard.title')}`
+        : route.tab === 'audit'
+          ? `${tGlobal('nav.evolution')} · ${tGlobal('evo.tabAudit')}`
+          : route.tab === 'metrics'
+            ? `${tGlobal('nav.evolution')} · ${tGlobal('evo.tabMetrics')}`
+            : `${tGlobal('nav.evolution')} · ${tGlobal('evo.tabRules')}`;
     case 'system':
       return tGlobal('sys.title');
     case 'project':

@@ -2811,7 +2811,7 @@ export function getSessionEvalApi(sessionId: string): Promise<SessionEvalRespons
 
 export function runSessionEvalApi(
   sessionId: string,
-  opts: { runJudges?: boolean; forceJudges?: boolean } = {},
+  opts: { runJudges?: boolean; forceJudges?: boolean; locale?: LocaleCode } = {},
 ): Promise<{
   evalDetail: SessionEvalDetail;
   canMarkOutcome?: boolean;

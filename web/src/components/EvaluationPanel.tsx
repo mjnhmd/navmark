@@ -24,9 +24,13 @@ import { useI18n } from '../i18n';
 import { EvalMemoryPanel } from './EvalMemoryPanel';
 import { EvalModelComparison, type EvalDrilldownTarget } from './EvalModelComparison';
 import {
+  computeOverallEvalScore,
   difficultyGroupLabel,
+  formatModelDisplayName,
+  formatSessionDisplayTitle,
   humanOutcomeLabel,
   SessionEvalCard,
+  shortDimLabel,
 } from './SessionEvalCard';
 
 type EvalSubView = 'recent' | 'models' | 'memory';
@@ -37,27 +41,6 @@ const DIMS: EvalDimensionKey[] = ['understanding', 'tool_use', 'reasoning', 'pro
 function repoShortName(projectKey: string | null): string {
   if (!projectKey) return '';
   return projectKey.split('/').pop() || projectKey;
-}
-
-function compactDimCell(
-  dimKey: EvalDimensionKey,
-  difficultyTier: string | null,
-  dim: { score: 1 | 3 | 5 | null; status: 'scored' | 'na' | 'no_judge' },
-  pick: (en: string, zh: string) => string,
-): { text: string; tone: 'hi' | 'lo' | 'muted' | 'normal' } {
-  if (dim.score !== null) {
-    return {
-      text: `${dim.score}★`,
-      tone: dim.score === 5 ? 'hi' : dim.score === 1 ? 'lo' : 'normal',
-    };
-  }
-  if (dim.status === 'na') {
-    if (dimKey === 'reasoning' && difficultyTier === 'L1') {
-      return { text: pick('Skip', '免评'), tone: 'muted' };
-    }
-    return { text: pick('N/S', '未评'), tone: 'muted' };
-  }
-  return { text: pick('—', '未审'), tone: 'muted' };
 }
 
 export interface EvaluationPanelProps {
@@ -438,8 +421,8 @@ export function EvaluationPanel({
           <div className="eval-hero-foot">
             <span className="muted">
               {pick(
-                `${counts.reviewed} with blind reviews`,
-                `其中 ${counts.reviewed} 场已完成盲审`,
+                `${counts.reviewed} reviewed by judges`,
+                `其中 ${counts.reviewed} 场已完成评审`,
               )}
             </span>
           </div>
@@ -518,7 +501,7 @@ export function EvaluationPanel({
             className={subView === 'recent' ? 'segment-active' : ''}
             onClick={() => setSubView('recent')}
           >
-            {pick('Recent Reviews', '最近盲审')}{' '}
+            {pick('Recent Reviews', '最近评审')}{' '}
             <span className="mono">({counts.reviewed})</span>
           </button>
           <button
@@ -544,7 +527,7 @@ export function EvaluationPanel({
         <div className="eval-judge-pool-note">
           {!evalEnabled ? (
             <span className="muted">
-              {pick('Blind review is disabled', '盲审已关闭')}
+              {pick('Auto review is disabled', '自动评审已关闭')}
             </span>
           ) : configuredJudges.length > 0 ? (
             <span
@@ -575,12 +558,12 @@ export function EvaluationPanel({
 
       {/* ==================== SUB-VIEW 1: Recent Blind Reviews ==================== */}
       {subView === 'recent' ? (
-        <section className="evo-card eval-recent-card" aria-label={pick('Recent Blind Reviews', '最近盲审')}>
+        <section className="evo-card eval-recent-card" aria-label={pick('Recent Reviews', '最近评审')}>
           <div className="eval-filter-bar">
             <div className="experience-project-bar" role="group" aria-label={pick('Session filter', '会话筛选')}>
               {(
                 [
-                  { id: 'reviewed' as const, label: pick('Reviewed', '最近盲审'), n: counts.reviewed },
+                  { id: 'reviewed' as const, label: pick('Reviewed', '已评审'), n: counts.reviewed },
                   {
                     id: 'pending_findings' as const,
                     label: pick('Needs Judgment', '待判断'),
@@ -623,7 +606,7 @@ export function EvaluationPanel({
                     <option value="">{pick('All models', '全部模型')}</option>
                     {availableModels.map((m) => (
                       <option key={m} value={m}>
-                        {m}
+                        {m === 'mcp-client' ? pick('Unknown model (MCP)', '未知模型（MCP）') : m}
                       </option>
                     ))}
                   </select>
@@ -749,8 +732,8 @@ export function EvaluationPanel({
               <p className="muted">
                 {filter === 'reviewed'
                   ? pick(
-                      'No blind-reviewed sessions in this window yet.',
-                      '当前窗口内暂无已完成的盲审记录。',
+                      'No reviewed sessions in this window yet.',
+                      '当前窗口内暂无已完成的评审记录。',
                     )
                   : filter === 'pending_findings'
                     ? pick(
@@ -779,12 +762,7 @@ export function EvaluationPanel({
               <div className="eval-session-list">
                 <div className="eval-session-list-head">
                   <span>{pick('Task & Execution Model', '任务 / 执行模型')}</span>
-                  <span className="eval-col-dims">
-                    <span>{pick('Und', '理解')}</span>
-                    <span>{pick('Tool', '工具')}</span>
-                    <span>{pick('Reas', '推理')}</span>
-                    <span>{pick('Solv', '解决')}</span>
-                  </span>
+                  <span className="eval-col-score-head">{pick('Score', '综合评分')}</span>
                   <span>{pick('Judge Opinions', '评委意见')}</span>
                   <span>{pick('Acceptance', '验收')}</span>
                 </div>
@@ -792,8 +770,14 @@ export function EvaluationPanel({
                 {items.map((row) => {
                   const isExpanded = expandedSessionId === row.sessionId;
                   const detailState = detailsMap[row.sessionId];
-                  const effectiveModel = row.modelId || row.harness;
+                  const effectiveModel = formatModelDisplayName(row.modelId, row.harness, pick);
+                  const displayTitle = formatSessionDisplayTitle(row.title, pick);
                   const isPendingOutcome = (row.humanOutcome ?? 'pending') === 'pending';
+                  const overall = computeOverallEvalScore(row.dimensions);
+                  const dimTooltip = DIMS.map((d) => {
+                    const s = row.dimensions[d].score;
+                    return `${shortDimLabel(d, pick)} ${s !== null ? `${s}★` : '—'}`;
+                  }).join(' · ');
 
                   return (
                     <div
@@ -809,7 +793,7 @@ export function EvaluationPanel({
                         >
                           <div className="eval-session-title-line">
                             <span className="eval-row-caret muted">{isExpanded ? '▾' : '▸'}</span>
-                            <strong className="eval-session-title">{row.title}</strong>
+                            <strong className="eval-session-title">{displayTitle}</strong>
                           </div>
                           <div className="eval-session-subline">
                             <span className="mono">{effectiveModel}</span>
@@ -826,26 +810,18 @@ export function EvaluationPanel({
                         </button>
 
                         <div
-                          className="eval-col-dims mono"
+                          className="eval-col-score mono"
+                          title={dimTooltip}
                           onClick={() => handleToggleExpand(row.sessionId)}
                         >
-                          {DIMS.map((d) => {
-                            const cell = compactDimCell(d, row.difficultyTier, row.dimensions[d], pick);
-                            return (
-                              <span
-                                key={d}
-                                className={`eval-mini-star is-${cell.tone}`}
-                                title={t(`eval.dim.${d}`)}
-                              >
-                                {cell.text}
-                              </span>
-                            );
-                          })}
+                          <span className={`eval-mini-star is-${overall.tone}`}>
+                            {overall.avg !== null ? overall.label : pick('Unreviewed', '未评审')}
+                          </span>
                         </div>
 
                         <div className="eval-col-opinions">
                           {row.reviewCount === 0 ? (
-                            <span className="muted">{pick('Not reviewed', '尚未盲审')}</span>
+                            <span className="muted">{pick('Not reviewed', '尚未评审')}</span>
                           ) : row.pendingFindingCount > 0 ? (
                             <button
                               type="button"
@@ -867,7 +843,7 @@ export function EvaluationPanel({
                         </div>
 
                         <div className="eval-col-outcome">
-                          {localLaunchEnabled && row.canMarkOutcome && isPendingOutcome ? (
+                          {localLaunchEnabled && row.canMarkOutcome && isPendingOutcome && !isExpanded ? (
                             <div className="eval-inline-outcome">
                               <button
                                 type="button"
@@ -902,7 +878,7 @@ export function EvaluationPanel({
                         <div className="eval-session-expand-body">
                           {detailState?.loading && !detailState?.data ? (
                             <p className="muted" style={{ margin: 0 }}>
-                              {pick('Loading blind review details…', '正在加载盲审详情…')}
+                              {pick('Loading review details…', '正在加载评审详情…')}
                             </p>
                           ) : detailState?.error && !detailState?.data ? (
                             <div className="eval-error-state">

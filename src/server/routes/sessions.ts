@@ -379,11 +379,14 @@ export function createSessionRoutes(db: Db): Hono {
     const id = decodeURIComponent(c.req.param('id'));
     const body = await readBody(c).catch(() => ({} as Body));
     const surface = await getActivePluginSurface();
+    const reqLocale: LocaleCode | undefined =
+      body.locale === 'zh-CN' || body.locale === 'en' ? body.locale : undefined;
     let judgeRun: EvalJudgeRunSummary | undefined;
     const evalDetail = await runSessionEvaluation(db, id, {
       endReason: 'manual',
       runJudges: body.runJudges !== false,
       forceJudges: body.forceJudges !== false,
+      ...(reqLocale ? { locale: reqLocale } : {}),
       pluginEvaluators: surface.sessionEvaluators,
       pluginContextFactory: (pluginId, signal) => createPluginContext(db, pluginId, signal),
       securityPolicy: surface.securityPolicy,

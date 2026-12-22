@@ -19,10 +19,16 @@ import { ItemExternalOrigins } from '../../web/src/components/ItemExternalOrigin
 import { ItemPlainOverview } from '../../web/src/components/ItemPlainOverview.js';
 import { resolveDrawerCanMarkOutcome } from '../../web/src/components/ItemWorkbenchDrawer.js';
 import {
+  computeOverallEvalScore,
   describeJudgeRunNotice,
+  formatFindingHeadline,
+  formatModelDisplayName,
+  formatSessionDisplayTitle,
   SessionEvalCard,
+  sortReviewFindings,
   submitSessionOutcomeAndRefresh,
 } from '../../web/src/components/SessionEvalCard.js';
+import { formatBreadcrumb } from '../../web/src/route.js';
 import {
   normalizeOriginImages,
   safeOriginImageUrl,
@@ -739,6 +745,242 @@ describe('web/ Workbench 2.0 purification, schema-driven components & bilingual 
         pickZh,
       ),
     ).toContain('gpt-6.1-terra');
+
+    // Readability & simplification regressions:
+    // 1. Evolution eval tab breadcrumb shows "模型评测" rather than "经验规则库"
+    applyLocaleToDocument('zh-CN');
+    expect(formatBreadcrumb({ name: 'evolution', tab: 'eval' }, 'zh-CN')).toBe('自演进 · 模型评测');
+    applyLocaleToDocument('en');
+    expect(formatBreadcrumb({ name: 'evolution', tab: 'eval' }, 'en')).toBe('Evolution · Model Evaluation');
+
+    // 2. formatFindingHeadline prefers explicit title and never splits mid-URL `?` or `e.g.`
+    expect(
+      formatFindingHeadline({
+        title: '云端录制拉取 AppKey 失配后放弃重试',
+        trigger: 'The /disk/secret?platform=yunxin response returns an AppKey different from app_key_',
+      }),
+    ).toBe('云端录制拉取 AppKey 失配后放弃重试');
+    const urlHeadline = formatFindingHeadline({
+      trigger:
+        'The /disk/secret?platform=yunxin response returns an AppKey different from RtcEngineNe::app_key_ (e.g. ConfigManager timed out after 2500 ms) while startRecord() is running.',
+    });
+    expect(urlHeadline).not.toBe('The /disk/secret');
+    expect(urlHeadline).toContain('/disk/secret?platform=yunxin');
+    // Word-boundary truncation: never slices mid-identifier
+    expect(urlHeadline).not.toMatch(/RtcEngineNe::app_k…$/);
+
+    // 3. Friendly formatting for passive MCP placeholders & composite score
+    expect(formatSessionDisplayTitle('MCP session (feature/2.18.14-nertc-appkey-config)', pickZh)).toBe(
+      '分支 feature/2.18.14-nertc-appkey-config 的改动（MCP 自动捕获）',
+    );
+    expect(formatModelDisplayName(null, 'mcp-client', pickZh)).toBe('未知模型（MCP）');
+    expect(
+      computeOverallEvalScore({
+        understanding: { score: 3, status: 'scored' },
+        tool_use: { score: 1, status: 'scored' },
+        reasoning: { score: 1, status: 'scored' },
+        problem_solving: { score: 1, status: 'scored' },
+      }),
+    ).toEqual({ avg: 1.5, label: '1.5★', tone: 'lo', scoredCount: 4 });
+
+    // 4. Findings are sorted by severity (must_fix before should_fix) and false_positive last
+    const sorted = sortReviewFindings([
+      {
+        rev: { id: 1 } as never,
+        finding: {
+          findingId: 'F-should',
+          severity: 'should_fix',
+          filePath: 'a.cpp',
+          lineStart: 10,
+          trigger: 'cond',
+          consequence: 'impact',
+          userVerdict: null,
+        },
+        impactedDims: [],
+        relatedEvidence: [],
+      },
+      {
+        rev: { id: 1 } as never,
+        finding: {
+          findingId: 'F-fp',
+          severity: 'must_fix',
+          filePath: 'b.cpp',
+          lineStart: 20,
+          trigger: 'cond',
+          consequence: 'impact',
+          userVerdict: 'false_positive',
+        },
+        impactedDims: [],
+        relatedEvidence: [],
+      },
+      {
+        rev: { id: 2 } as never,
+        finding: {
+          findingId: 'F-must',
+          severity: 'must_fix',
+          filePath: 'c.cpp',
+          lineStart: 30,
+          trigger: 'cond',
+          consequence: 'impact',
+          userVerdict: null,
+        },
+        impactedDims: [],
+        relatedEvidence: [],
+      },
+    ]);
+    expect(sorted.map((x) => x.finding.findingId)).toEqual(['F-must', 'F-should', 'F-fp']);
+
+    // 5. SessionEvalCard renders plain-language takeaway, compact 4-dim pill strip, must_fix first, and MCP note
+    applyLocaleToDocument('zh-CN');
+    const cardHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(SessionEvalCard, {
+          sessionId: 'mcp:1:1',
+          localLaunchEnabled: true,
+          canMarkOutcome: true,
+          onDetailUpdated: () => {},
+          detail: {
+            humanOutcome: 'pending',
+            memories: [],
+            sessionContext: {
+              title: 'MCP session (feature/nertc)',
+              taskSummary: null,
+              branch: 'feature/nertc',
+              itemId: null,
+              projectKey: 'github.com/acme/client',
+              origin: 'mcp_passive',
+            },
+            reviews: [
+              {
+                id: 1,
+                evalId: 10,
+                sessionId: 'mcp:1:1',
+                judgeId: 'j1',
+                judgeRuntime: 'api:openai-compatible',
+                judgeModel: 'deepseek-v4',
+                judgeFamily: 'deepseek',
+                sameFamily: false,
+                panelSize: 2,
+                snapshotMode: 'live_workspace',
+                blindPacketDigest: 'd1',
+                proposedDifficulty: 'L4',
+                summary: '动态拉取 AppKey 思路正确，但子引擎漏传 app_key 可能导致老师进房失败。',
+                dimensions: [
+                  { dimension: 'understanding', baseAnchorScore: 3, effectiveScore: 3, penalizedByFindingIds: [], confidence: 'medium', evidenceRefs: [], rationale: '理解基本正确' },
+                  { dimension: 'tool_use', baseAnchorScore: 1, effectiveScore: 1, penalizedByFindingIds: [], confidence: 'medium', evidenceRefs: [], rationale: '缺少构建验证' },
+                  { dimension: 'reasoning', baseAnchorScore: 3, effectiveScore: 1, penalizedByFindingIds: ['F2'], confidence: 'high', evidenceRefs: [], rationale: '漏了子引擎传参' },
+                  { dimension: 'problem_solving', baseAnchorScore: 3, effectiveScore: 1, penalizedByFindingIds: ['F2'], confidence: 'high', evidenceRefs: [], rationale: '需先修复阻塞缺陷' },
+                ],
+                findings: [
+                  {
+                    findingId: 'F1',
+                    severity: 'should_fix',
+                    title: '超时后延迟返回的凭据被直接忽略',
+                    filePath: 'src/config.cpp',
+                    lineStart: 873,
+                    trigger: '超过 2.5 秒后接口才返回成功结果',
+                    consequence: '后续录制仍沿用旧默认 Key',
+                  },
+                  {
+                    findingId: 'F2',
+                    severity: 'must_fix',
+                    title: '老师端初始化子引擎时漏传 AppKey',
+                    filePath: 'src/RtcEngineNe.cpp',
+                    lineStart: 185,
+                    trigger: '老师进入云信教室初始化辅助引擎时',
+                    consequence: '子引擎初始化失败，导致老师无法正常进房',
+                  },
+                ],
+                filteredNoTripleCount: 0,
+                fnPenalized: false,
+                createdAt: '2026-12-22T01:00:00Z',
+                updatedAt: '2026-12-22T01:00:00Z',
+              },
+            ],
+            aggregatedDimensions: {
+              understanding: { score: 3, status: 'scored', panelSize: 2, sameFamilyOnly: false, notes: [] },
+              tool_use: { score: 1, status: 'scored', panelSize: 2, sameFamilyOnly: false, notes: [] },
+              reasoning: { score: 1, status: 'scored', panelSize: 2, sameFamilyOnly: false, notes: [] },
+              problem_solving: {
+                score: 1,
+                status: 'scored',
+                panelSize: 2,
+                sameFamilyOnly: false,
+                notes: ['Verification tier is none (capped at 3★)'],
+              },
+            },
+            eval: {
+              id: 10,
+              sessionId: 'mcp:1:1',
+              evalEpoch: 'ep-10',
+              itemId: null,
+              projectKey: 'github.com/acme/client',
+              harness: 'mcp-client',
+              modelId: null,
+              modelFamily: 'unknown',
+              effort: null,
+              reasoningVisibility: 'unknown',
+              taskKind: 'coding',
+              endReason: 'window_cutover',
+              difficultyTier: 'L4',
+              difficultyBasis: {},
+              humanTurns: 1,
+              humanInterrupts: null,
+              correctionTurns: null,
+              readCalls: null,
+              searchCalls: null,
+              editCalls: null,
+              editFailures: null,
+              cmdCalls: null,
+              cmdFailures: null,
+              retryLoops: null,
+              readsBeforeFirstEdit: null,
+              verificationTier: 'none',
+              f2pObserved: null,
+              staleAfterPass: false,
+              diffFilesCount: 128,
+              linesAdded: 840,
+              linesRemoved: 4510,
+              preDirtyViolations: 0,
+              unattributableFiles: 0,
+              rewardHackFlags: [],
+              rescuePrevSessionId: null,
+              signalCoverage: {},
+              postHeadSha: null,
+              postCodeFingerprint: null,
+              commitCount: 9,
+              uncommittedDirtyCount: 0,
+              frozenDiffText: '',
+              snapshotMode: 'live_workspace',
+              patchIds: [],
+              lineFingerprints: {},
+              linesAttributed: 0,
+              survivalRate7d: null,
+              survivalRate14d: null,
+              survivalMethod: null,
+              reverted: false,
+              followupFixCommits: 0,
+              survivalCheckedAt: null,
+              evaluatedAt: '2026-12-22T01:00:00Z',
+            },
+          },
+        }),
+      ),
+    );
+    expect(cardHtml).toContain('动态拉取 AppKey 思路正确，但子引擎漏传 app_key 可能导致老师进房失败。');
+    expect(cardHtml).toContain('1.5★');
+    expect(cardHtml).toContain('eval-score-strip');
+    expect(cardHtml).toContain('缺少原始任务说明和本地验证记录');
+    expect(cardHtml).toContain('点「瞎挑刺」会自动恢复被误扣的星级');
+    expect(cardHtml).not.toContain('eval-dim-grid-4');
+    expect(cardHtml).not.toContain('>点击查看评委理由<');
+    expect(cardHtml).not.toContain('重新盲审');
+    // Must-fix finding appears before should-fix finding
+    expect(cardHtml.indexOf('老师端初始化子引擎时漏传 AppKey')).toBeLessThan(
+      cardHtml.indexOf('超时后延迟返回的凭据被直接忽略'),
+    );
 
     applyLocaleToDocument('en');
   });

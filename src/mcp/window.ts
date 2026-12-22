@@ -12,6 +12,7 @@
  *    `observation_event(kind='git_worktree')` entries without fabricating AI sessions.
  */
 
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
@@ -107,6 +108,7 @@ export class McpObservationWindowManager {
   private readonly userHome: string;
   private defaultCwd: string;
   private baselineRunmark: WorkspaceRunmark | null = null;
+  private baselineCheckoutRoot: string | null = null;
   private lastReflogSize = -1;
   private windowSeq = 0;
   private active: ActiveMcpWindowState | null = null;
@@ -160,9 +162,11 @@ export class McpObservationWindowManager {
     const ws = resolveGitWorkspaceFast(targetCwd);
     if (!ws) {
       this.baselineRunmark = null;
+      this.baselineCheckoutRoot = null;
       return;
     }
     this.baselineRunmark = captureWorkspaceRunmark(ws.checkoutRoot);
+    this.baselineCheckoutRoot = ws.checkoutRoot;
     const reflogPath = join(ws.gitDir, 'logs', 'HEAD');
     if (existsSync(reflogPath)) {
       try {
@@ -291,7 +295,17 @@ export class McpObservationWindowManager {
         return dirMatch && branchMatch;
       });
 
-      const preRunmark = this.baselineRunmark ?? captureWorkspaceRunmark(ws.checkoutRoot);
+      const canReuseBaseline = Boolean(
+        this.baselineRunmark &&
+          this.baselineCheckoutRoot &&
+          safeRealpath(this.baselineCheckoutRoot) === safeRealpath(ws.checkoutRoot) &&
+          this.baselineRunmark.branch === ws.branch,
+      );
+      const preRunmark = canReuseBaseline
+        ? this.baselineRunmark!
+        : captureWorkspaceRunmark(ws.checkoutRoot);
+      this.baselineRunmark = preRunmark;
+      this.baselineCheckoutRoot = ws.checkoutRoot;
       if (adoptedHook) {
         const adoptedSession = getAgentSession(this.db, adoptedHook.session_id);
         this.active = {
@@ -523,14 +537,46 @@ export class McpObservationWindowManager {
     if (win.adoptedHookSession) {
       // Do not overwrite lifecycle or mark ephemeral on an active hook_passive session
       this.baselineRunmark = captureWorkspaceRunmark(win.checkoutRoot);
+      this.baselineCheckoutRoot = win.checkoutRoot;
       return { settledSessionId: win.sessionId, ephemeral: false };
     }
 
     const existing = getAgentSession(this.db, win.sessionId);
     const wsDiff = diffWorkspaceRunmark(win.checkoutRoot, win.preRunmark);
     this.baselineRunmark = wsDiff.postRunmark;
+    this.baselineCheckoutRoot = win.checkoutRoot;
+
+    const branchSwitched = Boolean(
+      win.preRunmark.branch &&
+        wsDiff.postRunmark.branch &&
+        win.preRunmark.branch !== wsDiff.postRunmark.branch,
+    );
+    const nonLinearBranchSwitch =
+      branchSwitched &&
+      Boolean(win.preRunmark.headSha && wsDiff.postRunmark.headSha) &&
+      win.preRunmark.headSha !== wsDiff.postRunmark.headSha &&
+      spawnSync(
+        'git',
+        ['merge-base', '--is-ancestor', win.preRunmark.headSha!, wsDiff.postRunmark.headSha!],
+        { cwd: win.checkoutRoot, encoding: 'utf8', timeout: 3_000 },
+      ).status !== 0;
 
     const itemId = existing?.itemId ?? win.itemId;
+    if (nonLinearBranchSwitch || (branchSwitched && win.commandsRan.length === 0 && !itemId)) {
+      // Branch switched before settle (especially across unrelated branches): `git diff pre..post`
+      // reflects cross-branch history, NOT work edited by this MCP window. Close cleanly without
+      // polluting `session_harvest` / `session_eval`.
+      const markEphemeral = !itemId && win.commandsRan.length === 0 ? 1 : 0;
+      this.db
+        .prepare(
+          "UPDATE agent_session SET ephemeral_readonly = ?, settled = 1, status = 'idle', updated_at = ? WHERE session_id = ?",
+        )
+        .run(markEphemeral, nowIso(), win.sessionId);
+      return { settledSessionId: win.sessionId, ephemeral: markEphemeral === 1 };
+    }
+
+    const effectiveChangedFiles = wsDiff.allChangedFiles;
+    const effectiveCommitShas = wsDiff.commitShas;
     const isInvestigation =
       win.toolCallCount >= 2 ||
       win.deliveredTopicIds.length > 0 ||
@@ -538,27 +584,47 @@ export class McpObservationWindowManager {
       Boolean(itemId);
     const isEphemeralReadonly =
       !isInvestigation &&
-      wsDiff.allChangedFiles.length === 0 &&
-      wsDiff.commitShas.length === 0 &&
+      effectiveChangedFiles.length === 0 &&
+      effectiveCommitShas.length === 0 &&
       win.commandsRan.length === 0;
 
     if (isEphemeralReadonly) {
       this.db
         .prepare(
-          'UPDATE agent_session SET ephemeral_readonly = 1, settled = 1, status = \'idle\', updated_at = ? WHERE session_id = ?',
+          "UPDATE agent_session SET ephemeral_readonly = 1, settled = 1, status = 'idle', updated_at = ? WHERE session_id = ?",
         )
         .run(nowIso(), win.sessionId);
       return { settledSessionId: win.sessionId, ephemeral: true };
     }
 
+    // Upgrade generic `MCP session (...)` placeholder title to the latest same-branch commit subject when available
+    let refinedTitle: string | undefined;
+    if (
+      !itemId &&
+      effectiveCommitShas.length > 0 &&
+      (!existing?.title || existing.title.startsWith('MCP session ('))
+    ) {
+      const lastSha = effectiveCommitShas[effectiveCommitShas.length - 1]!;
+      const logRes = spawnSync('git', ['log', '-1', '--format=%s', lastSha], {
+        cwd: win.checkoutRoot,
+        encoding: 'utf8',
+        timeout: 3_000,
+      });
+      const subj = logRes.status === 0 ? logRes.stdout.trim() : '';
+      if (subj) {
+        refinedTitle = subj.slice(0, 110);
+      }
+    }
+
     upsertAgentSession(this.db, {
       sessionId: win.sessionId,
       cwd: win.repoPath,
-      branch: wsDiff.postRunmark.branch ?? win.branch,
+      branch: branchSwitched ? win.branch : (wsDiff.postRunmark.branch ?? win.branch),
       itemId,
+      ...(refinedTitle ? { title: refinedTitle } : {}),
       status: 'idle',
       settled: true,
-      changedFiles: wsDiff.allChangedFiles,
+      changedFiles: effectiveChangedFiles,
     });
 
     await ingestSettledSessionTree(
