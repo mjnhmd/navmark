@@ -16,6 +16,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -28,6 +29,7 @@ import { runCli } from '../../src/cli/main.js';
 import { openDb, openHistoryDb } from '../../src/db/index.js';
 import { recordAgentRuntimeUsage } from '../../src/domain/automationAudit.js';
 import { ValidationError } from '../../src/domain/errors.js';
+import { fastProjectCachePath } from '../../src/domain/installation.js';
 import { createItem } from '../../src/domain/items.js';
 import { recordMetricEvent } from '../../src/domain/metrics.js';
 import { addProjectByRemote, setProjectTrustedCommands } from '../../src/domain/projects.js';
@@ -910,5 +912,244 @@ describe('Native Plugins, Gemini Normalization, Coexistence & Stats (WP-P2.1 & W
     } finally {
       mDb.close();
     }
+  });
+
+  it('wires Antigravity MCP + named hooks non-destructively and speaks Antigravity protojson protocol', () => {
+    const agentHome = makeTempDir('navmark-agy-home-');
+    const navHome = makeTempDir('navmark-agy-nav-');
+    const agyCfgDir = join(agentHome, '.gemini', 'config');
+    mkdirSync(agyCfgDir, { recursive: true });
+
+    // Pre-existing 0-byte mcp_config.json + agy-family hook in hooks.json
+    const mcpPath = join(agyCfgDir, 'mcp_config.json');
+    const hooksPath = join(agyCfgDir, 'hooks.json');
+    writeFileSync(mcpPath, '');
+    writeFileSync(
+      hooksPath,
+      JSON.stringify(
+        {
+          'agy-family': {
+            PreInvocation: [{ type: 'command', command: 'node agy-family.mjs', timeout: 15 }],
+            Stop: [{ type: 'command', command: 'node agy-family.mjs stop', timeout: 5 }],
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    // 1. Connect Antigravity -> populates mcp_config.json & hooks.json while preserving agy-family
+    const res = connectAgentHooks({
+      agentHome,
+      navmarkHome: navHome,
+      targets: ['antigravity'],
+    });
+    expect(res.agents[0]?.action).toBe('configured');
+    expect(res.agents[0]?.mcpConfigPath).toBe(mcpPath);
+    expect(res.agents[0]?.hooksConfigPath).toBe(hooksPath);
+
+    const mcpDoc = JSON.parse(readFileSync(mcpPath, 'utf8')) as {
+      mcpServers?: Record<string, { command: string; args: string[]; env?: Record<string, string> }>;
+    };
+    expect(mcpDoc.mcpServers?.navmark?.args).toContain('mcp');
+    expect(mcpDoc.mcpServers?.navmark?.env?.NAVMARK_HOME).toBe(navHome);
+
+    const hooksDoc = JSON.parse(readFileSync(hooksPath, 'utf8')) as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(hooksDoc['agy-family']).toBeTruthy();
+    expect(Array.isArray(hooksDoc.navmark?.SessionStart)).toBe(true);
+    expect(Array.isArray(hooksDoc.navmark?.PreInvocation)).toBe(true);
+    expect(Array.isArray(hooksDoc.navmark?.PostToolUse)).toBe(true);
+    expect(Array.isArray(hooksDoc.navmark?.Stop)).toBe(true);
+    expect(JSON.stringify(hooksDoc.navmark?.SessionStart)).toContain('AntigravitySessionStart');
+    expect(JSON.stringify(hooksDoc.navmark?.PreInvocation)).toContain('AntigravityPreInvocation');
+
+    // 2. Connector inspection & surface doctor both pass cleanly
+    const status = inspectAgentConnectors(agentHome, { resolveEnv: false }).find(
+      (c) => c.id === 'antigravity',
+    )!;
+    expect(status.detectedOnMachine).toBe(true);
+    expect(status.connected).toBe(true);
+    expect(status.mcpWired).toBe(true);
+    expect(status.hooksWired).toBe(true);
+    expect(status.hooksSupported).toBe(true);
+
+    const docClean = runAgentSurfaceDoctor({ db: null, home: agentHome, agents: ['antigravity'] });
+    expect(docClean.ok).toBe(true);
+    expect(docClean.issues).toEqual([]);
+
+    // 3. Seed a git repo + fast project cache (with NO activeItemId, but 1 active guardrail rule)
+    const repoDir = join(makeTempDir('navmark-agy-repo-'), 'demo');
+    mkdirSync(repoDir, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repoDir });
+    execFileSync('git', ['config', 'user.email', 't@t.local'], { cwd: repoDir });
+    execFileSync('git', ['config', 'user.name', 'T'], { cwd: repoDir });
+    writeFileSync(join(repoDir, 'webview.dart'), 'class WebView {}\n');
+    execFileSync('git', ['add', '.'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repoDir });
+    const repoReal = realpathSync(repoDir);
+
+    const prevNavHome = process.env.NAVMARK_HOME;
+    process.env.NAVMARK_HOME = navHome;
+    let cacheFile: string;
+    try {
+      cacheFile = fastProjectCachePath(repoReal);
+    } finally {
+      if (prevNavHome === undefined) delete process.env.NAVMARK_HOME;
+      else process.env.NAVMARK_HOME = prevNavHome;
+    }
+    mkdirSync(join(navHome, 'cache', 'projects'), { recursive: true });
+    writeFileSync(
+      cacheFile,
+      JSON.stringify({
+        projectKey: 'github.com/acme/agy-demo',
+        cwd: repoReal,
+        activeItemId: null,
+        activeItemTitle: null,
+        trustedCommands: [{ label: 'Unit', kind: 'test', executable: 'npm', args: ['test'] }],
+        inlineRules: [
+          {
+            id: 44,
+            title: 'HybridComposition WebView Rule',
+            cue: 'Flutter WebView HybridComposition rendering',
+            cueGlobs: ['webview.dart', 'HybridComposition'],
+            action: 'Switch Flutter embedded WebView to HybridComposition on Huawei tablets',
+            dimension: 'inv',
+          },
+        ],
+      }),
+    );
+
+    // 4. AntigravitySessionStart: uses workspacePaths fallback & emits strict protojson injectSteps
+    const startRes = processHookEvent(
+      JSON.stringify({
+        conversationId: 'agy-conv-1',
+        workspacePaths: [repoReal],
+        hookEventName: 'SessionStart',
+      }),
+      { eventOverride: 'AntigravitySessionStart', navmarkHome: navHome },
+    );
+    expect(startRes.event?.harness).toBe('antigravity');
+    expect(startRes.event?.sessionId).toBe('agy-conv-1');
+    const startJson = JSON.parse(startRes.stdoutJson!) as {
+      injectSteps?: Array<{ systemMessage?: { systemMessage: string } }>;
+      hookSpecificOutput?: unknown;
+    };
+    expect(startJson.hookSpecificOutput).toBeUndefined();
+    expect(startJson.injectSteps?.[0]?.systemMessage?.systemMessage).toContain(
+      '[NavMark github.com/acme/agy-demo]',
+    );
+    expect(startJson.injectSteps?.[0]?.systemMessage?.systemMessage).toContain('1 active guardrail');
+
+    // 5. AntigravityPreInvocation (invocationNum=0): matches rule against lastUserInput & injects protojson
+    const pre0 = processHookEvent(
+      JSON.stringify({
+        conversationId: 'agy-conv-1',
+        cwd: repoReal,
+        lastUserInput: 'Inspect webview.dart HybridComposition rendering issue',
+        invocationNum: 0,
+        hookEventName: 'PreInvocation',
+      }),
+      { eventOverride: 'AntigravityPreInvocation', navmarkHome: navHome },
+    );
+    expect(pre0.event?.harness).toBe('antigravity');
+    expect(pre0.event?.kind).toBe('prompt_submit');
+    const pre0Json = JSON.parse(pre0.stdoutJson!) as {
+      injectSteps?: Array<{ systemMessage?: { systemMessage: string } }>;
+    };
+    expect(pre0Json.injectSteps?.[0]?.systemMessage?.systemMessage).toContain('[RULE-44]');
+
+    // 6. AntigravityPreInvocation (invocationNum=1): fast-path no-op '{}' (zero duplicate injection/spool)
+    const pre1 = processHookEvent(
+      JSON.stringify({
+        conversationId: 'agy-conv-1',
+        cwd: repoReal,
+        lastUserInput: 'Inspect webview.dart HybridComposition rendering issue',
+        invocationNum: 1,
+        hookEventName: 'PreInvocation',
+      }),
+      { eventOverride: 'AntigravityPreInvocation', navmarkHome: navHome },
+    );
+    expect(pre1.stdoutJson).toBe('{}');
+    expect(pre1.spoolFile).toBeNull();
+    expect(pre1.event).toBeNull();
+
+    // 7. AntigravityPreInvocation slash maintenance command (/compact): no-op '{}'
+    const preSlash = processHookEvent(
+      JSON.stringify({
+        conversationId: 'agy-conv-1',
+        cwd: repoReal,
+        lastUserInput: '/compact',
+        invocationNum: 0,
+      }),
+      { eventOverride: 'AntigravityPreInvocation', navmarkHome: navHome },
+    );
+    expect(preSlash.stdoutJson).toBe('{}');
+    expect(preSlash.event).toBeNull();
+
+    // 8. AntigravityPostToolUse (toolCall PascalCase args) & Stop always emit '{}'
+    const editRes = processHookEvent(
+      JSON.stringify({
+        conversationId: 'agy-conv-1',
+        cwd: repoReal,
+        toolCall: { name: 'edit_file', args: { Path: join(repoReal, 'webview.dart') } },
+        error: '',
+      }),
+      { eventOverride: 'AntigravityPostToolUse', navmarkHome: navHome },
+    );
+    expect(editRes.stdoutJson).toBe('{}');
+    expect(editRes.event?.harness).toBe('antigravity');
+    expect(editRes.event?.kind).toBe('file_edit');
+    expect(editRes.event?.filePaths).toContain(join(repoReal, 'webview.dart'));
+
+    const cmdFailRes = processHookEvent(
+      JSON.stringify({
+        conversationId: 'agy-conv-1',
+        cwd: repoReal,
+        toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } },
+        error: 'exit status 1',
+      }),
+      { eventOverride: 'AntigravityPostToolUse', navmarkHome: navHome },
+    );
+    expect(cmdFailRes.stdoutJson).toBe('{}');
+    expect(cmdFailRes.event?.harness).toBe('antigravity');
+    expect(cmdFailRes.event?.kind).toBe('command_exec');
+    expect(cmdFailRes.event?.isFailureEvent).toBe(true);
+    expect(cmdFailRes.event?.command).toBe('npm test');
+
+    const stopRes = processHookEvent(
+      JSON.stringify({
+        conversationId: 'agy-conv-1',
+        cwd: repoReal,
+        terminationReason: 'NO_TOOL_CALL',
+        error: '',
+      }),
+      { eventOverride: 'AntigravityStop', navmarkHome: navHome },
+    );
+    expect(stopRes.stdoutJson).toBe('{}');
+    expect(stopRes.event?.harness).toBe('antigravity');
+    expect(stopRes.event?.kind).toBe('session_stop');
+
+    // Non-git scratch dir returns '{}' instead of empty stdout
+    const nonGitDir = makeTempDir('navmark-agy-scratch-');
+    const scratchRes = processHookEvent(
+      JSON.stringify({ conversationId: 'agy-scratch', cwd: nonGitDir }),
+      { eventOverride: 'AntigravitySessionStart', navmarkHome: navHome },
+    );
+    expect(scratchRes.stdoutJson).toBe('{}');
+    expect(scratchRes.event).toBeNull();
+
+    // 9. Disconnect Antigravity removes navmark entries while keeping agy-family intact
+    const disRes = disconnectAgentHooks({ agentHome, targets: ['antigravity'] });
+    expect(disRes.agents[0]?.action).toBe('removed');
+    const mcpAfter = JSON.parse(readFileSync(mcpPath, 'utf8')) as {
+      mcpServers?: Record<string, unknown>;
+    };
+    expect(mcpAfter.mcpServers?.navmark).toBeUndefined();
+    const hooksAfter = JSON.parse(readFileSync(hooksPath, 'utf8')) as Record<string, unknown>;
+    expect(hooksAfter['agy-family']).toBeTruthy();
+    expect(hooksAfter.navmark).toBeUndefined();
   });
 });

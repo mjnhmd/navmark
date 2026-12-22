@@ -15,6 +15,9 @@ if (
   process.env.NAVMARK_ACTIVE_PIPELINE === '1' &&
   /(?:^|[\\/])(hook-entry\.mjs|hookEntry\.[jt]s)$/.test(process.argv[1] ?? '')
 ) {
+  if ((process.argv[2] ?? '').startsWith('Antigravity')) {
+    process.stdout.write('{}\n');
+  }
   process.exit(0);
 }
 
@@ -63,7 +66,7 @@ export type SpooledHookEventKind =
 export interface SpooledHookEvent {
   version: 1;
   kind: SpooledHookEventKind;
-  harness: 'claude-code' | 'codex' | 'gemini-cli' | 'git' | 'generic';
+  harness: 'claude-code' | 'codex' | 'gemini-cli' | 'antigravity' | 'git' | 'generic';
   hookEventName?: string;
   sessionId: string;
   cwd?: string;
@@ -125,13 +128,24 @@ const FAIL_ASSERTION_RE =
   /(?:\b[1-9]\d*\s+failed\b|Test Files\s+[1-9]\d*\s+failed|BUILD FAILED|ERR!|error TS\d+|AssertionError|\bFAIL\b\s+\S+|panicked at)/i;
 const ITEM_MENTION_RE = /\b((?:BUG|REQ)-\d{3,6})\b/i;
 
+const SLASH_MAINTENANCE_COMMAND_RE = /^\/(?:compact|clear|reset)\b/i;
+
 const IGNORED_NOISE_TOOLS = new Set([
   'WebSearch',
   'WebFetch',
   'TodoWrite',
 ]);
-const READ_PROBE_TOOLS = new Set(['Read', 'read_file']);
-const SEARCH_PROBE_TOOLS = new Set(['Grep', 'Glob', 'LS', 'grep_search', 'glob', 'list_directory']);
+const READ_PROBE_TOOLS = new Set(['Read', 'read_file', 'view_file']);
+const SEARCH_PROBE_TOOLS = new Set([
+  'Grep',
+  'Glob',
+  'LS',
+  'grep_search',
+  'glob',
+  'list_directory',
+  'find_by_name',
+  'list_dir',
+]);
 const FILE_EDIT_TOOLS = new Set([
   'Edit',
   'Write',
@@ -140,12 +154,17 @@ const FILE_EDIT_TOOLS = new Set([
   'apply_patch',
   'write_file',
   'replace',
+  'edit_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'write_to_file',
 ]);
 const COMMAND_EXEC_TOOLS = new Set([
   'Bash',
   'exec_command',
   'shell',
   'run_shell_command',
+  'run_command',
   'mcp_context-mode_ctx_execute',
   'mcp__context-mode__ctx_execute',
 ]);
@@ -160,6 +179,23 @@ const GEMINI_ONLY_TOOLS = new Set([
   'list_directory',
   'mcp_context-mode_ctx_execute',
 ]);
+const ANTIGRAVITY_ONLY_EVENTS = new Set([
+  'AntigravitySessionStart',
+  'AntigravityPreInvocation',
+  'AntigravityPostToolUse',
+  'AntigravityStop',
+  'PreInvocation',
+]);
+const ANTIGRAVITY_ONLY_TOOLS = new Set([
+  'run_command',
+  'edit_file',
+  'view_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'write_to_file',
+  'find_by_name',
+  'list_dir',
+]);
 
 function isContextModeExecuteTool(toolName: string): boolean {
   return (
@@ -169,7 +205,9 @@ function isContextModeExecuteTool(toolName: string): boolean {
 
 function isToolPayloadFailure(hookEventName: string, payload: Record<string, unknown>): boolean {
   if (hookEventName === 'PostToolUseFailure') return true;
-  if (payload.error) return true;
+  if (typeof payload.error === 'string' ? payload.error.trim().length > 0 : Boolean(payload.error)) {
+    return true;
+  }
   const resp = payload.tool_response;
   if (!resp || typeof resp !== 'object' || Array.isArray(resp)) return false;
   const r = resp as Record<string, unknown>;
@@ -183,22 +221,73 @@ function normalizeIncomingHookEvent(rawEvent: string): {
   canonicalEvent: string;
   replyEventName: string;
   fromGeminiEvent: boolean;
+  fromAntigravityEvent: boolean;
 } {
   switch (rawEvent) {
     case 'PreCompress':
-      return { canonicalEvent: 'PreCompact', replyEventName: 'PreCompress', fromGeminiEvent: true };
+      return {
+        canonicalEvent: 'PreCompact',
+        replyEventName: 'PreCompress',
+        fromGeminiEvent: true,
+        fromAntigravityEvent: false,
+      };
     case 'AfterTool':
-      return { canonicalEvent: 'PostToolUse', replyEventName: 'AfterTool', fromGeminiEvent: true };
+      return {
+        canonicalEvent: 'PostToolUse',
+        replyEventName: 'AfterTool',
+        fromGeminiEvent: true,
+        fromAntigravityEvent: false,
+      };
     case 'BeforeAgent':
       return {
         canonicalEvent: 'UserPromptSubmit',
         replyEventName: 'BeforeAgent',
         fromGeminiEvent: true,
+        fromAntigravityEvent: false,
       };
     case 'AfterAgent':
-      return { canonicalEvent: 'Stop', replyEventName: 'AfterAgent', fromGeminiEvent: true };
+      return {
+        canonicalEvent: 'Stop',
+        replyEventName: 'AfterAgent',
+        fromGeminiEvent: true,
+        fromAntigravityEvent: false,
+      };
+    case 'AntigravitySessionStart':
+      return {
+        canonicalEvent: 'SessionStart',
+        replyEventName: 'SessionStart',
+        fromGeminiEvent: false,
+        fromAntigravityEvent: true,
+      };
+    case 'AntigravityPreInvocation':
+    case 'PreInvocation':
+      return {
+        canonicalEvent: 'UserPromptSubmit',
+        replyEventName: 'PreInvocation',
+        fromGeminiEvent: false,
+        fromAntigravityEvent: true,
+      };
+    case 'AntigravityPostToolUse':
+      return {
+        canonicalEvent: 'PostToolUse',
+        replyEventName: 'PostToolUse',
+        fromGeminiEvent: false,
+        fromAntigravityEvent: true,
+      };
+    case 'AntigravityStop':
+      return {
+        canonicalEvent: 'Stop',
+        replyEventName: 'Stop',
+        fromGeminiEvent: false,
+        fromAntigravityEvent: true,
+      };
     default:
-      return { canonicalEvent: rawEvent, replyEventName: rawEvent, fromGeminiEvent: false };
+      return {
+        canonicalEvent: rawEvent,
+        replyEventName: rawEvent,
+        fromGeminiEvent: false,
+        fromAntigravityEvent: false,
+      };
   }
 }
 
@@ -219,7 +308,21 @@ function extractProbePathHashes(
   checkoutRoot: string,
 ): string[] {
   const hashes = new Set<string>();
-  for (const key of ['file_path', 'path', 'target_file', 'notebook_path', 'pattern', 'glob']) {
+  for (const key of [
+    'file_path',
+    'path',
+    'target_file',
+    'notebook_path',
+    'pattern',
+    'glob',
+    'Path',
+    'TargetFile',
+    'AbsolutePath',
+    'SearchPath',
+    'SearchDirectory',
+    'DirectoryPath',
+    'Pattern',
+  ]) {
     const val = toolInput[key];
     if (typeof val === 'string' && val.trim()) {
       hashes.add(normalizeRepoRelPathHash(val.trim(), checkoutRoot));
@@ -371,7 +474,15 @@ function writeSpoolEventAtomic(
 
 function extractEditedPaths(toolName: string, toolInput: Record<string, unknown>): string[] {
   const paths = new Set<string>();
-  for (const key of ['file_path', 'path', 'target_file', 'notebook_path']) {
+  for (const key of [
+    'file_path',
+    'path',
+    'target_file',
+    'notebook_path',
+    'Path',
+    'TargetFile',
+    'AbsolutePath',
+  ]) {
     const val = toolInput[key];
     if (typeof val === 'string' && val.trim()) {
       paths.add(redactCredentials(val.trim()).slice(0, 260));
@@ -465,11 +576,13 @@ function extractCommandSummary(
     rawCmd =
       typeof toolInput.command === 'string'
         ? toolInput.command
-        : typeof toolInput.cmd === 'string'
-          ? toolInput.cmd
-          : Array.isArray(toolInput.command)
-            ? toolInput.command.map((x) => String(x)).join(' ')
-            : '';
+        : typeof toolInput.CommandLine === 'string'
+          ? toolInput.CommandLine
+          : typeof toolInput.cmd === 'string'
+            ? toolInput.cmd
+            : Array.isArray(toolInput.command)
+              ? toolInput.command.map((x) => String(x)).join(' ')
+              : '';
   }
   const command = redactCredentials(rawCmd.trim()).slice(0, 500);
 
@@ -557,7 +670,7 @@ function extractCommandSummary(
 
 export interface ProcessHookOptions {
   eventOverride?: string;
-  harnessOverride?: 'claude-code' | 'codex' | 'gemini-cli' | 'git' | 'generic';
+  harnessOverride?: 'claude-code' | 'codex' | 'gemini-cli' | 'antigravity' | 'git' | 'generic';
   navmarkHome?: string;
   cwdOverride?: string;
   nowMs?: number;
@@ -569,12 +682,44 @@ export interface ProcessHookResult {
   event: SpooledHookEvent | null;
 }
 
+function formatContextStdout(
+  isAntigravity: boolean,
+  replyEventName: string,
+  additionalContext: string,
+): string | null {
+  if (isAntigravity) {
+    if (!additionalContext) return '{}';
+    return JSON.stringify({
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: additionalContext,
+          },
+        },
+      ],
+    });
+  }
+  return additionalContext
+    ? JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: replyEventName,
+          additionalContext,
+        },
+      })
+    : null;
+}
+
 export function processHookEvent(
   rawStdin: string,
   options: ProcessHookOptions = {},
 ): ProcessHookResult {
+  const isAntigravityOverride =
+    options.harnessOverride === 'antigravity' ||
+    Boolean(options.eventOverride && ANTIGRAVITY_ONLY_EVENTS.has(options.eventOverride.trim()));
+  const noopStdout = (isAgy: boolean): string | null => (isAgy ? '{}' : null);
+
   if (process.env.NAVMARK_ACTIVE_PIPELINE === '1') {
-    return { stdoutJson: null, spoolFile: null, event: null };
+    return { stdoutJson: noopStdout(isAntigravityOverride), spoolFile: null, event: null };
   }
 
   let payload: Record<string, unknown> = {};
@@ -592,51 +737,108 @@ export function processHookEvent(
   const rawEventName =
     options.eventOverride?.trim() ||
     (typeof payload.hook_event_name === 'string' && payload.hook_event_name.trim()) ||
+    (typeof payload.hookEventName === 'string' && payload.hookEventName.trim()) ||
     (typeof payload.event === 'string' && payload.event.trim()) ||
     '';
   if (!rawEventName) {
-    return { stdoutJson: null, spoolFile: null, event: null };
+    return { stdoutJson: noopStdout(isAntigravityOverride), spoolFile: null, event: null };
   }
   const {
     canonicalEvent: hookEventName,
     replyEventName,
     fromGeminiEvent,
+    fromAntigravityEvent,
   } = normalizeIncomingHookEvent(rawEventName);
 
-  const rawCwd =
-    options.cwdOverride?.trim() ||
-    (typeof payload.cwd === 'string' && payload.cwd.trim()) ||
-    process.cwd();
-  const ws = resolveGitWorkspaceFast(rawCwd);
-  if (!ws) {
-    return { stdoutJson: null, spoolFile: null, event: null };
-  }
+  const rawToolCall =
+    payload.toolCall && typeof payload.toolCall === 'object' && !Array.isArray(payload.toolCall)
+      ? (payload.toolCall as Record<string, unknown>)
+      : null;
+  const rawToolNameForDetect =
+    (typeof payload.tool_name === 'string' && payload.tool_name.trim()) ||
+    (typeof rawToolCall?.name === 'string' && rawToolCall.name.trim()) ||
+    '';
 
-  const navHome = resolveNavmarkHome(options.navmarkHome);
-  const cache = loadFastProjectCache(navHome, ws);
-  const nowMs = options.nowMs ?? Date.now();
-  const timestamp = new Date(nowMs).toISOString();
+  const isAntigravityHint =
+    fromAntigravityEvent ||
+    ANTIGRAVITY_ONLY_EVENTS.has(rawEventName) ||
+    ANTIGRAVITY_ONLY_TOOLS.has(rawToolNameForDetect) ||
+    typeof payload.conversationId === 'string' ||
+    rawToolCall !== null;
 
-  const rawToolNameForDetect = typeof payload.tool_name === 'string' ? payload.tool_name.trim() : '';
   const isGeminiHint =
-    fromGeminiEvent ||
-    GEMINI_ONLY_EVENTS.has(rawEventName) ||
-    GEMINI_ONLY_TOOLS.has(rawToolNameForDetect) ||
-    Boolean(process.env.GEMINI_CLI || process.env.GEMINI_EXTENSION_PATH);
+    !isAntigravityHint &&
+    (fromGeminiEvent ||
+      GEMINI_ONLY_EVENTS.has(rawEventName) ||
+      GEMINI_ONLY_TOOLS.has(rawToolNameForDetect) ||
+      Boolean(process.env.GEMINI_CLI || process.env.GEMINI_EXTENSION_PATH));
 
   const harness: SpooledHookEvent['harness'] =
     options.harnessOverride ??
     (hookEventName.startsWith('Git')
       ? 'git'
-      : isGeminiHint
-        ? 'gemini-cli'
-        : process.env.CODEX_SANDBOX || process.env.CODEX_HOME
-          ? 'codex'
-          : 'claude-code');
+      : isAntigravityHint
+        ? 'antigravity'
+        : isGeminiHint
+          ? 'gemini-cli'
+          : process.env.CODEX_SANDBOX || process.env.CODEX_HOME
+            ? 'codex'
+            : 'claude-code');
+
+  const isAntigravityProtocol = harness === 'antigravity' || fromAntigravityEvent;
+
+  // Antigravity PreInvocation fires before EVERY model call in a turn (0, 1, 2...).
+  // Gate turn-level context injection & prompt spooling strictly on invocationNum === 0.
+  if (
+    isAntigravityProtocol &&
+    hookEventName === 'UserPromptSubmit' &&
+    typeof payload.invocationNum === 'number' &&
+    payload.invocationNum > 0
+  ) {
+    return { stdoutJson: '{}', spoolFile: null, event: null };
+  }
+
+  const navHome = resolveNavmarkHome(options.navmarkHome);
+  const cwdCandidates: string[] = [];
+  if (options.cwdOverride?.trim()) cwdCandidates.push(options.cwdOverride.trim());
+  if (typeof payload.cwd === 'string' && payload.cwd.trim()) cwdCandidates.push(payload.cwd.trim());
+  if (Array.isArray(payload.workspacePaths)) {
+    for (const wp of payload.workspacePaths) {
+      if (typeof wp === 'string' && wp.trim()) cwdCandidates.push(wp.trim());
+    }
+  }
+  if (cwdCandidates.length === 0) cwdCandidates.push(process.cwd());
+
+  let rawCwd = cwdCandidates[0]!;
+  let ws: FastGitWorkspaceInfo | null = null;
+  let cache: FastProjectCachePayload | null = null;
+  for (const candidateCwd of cwdCandidates) {
+    const resolvedWs = resolveGitWorkspaceFast(candidateCwd);
+    if (!resolvedWs) continue;
+    const candidateCache = loadFastProjectCache(navHome, resolvedWs);
+    if (!ws) {
+      rawCwd = candidateCwd;
+      ws = resolvedWs;
+      cache = candidateCache;
+    }
+    if (candidateCache) {
+      rawCwd = candidateCwd;
+      ws = resolvedWs;
+      cache = candidateCache;
+      break;
+    }
+  }
+  if (!ws) {
+    return { stdoutJson: noopStdout(isAntigravityProtocol), spoolFile: null, event: null };
+  }
+
+  const nowMs = options.nowMs ?? Date.now();
+  const timestamp = new Date(nowMs).toISOString();
 
   const rawSessionId =
     (typeof payload.session_id === 'string' && payload.session_id.trim()) ||
     (typeof payload.sessionId === 'string' && payload.sessionId.trim()) ||
+    (typeof payload.conversationId === 'string' && payload.conversationId.trim()) ||
     (typeof payload.thread_id === 'string' && payload.thread_id.trim()) ||
     `passive-${harness}-${createHash('sha256').update(`${ws.checkoutRoot}:${ws.branch ?? 'HEAD'}`).digest('hex').slice(0, 12)}`;
 
@@ -762,7 +964,18 @@ export function processHookEvent(
         : cache.activeItemId
           ? `Recent open item: ${cache.activeItemId}${cache.activeItemTitle ? ` (${stripPromptControlChars(redactCredentials(cache.activeItemTitle)).slice(0, 80)})` : ''}`
           : '';
-      if (itemHint && !isCompactResume) contextParts.push(`[NavMark ${cache.projectKey}] ${itemHint}`);
+      if (!isCompactResume) {
+        const metaParts: string[] = [];
+        if (itemHint) metaParts.push(itemHint);
+        const rulesCount = cache.inlineRules?.length ?? 0;
+        if (rulesCount > 0) metaParts.push(`${rulesCount} active guardrail(s)`);
+        const checksCount = cache.trustedCommands?.length ?? 0;
+        if (checksCount > 0) metaParts.push(`${checksCount} trusted check(s)`);
+        if (metaParts.length === 0) metaParts.push('Indexed project');
+        contextParts.push(
+          `[NavMark ${cache.projectKey}] ${metaParts.join(' · ')} — call navmark_context for topics/rules/history before multi-file changes.`,
+        );
+      }
       if (ruleLines) {
         contextParts.push(`Project guardrails:\n${ruleLines}`);
       }
@@ -786,14 +999,7 @@ export function processHookEvent(
     };
     const spoolFile = cache ? writeSpoolEventAtomic(navHome, spooled, nowMs) : null;
     const additionalContext = contextParts.join('\n');
-    const stdoutJson = additionalContext
-      ? JSON.stringify({
-          hookSpecificOutput: {
-            hookEventName: 'SessionStart',
-            additionalContext,
-          },
-        })
-      : null;
+    const stdoutJson = formatContextStdout(isAntigravityProtocol, 'SessionStart', additionalContext);
     return { stdoutJson, spoolFile, event: cache ? spooled : null };
   }
 
@@ -803,11 +1009,16 @@ export function processHookEvent(
         ? payload.prompt
         : typeof payload.user_prompt === 'string'
           ? payload.user_prompt
-          : typeof payload.message === 'string'
-            ? payload.message
-            : '';
-    if (HOST_SYSTEM_ENVELOPE_RE.test(rawPrompt)) {
-      return { stdoutJson: null, spoolFile: null, event: null };
+          : typeof payload.lastUserInput === 'string'
+            ? payload.lastUserInput
+            : typeof payload.message === 'string'
+              ? payload.message
+              : '';
+    if (
+      HOST_SYSTEM_ENVELOPE_RE.test(rawPrompt) ||
+      SLASH_MAINTENANCE_COMMAND_RE.test(rawPrompt.trim())
+    ) {
+      return { stdoutJson: noopStdout(isAntigravityProtocol), spoolFile: null, event: null };
     }
 
     const mentionedItemId =
@@ -921,26 +1132,21 @@ export function processHookEvent(
     };
     const spoolFile = cache ? writeSpoolEventAtomic(navHome, spooled, nowMs) : null;
     const additionalContext = contextParts.join('\n');
-    const stdoutJson = additionalContext
-      ? JSON.stringify({
-          hookSpecificOutput: {
-            hookEventName: replyEventName,
-            additionalContext,
-          },
-        })
-      : null;
+    const stdoutJson = formatContextStdout(isAntigravityProtocol, replyEventName, additionalContext);
     return { stdoutJson, spoolFile, event: cache ? spooled : null };
   }
 
   if (hookEventName === 'PostToolUse' || hookEventName === 'PostToolUseFailure') {
-    const toolName = typeof payload.tool_name === 'string' ? payload.tool_name.trim() : '';
+    const toolName = rawToolNameForDetect;
     if (!toolName || IGNORED_NOISE_TOOLS.has(toolName)) {
-      return { stdoutJson: null, spoolFile: null, event: null };
+      return { stdoutJson: noopStdout(isAntigravityProtocol), spoolFile: null, event: null };
     }
     const toolInput =
       payload.tool_input && typeof payload.tool_input === 'object' && !Array.isArray(payload.tool_input)
         ? (payload.tool_input as Record<string, unknown>)
-        : {};
+        : rawToolCall?.args && typeof rawToolCall.args === 'object' && !Array.isArray(rawToolCall.args)
+          ? (rawToolCall.args as Record<string, unknown>)
+          : {};
 
     const toolFailed = isToolPayloadFailure(hookEventName, payload);
 
@@ -964,7 +1170,7 @@ export function processHookEvent(
         ...(toolFailed ? { isFailureEvent: true } : {}),
       };
       const spoolFile = writeSpoolEventAtomic(navHome, spooled, nowMs);
-      return { stdoutJson: null, spoolFile, event: spooled };
+      return { stdoutJson: noopStdout(isAntigravityProtocol), spoolFile, event: spooled };
     }
 
     if (FILE_EDIT_TOOLS.has(toolName)) {
@@ -1001,7 +1207,7 @@ export function processHookEvent(
           isFailureEvent: true,
         };
         const spoolFile = writeSpoolEventAtomic(navHome, spooled, nowMs);
-        return { stdoutJson: null, spoolFile, event: spooled };
+        return { stdoutJson: noopStdout(isAntigravityProtocol), spoolFile, event: spooled };
       }
       for (const fp of filePaths.slice(0, 8)) {
         const rel = normalizeHotRelPath(fp, ws.checkoutRoot);
@@ -1032,7 +1238,7 @@ export function processHookEvent(
         filePaths,
       };
       const spoolFile = writeSpoolEventAtomic(navHome, spooled, nowMs);
-      return { stdoutJson: null, spoolFile, event: spooled };
+      return { stdoutJson: noopStdout(isAntigravityProtocol), spoolFile, event: spooled };
     }
 
     if (COMMAND_EXEC_TOOLS.has(toolName)) {
@@ -1043,19 +1249,21 @@ export function processHookEvent(
         toolFailed,
       );
       if (!cmdSummary.command) {
-        return { stdoutJson: null, spoolFile: null, event: null };
+        return { stdoutJson: noopStdout(isAntigravityProtocol), spoolFile: null, event: null };
       }
-      // I4: Recognize Gemini CLI `dir_path` (plus `cwd`/`workdir`), resolving relative paths against rawCwd
+      // Recognize Gemini CLI `dir_path`, Antigravity `Cwd`, plus `cwd`/`workdir`
       const rawSubDir =
         typeof toolInput.cwd === 'string' && toolInput.cwd.trim()
           ? toolInput.cwd.trim()
-          : typeof toolInput.workdir === 'string' && toolInput.workdir.trim()
-            ? toolInput.workdir.trim()
-            : typeof toolInput.dir_path === 'string' && toolInput.dir_path.trim()
-              ? toolInput.dir_path.trim()
-              : typeof toolInput.dirPath === 'string' && toolInput.dirPath.trim()
-                ? toolInput.dirPath.trim()
-                : '';
+          : typeof toolInput.Cwd === 'string' && toolInput.Cwd.trim()
+            ? toolInput.Cwd.trim()
+            : typeof toolInput.workdir === 'string' && toolInput.workdir.trim()
+              ? toolInput.workdir.trim()
+              : typeof toolInput.dir_path === 'string' && toolInput.dir_path.trim()
+                ? toolInput.dir_path.trim()
+                : typeof toolInput.dirPath === 'string' && toolInput.dirPath.trim()
+                  ? toolInput.dirPath.trim()
+                  : '';
       const cmdCwd = rawSubDir ? resolve(rawCwd, rawSubDir) : rawCwd;
 
       const isCmdFailed =
@@ -1094,10 +1302,10 @@ export function processHookEvent(
         outputExcerpt: cmdSummary.outputExcerpt,
       };
       const spoolFile = writeSpoolEventAtomic(navHome, spooled, nowMs);
-      return { stdoutJson: null, spoolFile, event: spooled };
+      return { stdoutJson: noopStdout(isAntigravityProtocol), spoolFile, event: spooled };
     }
 
-    return { stdoutJson: null, spoolFile: null, event: null };
+    return { stdoutJson: noopStdout(isAntigravityProtocol), spoolFile: null, event: null };
   }
 
   if (hookEventName === 'Stop') {
@@ -1128,7 +1336,7 @@ export function processHookEvent(
         : null,
     };
     const spoolFile = writeSpoolEventAtomic(navHome, spooled, nowMs);
-    return { stdoutJson: null, spoolFile, event: spooled };
+    return { stdoutJson: noopStdout(isAntigravityProtocol), spoolFile, event: spooled };
   }
 
   if (hookEventName === 'GitPostCommit') {

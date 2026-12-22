@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import type { Db } from '../db/index.js';
 import {
   AGENT_ADAPTER_REGISTRY,
+  ANTIGRAVITY_HOOK_EVENTS,
   CODEX_HOOK_EVENTS,
 } from '../hooks/agentAdapters.js';
 import { AGENT_BLOCK_BEGIN, AGENT_BLOCK_END } from './agentInstructions.js';
@@ -108,6 +109,69 @@ export function validateHooksJsonContent(
           errs.push(`${fileLabel}: ${event}[${i}] hook type must be "command"`);
         } else if (!String(h.command ?? '').trim()) {
           errs.push(`${fileLabel}: ${event}[${i}] hook command cannot be empty`);
+        }
+      }
+    }
+  }
+  return errs;
+}
+
+export function validateAntigravityHooksJsonContent(
+  fileLabel: string,
+  rawJson: string,
+  validEvents: ReadonlySet<string> = ANTIGRAVITY_HOOK_EVENTS,
+): string[] {
+  const errs: string[] = [];
+  if (!rawJson.trim()) return errs;
+  let doc: unknown;
+  try {
+    doc = JSON.parse(rawJson);
+  } catch (exc) {
+    errs.push(
+      `${fileLabel} is not valid JSON: ${exc instanceof Error ? exc.message : String(exc)}`,
+    );
+    return errs;
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    errs.push(`${fileLabel} root must be a JSON object mapping hook names to event configs`);
+    return errs;
+  }
+  const flatEvents = new Set(['SessionStart', 'PreInvocation', 'PostInvocation', 'Stop']);
+  const groupedEvents = new Set(['PreToolUse', 'PostToolUse']);
+  for (const [hookName, cfg] of Object.entries(doc as Record<string, unknown>)) {
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+      errs.push(`${fileLabel}: hook "${hookName}" must map to an object`);
+      continue;
+    }
+    for (const [event, entries] of Object.entries(cfg as Record<string, unknown>)) {
+      if (event === 'enabled') continue;
+      if (!validEvents.has(event)) {
+        errs.push(`${fileLabel}: "${hookName}" has unknown Antigravity hook event "${event}"`);
+        continue;
+      }
+      if (!Array.isArray(entries)) {
+        errs.push(`${fileLabel}: "${hookName}".${event} must be an array`);
+        continue;
+      }
+      if (flatEvents.has(event)) {
+        for (let i = 0; i < entries.length; i += 1) {
+          const h = entries[i] as Record<string, unknown> | null;
+          if (!h || typeof h !== 'object' || !String(h.command ?? '').trim()) {
+            errs.push(`${fileLabel}: "${hookName}".${event}[${i}] command cannot be empty`);
+          }
+        }
+      } else if (groupedEvents.has(event)) {
+        for (let i = 0; i < entries.length; i += 1) {
+          const g = entries[i] as Record<string, unknown> | null;
+          if (!g || typeof g !== 'object' || !Array.isArray(g.hooks)) {
+            errs.push(`${fileLabel}: "${hookName}".${event}[${i}] is missing hooks array`);
+            continue;
+          }
+          for (const h of g.hooks as Array<Record<string, unknown>>) {
+            if (!h || typeof h !== 'object' || !String(h.command ?? '').trim()) {
+              errs.push(`${fileLabel}: "${hookName}".${event}[${i}] hook command cannot be empty`);
+            }
+          }
         }
       }
     }
@@ -243,6 +307,17 @@ export function runAgentSurfaceDoctor(
           for (const err of validateHooksJsonContent(
             hooksPath,
             readFileSync(hooksPath, 'utf8'),
+            spec.hookEvents,
+          )) {
+            issues.push({ agent: conn.name, severity: 'error', message: err });
+          }
+        }
+      } else if (conn.name === 'antigravity') {
+        const agyHooksPath = AGENT_ADAPTER_REGISTRY.antigravity.hooksConfigPath(home);
+        if (agyHooksPath && existsSync(agyHooksPath)) {
+          for (const err of validateAntigravityHooksJsonContent(
+            agyHooksPath,
+            readFileSync(agyHooksPath, 'utf8'),
             spec.hookEvents,
           )) {
             issues.push({ agent: conn.name, severity: 'error', message: err });

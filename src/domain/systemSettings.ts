@@ -89,6 +89,52 @@ function hasJsonHookNavmark(filePath: string): boolean {
   return false;
 }
 
+function hasAntigravityHookNavmark(filePath: string): boolean {
+  const doc = readJsonRecordSafe(filePath);
+  if (!doc) return false;
+  for (const entry of Object.values(doc)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    if (obj.enabled === false) continue;
+    for (const ev of ['SessionStart', 'PreInvocation', 'PostInvocation', 'Stop']) {
+      const list = obj[ev];
+      if (!Array.isArray(list)) continue;
+      if (
+        list.some(
+          (h) =>
+            h &&
+            typeof h === 'object' &&
+            typeof (h as { command?: unknown }).command === 'string' &&
+            String((h as { command: string }).command).includes('hook-entry.mjs'),
+        )
+      ) {
+        return true;
+      }
+    }
+    for (const ev of ['PreToolUse', 'PostToolUse']) {
+      const groups = obj[ev];
+      if (!Array.isArray(groups)) continue;
+      for (const group of groups) {
+        if (!group || typeof group !== 'object') continue;
+        const hooks = (group as { hooks?: unknown }).hooks;
+        if (!Array.isArray(hooks)) continue;
+        if (
+          hooks.some(
+            (h) =>
+              h &&
+              typeof h === 'object' &&
+              typeof (h as { command?: unknown }).command === 'string' &&
+              String((h as { command: string }).command).includes('hook-entry.mjs'),
+          )
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function hasCodexTomlMcpNavmark(filePath: string): boolean {
   if (!existsSync(filePath)) return false;
   try {
@@ -113,7 +159,11 @@ export function inspectAgentConnectors(
 
     const directMcpWired =
       id === 'codex' ? hasCodexTomlMcpNavmark(mcpPath) : hasJsonMcpNavmark(mcpPath);
-    const directHooksWired = hooksPath ? hasJsonHookNavmark(hooksPath) : false;
+    const directHooksWired = hooksPath
+      ? id === 'antigravity'
+        ? hasAntigravityHookNavmark(hooksPath)
+        : hasJsonHookNavmark(hooksPath)
+      : false;
     const directConfigured = adapter.hooksSupported
       ? directMcpWired && directHooksWired
       : directMcpWired;

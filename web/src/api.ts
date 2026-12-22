@@ -562,7 +562,7 @@ export interface AiKeyMetadata {
 }
 
 export interface AgentConnectorStatus {
-  id: 'claude-code' | 'codex' | 'gemini-cli' | 'cursor' | 'windsurf';
+  id: 'claude-code' | 'codex' | 'gemini-cli' | 'antigravity' | 'cursor' | 'windsurf';
   label: string;
   detectedOnMachine: boolean;
   connected: boolean;
@@ -1406,7 +1406,7 @@ export function syncWorkspacesApi(): Promise<{
 }
 
 export function toggleSystemAgentApi(
-  agentId: 'claude-code' | 'codex' | 'gemini-cli' | 'cursor' | 'windsurf' | 'all',
+  agentId: 'claude-code' | 'codex' | 'gemini-cli' | 'antigravity' | 'cursor' | 'windsurf' | 'all',
   enabled: boolean,
 ): Promise<{
   agents: AgentConnectorStatus[];

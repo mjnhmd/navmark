@@ -181,6 +181,74 @@ function stripEventHookGroups(existingHooksObj: Record<string, unknown>): Record
   return next;
 }
 
+function isAntigravityNavmarkHookEntry(entry: unknown): boolean {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  const obj = entry as Record<string, unknown>;
+  for (const ev of ['SessionStart', 'PreInvocation', 'PostInvocation', 'Stop']) {
+    const handlers = obj[ev];
+    if (!Array.isArray(handlers)) continue;
+    for (const h of handlers) {
+      if (
+        h &&
+        typeof h === 'object' &&
+        typeof (h as { command?: unknown }).command === 'string' &&
+        String((h as { command: string }).command).includes(NAVMARK_HOOK_MARKER)
+      ) {
+        return true;
+      }
+    }
+  }
+  for (const ev of ['PreToolUse', 'PostToolUse']) {
+    const groups = obj[ev];
+    if (!Array.isArray(groups)) continue;
+    if (groups.some((g) => isNavmarkHookGroup(g))) return true;
+  }
+  return false;
+}
+
+function buildAntigravityNavmarkHookBlock(
+  nodeExec: string,
+  hookScript: string,
+  navHome?: string,
+): Record<string, unknown> {
+  return {
+    SessionStart: [
+      {
+        type: 'command',
+        command: buildHookCommand(nodeExec, hookScript, 'AntigravitySessionStart', navHome),
+        timeout: 10,
+      },
+    ],
+    PreInvocation: [
+      {
+        type: 'command',
+        command: buildHookCommand(nodeExec, hookScript, 'AntigravityPreInvocation', navHome),
+        timeout: 10,
+      },
+    ],
+    PostToolUse: [
+      {
+        matcher:
+          'run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|read_file|view_file|grep_search|find_by_name|list_dir',
+        hooks: [
+          {
+            type: 'command',
+            command: buildHookCommand(nodeExec, hookScript, 'AntigravityPostToolUse', navHome),
+            timeout: 10,
+          },
+        ],
+      },
+    ],
+    Stop: [
+      {
+        type: 'command',
+        command: buildHookCommand(nodeExec, hookScript, 'AntigravityStop', navHome),
+        timeout: 10,
+      },
+    ],
+  };
+}
+
 function buildMcpServerRecord(nodeExec: string, cliEntry: string, navHome?: string): Record<string, unknown> {
   return {
     command: nodeExec,
@@ -549,6 +617,65 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
           ? { notice: nativeDetection.reason }
           : {}),
       });
+    } else if (target === 'antigravity') {
+      const mcpPath = adapter.mcpConfigPath(aHome);
+      const hooksPath = adapter.hooksConfigPath(aHome)!;
+      const detected = adapter.isDetected(aHome);
+      if (options.onlyDetected && !detected) {
+        agents.push({
+          target,
+          detected,
+          mcpConfigPath: mcpPath,
+          hooksConfigPath: hooksPath,
+          action: 'skipped',
+          installChannel: 'none',
+          nativePluginHealthy: false,
+        });
+        continue;
+      }
+
+      const prevMcpDoc = readJsonObject(mcpPath);
+      const prevServers =
+        prevMcpDoc.mcpServers &&
+        typeof prevMcpDoc.mcpServers === 'object' &&
+        !Array.isArray(prevMcpDoc.mcpServers)
+          ? (prevMcpDoc.mcpServers as Record<string, unknown>)
+          : {};
+      const nextMcpText = `${JSON.stringify(
+        {
+          ...prevMcpDoc,
+          mcpServers: {
+            ...prevServers,
+            navmark: buildMcpServerRecord(nodeExec, cliEntryPath, navHome),
+          },
+        },
+        null,
+        2,
+      )}\n`;
+
+      const prevHooksDoc = readJsonObject(hooksPath);
+      const nextHooksDoc: Record<string, unknown> = {
+        ...prevHooksDoc,
+        navmark: buildAntigravityNavmarkHookBlock(nodeExec, hookScriptPath, navHome),
+      };
+      const nextHooksText = `${JSON.stringify(nextHooksDoc, null, 2)}\n`;
+
+      const mcpDiff = (existsSync(mcpPath) ? readFileSync(mcpPath, 'utf8') : null) !== nextMcpText;
+      const hooksDiff = (existsSync(hooksPath) ? readFileSync(hooksPath, 'utf8') : null) !== nextHooksText;
+      const changed = mcpDiff || hooksDiff;
+      if (!dryRun && changed) {
+        if (mcpDiff) writeFileAtomic(mcpPath, nextMcpText, 0o600);
+        if (hooksDiff) writeFileAtomic(hooksPath, nextHooksText, 0o600);
+      }
+      agents.push({
+        target,
+        detected,
+        mcpConfigPath: mcpPath,
+        hooksConfigPath: hooksPath,
+        action: changed ? (dryRun ? 'would-configure' : 'configured') : 'unchanged',
+        installChannel: 'direct_config',
+        nativePluginHealthy: false,
+      });
     } else if (target === 'cursor' || target === 'windsurf') {
       const mcpPath = adapter.mcpConfigPath(aHome);
       const detected = adapter.isDetected(aHome);
@@ -756,6 +883,51 @@ export function disconnectAgentHooks(
         detected: existsSync(join(aHome, '.gemini')),
         mcpConfigPath: settingsPath,
         hooksConfigPath: settingsPath,
+        action: changed ? (dryRun ? 'would-remove' : 'removed') : 'unchanged',
+      });
+    } else if (target === 'antigravity') {
+      const adapter = AGENT_ADAPTER_REGISTRY.antigravity;
+      const mcpPath = adapter.mcpConfigPath(aHome);
+      const hooksPath = adapter.hooksConfigPath(aHome)!;
+      let changed = false;
+
+      if (existsSync(mcpPath)) {
+        const doc = readJsonObject(mcpPath);
+        if (doc.mcpServers && typeof doc.mcpServers === 'object' && !Array.isArray(doc.mcpServers)) {
+          const servers = { ...(doc.mcpServers as Record<string, unknown>) };
+          if ('navmark' in servers) {
+            delete servers.navmark;
+            changed = true;
+            if (!dryRun) {
+              writeFileAtomic(mcpPath, `${JSON.stringify({ ...doc, mcpServers: servers }, null, 2)}\n`, 0o600);
+            }
+          }
+        }
+      }
+
+      if (existsSync(hooksPath)) {
+        const doc = readJsonObject(hooksPath);
+        const nextDoc: Record<string, unknown> = { ...doc };
+        let hooksChanged = false;
+        for (const [key, val] of Object.entries(doc)) {
+          if (key === 'navmark' || isAntigravityNavmarkHookEntry(val)) {
+            delete nextDoc[key];
+            hooksChanged = true;
+          }
+        }
+        if (hooksChanged) {
+          changed = true;
+          if (!dryRun) {
+            writeFileAtomic(hooksPath, `${JSON.stringify(nextDoc, null, 2)}\n`, 0o600);
+          }
+        }
+      }
+
+      agents.push({
+        target,
+        detected: adapter.isDetected(aHome),
+        mcpConfigPath: mcpPath,
+        hooksConfigPath: hooksPath,
         action: changed ? (dryRun ? 'would-remove' : 'removed') : 'unchanged',
       });
     } else if (target === 'cursor' || target === 'windsurf') {

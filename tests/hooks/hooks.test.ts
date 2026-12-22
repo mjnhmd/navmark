@@ -498,6 +498,7 @@ describe('Zero-Prompt Passive Lifecycle Hooks (<50ms Standalone Bundle & Anti-Ha
       'claude-code',
       'codex',
       'gemini-cli',
+      'antigravity',
       'cursor',
       'windsurf',
     ]);

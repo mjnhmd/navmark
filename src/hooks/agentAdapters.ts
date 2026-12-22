@@ -2,7 +2,7 @@
  * Table-Driven Multi-Agent Adapter Registry (`src/hooks/agentAdapters.ts`).
  *
  * Single source of truth for all supported AI coding agents:
- * `claude-code`, `codex`, `gemini-cli`, `cursor`, `windsurf`.
+ * `claude-code`, `codex`, `gemini-cli`, `antigravity`, `cursor`, `windsurf`.
  *
  * Derives `SUPPORTED_AGENTS`, `CONNECTABLE_AGENTS`, surface doctor specs,
  * config paths, and real native-plugin health detection (never reports PASS
@@ -21,6 +21,7 @@ export const AGENT_ADAPTER_IDS = [
   'claude-code',
   'codex',
   'gemini-cli',
+  'antigravity',
   'cursor',
   'windsurf',
 ] as const;
@@ -96,6 +97,15 @@ export const GEMINI_HOOK_EVENTS = new Set<string>([
   'AfterTool',
   'PreCompress',
   'Notification',
+]);
+
+export const ANTIGRAVITY_HOOK_EVENTS = new Set<string>([
+  'SessionStart',
+  'PreToolUse',
+  'PostToolUse',
+  'PreInvocation',
+  'PostInvocation',
+  'Stop',
 ]);
 
 function readJsonRecordSafe(filePath: string): Record<string, unknown> | null {
@@ -470,6 +480,34 @@ export const AGENT_ADAPTER_REGISTRY: Readonly<Record<AgentAdapterId, AgentAdapte
     mcpConfigPath: (h) => join(h, '.gemini', 'settings.json'),
     hooksConfigPath: (h) => join(h, '.gemini', 'settings.json'),
     detectNativePlugin: detectGeminiNativePlugin,
+  },
+  antigravity: {
+    id: 'antigravity',
+    label: 'Antigravity',
+    hooksSupported: true,
+    nativePluginSupported: false,
+    alwaysOnMaxChars: 12_000,
+    hardTruncateBytes: null,
+    hooksPathRel: null,
+    hookEvents: ANTIGRAVITY_HOOK_EVENTS,
+    mechanism: {
+      en: 'Stdio MCP (`~/.gemini/config/mcp_config.json`) + <50ms Hook (`hooks.json`) · 0 lines in GEMINI.md',
+      'zh-CN': 'Stdio MCP（`~/.gemini/config/mcp_config.json`）+ <50ms 被动钩子（`hooks.json`）· GEMINI.md 零注入',
+    },
+    detectPaths: (h) => [
+      join(h, '.gemini', 'config'),
+      join(h, '.gemini', 'antigravity-cli'),
+      join(h, '.gemini', 'antigravity'),
+    ],
+    isDetected: (h) =>
+      existsSync(join(h, '.gemini', 'config')) ||
+      existsSync(join(h, '.gemini', 'antigravity-cli')) ||
+      existsSync(join(h, '.gemini', 'antigravity')),
+    agentsInstructionPath: (h) => join(h, '.gemini', 'GEMINI.md'),
+    skillPath: () => null,
+    mcpConfigPath: (h) => join(h, '.gemini', 'config', 'mcp_config.json'),
+    hooksConfigPath: (h) => join(h, '.gemini', 'config', 'hooks.json'),
+    detectNativePlugin: () => ({ installed: false, healthy: false, installPath: null }),
   },
   cursor: {
     id: 'cursor',
