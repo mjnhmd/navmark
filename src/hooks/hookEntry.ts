@@ -61,6 +61,7 @@ export type SpooledHookEventKind =
   | 'pre_compact'
   | 'session_recall'
   | 'session_stop'
+  | 'turn_idle'
   | 'git_commit';
 
 export interface SpooledHookEvent {
@@ -1331,7 +1332,7 @@ export function processHookEvent(
     return { stdoutJson: noopStdout(isAntigravityProtocol), spoolFile: null, event: null };
   }
 
-  if (hookEventName === 'Stop') {
+  if (hookEventName === 'Stop' || hookEventName === 'SessionEnd') {
     const rawLastMsg =
       typeof payload.last_assistant_message === 'string'
         ? payload.last_assistant_message
@@ -1340,9 +1341,16 @@ export function processHookEvent(
           : typeof payload.response === 'string'
             ? payload.response
             : '';
+    // Claude Code / Codex fire `Stop` after EVERY assistant turn, not at session end. Settling on
+    // it paid a full harvest (3 git subprocesses) per turn and made `settled` flap every turn.
+    // Only `SessionEnd` is a true session boundary for them, so `Stop` becomes a lightweight
+    // turn marker. Antigravity / Gemini CLI have no `SessionEnd` in their hook surface, so their
+    // `Stop` / `AfterAgent` must keep the settle semantics or sessions would never settle.
+    const hasSessionEndEvent = harness === 'claude-code' || harness === 'codex';
+    const isTurnMarker = hookEventName === 'Stop' && hasSessionEndEvent;
     const spooled: SpooledHookEvent = {
       version: 1,
-      kind: 'session_stop',
+      kind: isTurnMarker ? 'turn_idle' : 'session_stop',
       harness,
       hookEventName,
       sessionId: rawSessionId,

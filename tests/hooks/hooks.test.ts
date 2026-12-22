@@ -303,13 +303,20 @@ describe('Zero-Prompt Passive Lifecycle Hooks (<50ms Standalone Bundle & Anti-Ha
     addProjectLink(db, bugItem.id, { projectKey: project.projectKey });
     syncFastProjectCache(db, project.projectKey);
 
-    // Case A: Casual Q&A session (SessionStart + Stop, 0 edits, 0 verification commands)
+    // Case A: Casual Q&A session (SessionStart + Stop + SessionEnd, 0 edits, 0 verification commands)
     runHookProcess('SessionStart', { session_id: 'sess-casual-qa', cwd: repoDir });
+    // Claude Code fires `Stop` after EVERY assistant turn; it must NOT settle the session.
     runHookProcess('Stop', {
       session_id: 'sess-casual-qa',
       cwd: repoDir,
       last_assistant_message: 'The add helper is defined in src/math.ts.',
     });
+    await drainSpoolEvents(db, { navmarkHome: navHome });
+    expect(getAgentSession(db, 'sess-casual-qa')?.settled).toBe(false);
+    expect(getSessionHarvest(db, 'sess-casual-qa')).toBeNull();
+
+    // Only `SessionEnd` is a true session boundary.
+    runHookProcess('SessionEnd', { session_id: 'sess-casual-qa', cwd: repoDir });
     await drainSpoolEvents(db, { navmarkHome: navHome });
 
     const casualSess = getAgentSession(db, 'sess-casual-qa');
@@ -377,6 +384,11 @@ describe('Zero-Prompt Passive Lifecycle Hooks (<50ms Standalone Bundle & Anti-Ha
       cwd: repoDir,
       last_assistant_message: 'Completed arithmetic fix.',
     });
+    // Per-turn Stop must not settle or harvest.
+    await drainSpoolEvents(db, { navmarkHome: navHome });
+    expect(getSessionHarvest(db, 'sess-work-1')).toBeNull();
+
+    runHookProcess('SessionEnd', { session_id: 'sess-work-1', cwd: repoDir });
     await drainSpoolEvents(db, { navmarkHome: navHome });
 
     const afterEdit = graphItemDetail(db, bugItem.id).verificationChecks ?? [];
@@ -531,5 +543,62 @@ describe('Zero-Prompt Passive Lifecycle Hooks (<50ms Standalone Bundle & Anti-Ha
         (i) => i.agent === 'codex' && i.severity === 'error' && i.message.includes('PostToolUseFailure'),
       ),
     ).toBe(true);
+  });
+
+  it('keeps a hook session unsettled across per-turn Stop events and force-settles abandoned ones', async () => {
+    const repoDir = join(tempDir, 'repos', 'turn-idle-repo');
+    initTestGitRepo(repoDir, { 'src/app.ts': 'export const v = 1;\n' });
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/turn-idle.git');
+    registerCheckoutRow(db, project.id, repoDir);
+    syncFastProjectCache(db, project.projectKey);
+
+    runHookProcess('SessionStart', { session_id: 'sess-turn-idle', cwd: repoDir });
+    runHookProcess('UserPromptSubmit', {
+      session_id: 'sess-turn-idle',
+      cwd: repoDir,
+      prompt: `Working on src/app.ts`,
+    });
+    runHookProcess('PostToolUse', {
+      session_id: 'sess-turn-idle',
+      cwd: repoDir,
+      tool_name: 'Read',
+      tool_input: { file_path: join(repoDir, 'src/app.ts') },
+    });
+    // Three turns: each Stop must leave the session running.
+    for (let i = 0; i < 3; i += 1) {
+      runHookProcess('Stop', {
+        session_id: 'sess-turn-idle',
+        cwd: repoDir,
+        last_assistant_message: `turn ${i} done`,
+      });
+      await drainSpoolEvents(db, { navmarkHome: navHome });
+      expect(getAgentSession(db, 'sess-turn-idle')?.settled).toBe(false);
+    }
+    expect(getSessionHarvest(db, 'sess-turn-idle')).toBeNull();
+
+    // No SessionEnd ever arrives (host killed): the abandoned-session fallback must settle it.
+    db.prepare(
+      "UPDATE agent_session SET updated_at = '2000-01-01T00:00:00.000Z' WHERE session_id = ?",
+    ).run('sess-turn-idle');
+    const res = await drainSpoolEvents(db, {
+      navmarkHome: navHome,
+      settleAbandonedAfterMs: 60_000,
+    });
+    expect(res.processed).toBeGreaterThanOrEqual(0);
+    // The fallback settled it. With only one Read probe and no edits it classifies as casual
+    // chat (ephemeral_readonly), so no harvest row — either way it is no longer stuck running.
+    const settledSess = getAgentSession(db, 'sess-turn-idle');
+    expect(settledSess?.settled).toBe(true);
+    expect(settledSess?.status).not.toBe('running');
+
+    // Disabling the fallback (0) must leave a fresh session untouched.
+    runHookProcess('SessionStart', { session_id: 'sess-no-fallback', cwd: repoDir });
+    await drainSpoolEvents(db, { navmarkHome: navHome });
+    db.prepare(
+      "UPDATE agent_session SET updated_at = '2000-01-01T00:00:00.000Z' WHERE session_id = ?",
+    ).run('sess-no-fallback');
+    await drainSpoolEvents(db, { navmarkHome: navHome, settleAbandonedAfterMs: 0 });
+    expect(getAgentSession(db, 'sess-no-fallback')?.settled).toBe(false);
+    expect(project.projectKey).toBeTruthy();
   });
 });

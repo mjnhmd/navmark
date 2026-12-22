@@ -414,6 +414,9 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
         Stop: {
           command: buildHookCommand(nodeExec, hookScriptPath, 'Stop', navHome),
         },
+        SessionEnd: {
+          command: buildHookCommand(nodeExec, hookScriptPath, 'SessionEnd', navHome),
+        },
       });
       const nextSettingsText = `${JSON.stringify({ ...prevSettings, hooks: nextHooks }, null, 2)}\n`;
 
@@ -510,6 +513,9 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
         },
         Stop: {
           command: buildHookCommand(nodeExec, hookScriptPath, 'Stop', navHome),
+        },
+        SessionEnd: {
+          command: buildHookCommand(nodeExec, hookScriptPath, 'SessionEnd', navHome),
         },
       });
       const nextHooksText = `${JSON.stringify({ ...prevHooksDoc, hooks: nextHooks }, null, 2)}\n`;

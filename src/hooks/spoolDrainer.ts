@@ -74,6 +74,11 @@ import { writeSessionBindingProjection } from './sessionHotState.js';
 
 const LOCK_STALE_MS = 15_000;
 const EPHEMERAL_RETENTION_MS = 24 * 60 * 60 * 1000;
+/**
+ * How long a hook session may stay `settled = 0` with no activity before it is force-settled.
+ * `SessionEnd` does not fire on crash / kill, so without this a session can stay "running" forever.
+ */
+export const ABANDONED_SESSION_MS = 2 * 60 * 60 * 1000;
 const MAIN_BRANCH_NAMES = new Set(['main', 'master', 'develop', 'dev', 'trunk', 'HEAD', '']);
 const SHELL_CHAIN_OR_SUBSHELL_RE = /[;&|`$<>\\\r\n\0]/;
 const LEADING_CD_RE = /^\s*cd\s+/;
@@ -514,6 +519,8 @@ export interface DrainSpoolOptions {
   userHome?: string;
   maxEvents?: number;
   securityPolicy?: PluginSecurityPolicy;
+  /** Force-settle hook sessions idle longer than this. Pass 0 to disable. Default 2h. */
+  settleAbandonedAfterMs?: number;
 }
 
 export interface DrainSpoolResult {
@@ -528,6 +535,165 @@ export interface DrainSpoolResult {
 export function spoolEventsDir(options: { navmarkHome?: string; userHome?: string } = {}): string {
   const navHome = options.navmarkHome ?? installationHome(options.userHome);
   return join(navHome, 'spool', 'events');
+}
+
+/**
+ * Force-settle hook sessions whose host process never sent a `SessionEnd` (killed / crashed).
+ *
+ * Runs independently of spool contents: an abandoned session has no new events, which is exactly
+ * the case where the spool directory is empty and the main drain loop returns early.
+ */
+function collectAbandonedSessions(
+  db: Db,
+  options: DrainSpoolOptions,
+): Array<{ sessionId: string; checkoutRoot: string; projectKey: string; checkoutId: number | null }> {
+  if (options.settleAbandonedAfterMs === 0) return [];
+  const abandonedMs = options.settleAbandonedAfterMs ?? ABANDONED_SESSION_MS;
+  const abandonedCutoff = new Date(Date.now() - abandonedMs).toISOString();
+  const rows = db
+    .prepare<{ session_id: string; cwd: string }>(
+      `SELECT session_id, cwd
+         FROM agent_session
+        WHERE origin = 'hook_passive'
+          AND settled = 0
+          AND ephemeral_readonly = 0
+          AND updated_at < ?
+        ORDER BY updated_at ASC
+        LIMIT 20`,
+    )
+    .all(abandonedCutoff);
+  const out: Array<{
+    sessionId: string;
+    checkoutRoot: string;
+    projectKey: string;
+    checkoutId: number | null;
+  }> = [];
+  for (const row of rows) {
+    const proj = resolveRegisteredProject(db, row.cwd, row.cwd);
+    if (!proj) continue;
+    out.push({
+      sessionId: row.session_id,
+      checkoutRoot: row.cwd,
+      projectKey: proj.projectKey,
+      checkoutId: proj.checkoutId,
+    });
+  }
+  return out;
+}
+
+/**
+ * Settle sessions: WorkspaceRunmark diff + Zero-Spam classification + investigation retention.
+ * Shared by the normal `session_stop` path and the abandoned-session fallback.
+ */
+async function settleSessions(
+  db: Db,
+  targets: Array<{ sessionId: string; checkoutRoot: string; projectKey: string; checkoutId: number | null }>,
+  options: DrainSpoolOptions,
+  userHome: string,
+): Promise<number> {
+  let verificationsInvalidated = 0;
+  for (const target of targets) {
+    const current = getAgentSession(db, target.sessionId);
+    if (!current) continue;
+    const acc = loadSessionAccumulator(current.metadata);
+    const wsDiff = diffWorkspaceRunmark(target.checkoutRoot, current.preRunmark, {
+      earlyEditedFiles: acc.earlyEditedFiles,
+      sessionStartHeadSha: acc.sessionStartHeadSha,
+    });
+
+    // Post-test edit check at Stop: if codeFingerprint drifted after any passing verification
+    if (current.itemId) {
+      verificationsInvalidated += invalidateStaleVerificationsOnEdit(db, {
+        itemId: current.itemId,
+        workspaceDir: target.checkoutRoot,
+        currentCodeFingerprint: wsDiff.postRunmark.codeFingerprint ?? '',
+      });
+    }
+
+    const probeCount = acc.readCalls + acc.searchCalls;
+    const isInvestigation = probeCount >= 2 || Boolean(current.itemId);
+    const hasCodeOrCmdWork =
+      wsDiff.allChangedFiles.length > 0 ||
+      wsDiff.commitShas.length > 0 ||
+      acc.commandsRan.length > 0 ||
+      acc.editedFiles.length > 0;
+
+    const isPureCasualChat = !isInvestigation && !hasCodeOrCmdWork;
+
+    if (isPureCasualChat) {
+      db.prepare(
+        'UPDATE agent_session SET ephemeral_readonly = 1, settled = 1, status = \'idle\', updated_at = ? WHERE session_id = ?',
+      ).run(nowIso(), current.sessionId);
+      continue;
+    }
+
+    if (current.ephemeralReadonly) {
+      db.prepare(
+        'UPDATE agent_session SET ephemeral_readonly = 0, updated_at = ? WHERE session_id = ?',
+      ).run(nowIso(), current.sessionId);
+    }
+
+    const { signals, signalCoverage } = buildSignalsFromAccumulator(acc, current.model);
+    const deliveredTopicIds = Array.isArray(current.metadata.deliveredTopicIds)
+      ? (current.metadata.deliveredTopicIds as number[])
+      : [];
+
+    await ingestSettledSessionTree(
+      db,
+      {
+        runtimePlugin: current.runtimePlugin,
+        mainSessionId: current.sessionId,
+        commandsRan: acc.commandsRan,
+        detours: acc.detours,
+        injectedTopicIds: deliveredTopicIds,
+        harvestSource: 'hook_events',
+        signals,
+        signalCoverage,
+      },
+      {
+        injectedTopicIds: deliveredTopicIds,
+        triggerEvolution: true,
+        earlyEditedFiles: acc.earlyEditedFiles,
+        sessionStartHeadSha: acc.sessionStartHeadSha,
+        lastEventWatermark: acc.lastEventWatermark,
+        staleAfterPass: acc.staleAfterPass,
+        taskKind:
+          wsDiff.allChangedFiles.length === 0 &&
+          wsDiff.commitShas.length === 0 &&
+          acc.editedFiles.length === 0
+            ? 'investigation'
+            : 'coding',
+      },
+    );
+
+    if (!current.itemId && (wsDiff.allChangedFiles.length > 0 || wsDiff.commitShas.length > 0)) {
+      const localDeviceId = resolveServerLocalDeviceId(userHome) ?? 'local_device';
+      try {
+        recordObservation(
+          db,
+          {
+            deviceId: localDeviceId,
+            projectKey: target.projectKey,
+            kind: 'git_worktree',
+            branchName: wsDiff.postRunmark.branch,
+            headSha: wsDiff.postRunmark.headSha,
+            dirty: wsDiff.sessionDirtyFiles.length > 0,
+            source: `hook:${current.runtimePlugin}`,
+            summary: `Unlinked session touched ${wsDiff.allChangedFiles.length} file(s) (${wsDiff.commitShas.length} commit(s))`,
+            payload: {
+              sessionId: current.sessionId,
+              changedFiles: wsDiff.allChangedFiles.slice(0, 30),
+              commitShas: wsDiff.commitShas.slice(0, 10),
+            },
+          },
+          { localDeviceId },
+        );
+      } catch {
+        // ignore duplicate observation
+      }
+    }
+  }
+  return verificationsInvalidated;
 }
 
 export async function drainSpoolEvents(
@@ -568,12 +734,18 @@ export async function drainSpoolEvents(
       .slice(0, Math.min(Math.max(options.maxEvents ?? 250, 1), 1000));
 
     if (files.length === 0) {
+      // No new events is the normal state of an abandoned session, so the fallback must still run.
+      const abandonedOnly = collectAbandonedSessions(db, options);
+      const abandonedInvalidated =
+        abandonedOnly.length > 0
+          ? await settleSessions(db, abandonedOnly, options, userHome)
+          : 0;
       return {
         skippedByLock: false,
         processed: 0,
-        sessionsTouched: 0,
+        sessionsTouched: abandonedOnly.length,
         verificationsRecorded: 0,
-        verificationsInvalidated: 0,
+        verificationsInvalidated: abandonedInvalidated,
         ephemeralPruned: 0,
       };
     }
@@ -1104,6 +1276,21 @@ export async function drainSpoolEvents(
             ephemeralReadonly: false,
             metadata: { ...session.metadata, hookSpool: acc },
           });
+        } else if (ev.kind === 'turn_idle') {
+          // Claude/Codex fire `Stop` after every assistant turn. It is NOT a session end: keep the
+          // session running (settled=0) and only record that the turn finished, so the 20-minute
+          // idle-lease gate — not a per-turn Stop — decides when the session is done.
+          upsertAgentSession(db, {
+            sessionId: session.sessionId,
+            cwd: session.cwd,
+            branch: ev.branch ?? session.branch,
+            status: 'idle',
+            settled: false,
+            lastAssistantMessage: ev.lastAssistantExcerpt
+              ? scrub(ev.lastAssistantExcerpt)
+              : session.lastAssistantMessage,
+            metadata: { ...session.metadata, hookSpool: acc },
+          });
         } else if (ev.kind === 'session_stop') {
           if (!session.model && acc.transcriptPath) {
             const stopMeta = probeTranscriptModelMeta(acc.transcriptPath);
@@ -1151,107 +1338,14 @@ export async function drainSpoolEvents(
     });
 
     // Settle completed sessions (WorkspaceRunmark diff + Zero-Spam classification + investigation retention)
-    for (const target of sessionsToSettle) {
-      const current = getAgentSession(db, target.sessionId);
-      if (!current) continue;
-      const acc = loadSessionAccumulator(current.metadata);
-      const wsDiff = diffWorkspaceRunmark(target.checkoutRoot, current.preRunmark, {
-        earlyEditedFiles: acc.earlyEditedFiles,
-        sessionStartHeadSha: acc.sessionStartHeadSha,
-      });
-
-      // Post-test edit check at Stop: if codeFingerprint drifted after any passing verification
-      if (current.itemId) {
-        verificationsInvalidated += invalidateStaleVerificationsOnEdit(db, {
-          itemId: current.itemId,
-          workspaceDir: target.checkoutRoot,
-          currentCodeFingerprint: wsDiff.postRunmark.codeFingerprint ?? '',
-        });
-      }
-
-      const probeCount = acc.readCalls + acc.searchCalls;
-      const isInvestigation = probeCount >= 2 || Boolean(current.itemId);
-      const hasCodeOrCmdWork =
-        wsDiff.allChangedFiles.length > 0 ||
-        wsDiff.commitShas.length > 0 ||
-        acc.commandsRan.length > 0 ||
-        acc.editedFiles.length > 0;
-
-      const isPureCasualChat = !isInvestigation && !hasCodeOrCmdWork;
-
-      if (isPureCasualChat) {
-        db.prepare(
-          'UPDATE agent_session SET ephemeral_readonly = 1, settled = 1, status = \'idle\', updated_at = ? WHERE session_id = ?',
-        ).run(nowIso(), current.sessionId);
-        continue;
-      }
-
-      if (current.ephemeralReadonly) {
-        db.prepare(
-          'UPDATE agent_session SET ephemeral_readonly = 0, updated_at = ? WHERE session_id = ?',
-        ).run(nowIso(), current.sessionId);
-      }
-
-      const { signals, signalCoverage } = buildSignalsFromAccumulator(acc, current.model);
-      const deliveredTopicIds = Array.isArray(current.metadata.deliveredTopicIds)
-        ? (current.metadata.deliveredTopicIds as number[])
-        : [];
-
-      await ingestSettledSessionTree(
-        db,
-        {
-          runtimePlugin: current.runtimePlugin,
-          mainSessionId: current.sessionId,
-          commandsRan: acc.commandsRan,
-          detours: acc.detours,
-          injectedTopicIds: deliveredTopicIds,
-          harvestSource: 'hook_events',
-          signals,
-          signalCoverage,
-        },
-        {
-          injectedTopicIds: deliveredTopicIds,
-          triggerEvolution: true,
-          earlyEditedFiles: acc.earlyEditedFiles,
-          sessionStartHeadSha: acc.sessionStartHeadSha,
-          lastEventWatermark: acc.lastEventWatermark,
-          staleAfterPass: acc.staleAfterPass,
-          taskKind:
-            wsDiff.allChangedFiles.length === 0 &&
-            wsDiff.commitShas.length === 0 &&
-            acc.editedFiles.length === 0
-              ? 'investigation'
-              : 'coding',
-        },
-      );
-
-      if (!current.itemId && (wsDiff.allChangedFiles.length > 0 || wsDiff.commitShas.length > 0)) {
-        const localDeviceId = resolveServerLocalDeviceId(userHome) ?? 'local_device';
-        try {
-          recordObservation(
-            db,
-            {
-              deviceId: localDeviceId,
-              projectKey: target.projectKey,
-              kind: 'git_worktree',
-              branchName: wsDiff.postRunmark.branch,
-              headSha: wsDiff.postRunmark.headSha,
-              dirty: wsDiff.sessionDirtyFiles.length > 0,
-              source: `hook:${current.runtimePlugin}`,
-              summary: `Unlinked session touched ${wsDiff.allChangedFiles.length} file(s) (${wsDiff.commitShas.length} commit(s))`,
-              payload: {
-                sessionId: current.sessionId,
-                changedFiles: wsDiff.allChangedFiles.slice(0, 30),
-                commitShas: wsDiff.commitShas.slice(0, 10),
-              },
-            },
-            { localDeviceId },
-          );
-        } catch {
-          // ignore duplicate observation
-        }
+    // Settle completed sessions (WorkspaceRunmark diff + Zero-Spam classification + investigation retention)
+    // plus any session abandoned by a killed/crashed host, which never sent a session_stop.
+    for (const abandoned of collectAbandonedSessions(db, options)) {
+      if (!sessionsToSettle.some((t) => t.sessionId === abandoned.sessionId)) {
+        sessionsToSettle.push(abandoned);
       }
     }
+    verificationsInvalidated = await settleSessions(db, sessionsToSettle, options, userHome);
 
     for (const pk of projectsToRefreshCache) {
       try {

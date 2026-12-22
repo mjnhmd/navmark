@@ -289,7 +289,7 @@ describe('Phase 1: Schema v2 Migration, Zero-LLM L0 Probes, Harvest Staging & Tr
           cwd: repoDir,
           last_assistant_message: 'Done',
         }),
-        { eventOverride: 'Stop', navmarkHome: navHome, nowMs: t0 + 400 },
+        { eventOverride: 'SessionEnd', navmarkHome: navHome, nowMs: t0 + 400 },
       );
 
       // Single drain batch processes pass -> edit -> stop together
@@ -364,7 +364,7 @@ describe('Phase 1: Schema v2 Migration, Zero-LLM L0 Probes, Harvest Staging & Tr
           cwd: repoDir,
           last_assistant_message: 'Found root cause in src/core.ts:1',
         }),
-        { eventOverride: 'Stop', navmarkHome: navHome, nowMs: t0 + 1300 },
+        { eventOverride: 'SessionEnd', navmarkHome: navHome, nowMs: t0 + 1300 },
       );
       await drainSpoolEvents(db, { navmarkHome: navHome });
 
@@ -959,7 +959,7 @@ describe('Phase 1: Schema v2 Migration, Zero-LLM L0 Probes, Harvest Staging & Tr
       );
       processHookEvent(
         JSON.stringify({ session_id: 'sess-settled-pass', cwd: repoDir, last_assistant_message: 'Verified' }),
-        { eventOverride: 'Stop', navmarkHome: navHome, nowMs: t0 + 1200 },
+        { eventOverride: 'SessionEnd', navmarkHome: navHome, nowMs: t0 + 1200 },
       );
       await drainSpoolEvents(db, { navmarkHome: navHome });
       expect(getAgentSession(db, 'sess-settled-pass')?.settled).toBe(true);
