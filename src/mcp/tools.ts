@@ -44,6 +44,7 @@ import {
   syncFastProjectCache,
 } from '../domain/projects.js';
 import {
+  applyRuleVerdict,
   recordRuleInjections,
   renderRuleDetailMarkdown,
   renderRulesIndexMarkdown,
@@ -1230,7 +1231,8 @@ export async function executeMcpTool(
       );
 
       let recordedVerificationId: number | null = null;
-      if (targetItemId && (spec.kind === 'check' || spec.kind === 'test')) {
+      const recordable = spec.kind === 'check' || spec.kind === 'test';
+      if (targetItemId && recordable) {
         const check = recordAttestedVerification(env.db, {
           itemId: targetItemId,
           projectKey: proj.projectKey,
@@ -1253,13 +1255,18 @@ export async function executeMcpTool(
         exitCode: execRes.exitCode,
         passed,
         durationMs: execRes.durationMs,
-        attestationTier: 'host_attested',
+        // Never claim `host_attested` for a run that produced no verification row: the whole
+        // point of the tier is that the ledger holds a tamper-proof record. Without a target item
+        // (or for non-check/test kinds) nothing is recorded, so report that honestly instead.
+        attestationTier: recordedVerificationId !== null ? 'host_attested' : null,
+        recorded: recordedVerificationId !== null,
         verificationId: recordedVerificationId,
         outputExcerpt: excerpt,
       });
     }
 
     const postRm = captureWorkspaceRunmark(checkoutRoot);
+    const recordedCount = results.filter((r) => r.recorded === true).length;
     return {
       projectKey: proj.projectKey,
       itemId: targetItemId,
@@ -1267,6 +1274,12 @@ export async function executeMcpTool(
       allPassed,
       codeFingerprint: postRm.codeFingerprint,
       headSha: postRm.headSha,
+      ...(recordedCount === 0
+        ? {
+            attestationWarning:
+              'No host_attested verification was recorded: no target item was resolved (pass itemId, or claim the item first). Commands ran, but the results are NOT in the verification ledger and must not be reported as host-attested.',
+          }
+        : {}),
       results,
     };
   }
@@ -1288,30 +1301,40 @@ export async function executeMcpTool(
       if (!Number.isInteger(ruleId) || ruleId <= 0) {
         throw new ValidationError(`Invalid rule targetRef: ${targetRef}`);
       }
-      if (signal === 'helped' || signal === 'hurt') {
-        env.db
-          .prepare(
-            `INSERT INTO rule_evaluation (rule_id, session_id, item_id, mount_tier, cue_score, actually_read, verdict, evidence, evaluated_at, created_at)
-             VALUES (?, ?, ?, 'on_demand_read', 2, 1, ?, ?, ?, ?)
-             ON CONFLICT(rule_id, session_id) DO UPDATE SET
-               verdict = excluded.verdict,
-               evidence = excluded.evidence,
-               evaluated_at = excluded.evaluated_at`,
-          )
-          .run(ruleId, sessionId, activeWin?.itemId ?? null, signal, note, now, now);
-
-        const col = signal === 'helped' ? 'helped_count' : 'hurt_count';
-        env.db
-          .prepare(
-            `UPDATE rule SET ${col} = ${col} + 1, ${signal === 'helped' ? 'last_helped_at = ?,' : ''} updated_at = ? WHERE id = ?`,
-          )
-          .run(...(signal === 'helped' ? [now, now, ruleId] : [now, ruleId]));
-      } else if (signal === 'false_trigger') {
-        env.db
-          .prepare('UPDATE rule SET false_trigger_count = false_trigger_count + 1, updated_at = ? WHERE id = ?')
-          .run(now, ruleId);
+      const ruleVerdict =
+        signal === 'helped'
+          ? 'helped'
+          : signal === 'hurt'
+            ? 'hurt'
+            : signal === 'false_trigger'
+              ? 'no_effect'
+              : signal === 'confounded'
+                ? 'confounded'
+                : null;
+      if (!ruleVerdict) {
+        throw new ValidationError(
+          `Unsupported signal '${signal}' for a rule target; expected helped | hurt | false_trigger | confounded`,
+        );
       }
-      return { recorded: true, targetRef, signal };
+
+      const res = applyRuleVerdict(env.db, {
+        ruleId,
+        sessionId,
+        verdict: ruleVerdict,
+        evidence: note,
+        itemId: activeWin?.itemId ?? null,
+        isFalseTrigger: signal === 'false_trigger',
+      });
+      if (!res.ruleExists) {
+        throw new NotFoundError(`Rule not found: ${ruleId}`);
+      }
+      return {
+        recorded: true,
+        applied: res.applied,
+        targetRef,
+        signal,
+        ...(res.applied ? {} : { note: 'Verdict already recorded for this session; no counters changed.' }),
+      };
     }
 
     if (targetRef.startsWith('topic:')) {

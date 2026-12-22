@@ -288,6 +288,12 @@ describe('Zero-Prompt MCP Server (6 Token-Budgeted Tools, Resources, Stdio Frami
     expect(checks).toHaveLength(1);
     expect(checks[0]?.attestationTier).toBe('host_attested');
     expect(checks[0]?.result).toBe('passed');
+    // A recorded run reports its tier and a real verification row.
+    const verifyResults = verifyPayload.results as Array<Record<string, unknown>>;
+    expect(verifyResults[0]?.attestationTier).toBe('host_attested');
+    expect(verifyResults[0]?.recorded).toBe(true);
+    expect(verifyResults[0]?.verificationId).not.toBeNull();
+    expect(verifyPayload.attestationWarning).toBeUndefined();
 
     // 5. navmark_item_checkpoint updates item status, root cause, and auto-captures Git Runmark
     writeFileSync(
@@ -316,10 +322,54 @@ describe('Zero-Prompt MCP Server (6 Token-Budgeted Tools, Resources, Stdio Frami
     // 6. navmark_feedback records rule & detour signals
     const fb = await callToolJson(server, 18, 'navmark_feedback', {
       targetRef: `rule:${lowCueRule.id}`,
-      signal: 'rule_helped',
+      signal: 'helped',
       note: 'Prevented missing idempotency header during billing refactor.',
     });
     expect(fb.recorded).toBe(true);
+    expect(fb.applied).toBe(true);
+
+    const ruleCounts = () =>
+      db!
+        .prepare<{ helped_count: number; hurt_count: number; false_trigger_count: number }>(
+          'SELECT helped_count, hurt_count, false_trigger_count FROM rule WHERE id = ?',
+        )
+        .get(lowCueRule.id)!;
+    expect(ruleCounts().helped_count).toBe(1);
+
+    // Re-submitting the same verdict for the same session must NOT double-count.
+    const fbAgain = await callToolJson(server, 18, 'navmark_feedback', {
+      targetRef: `rule:${lowCueRule.id}`,
+      signal: 'helped',
+      note: 'Same verdict resubmitted.',
+    });
+    expect(fbAgain.applied).toBe(false);
+    expect(ruleCounts().helped_count).toBe(1);
+
+    // Flipping the verdict must roll back the previous counter, not stack on top of it.
+    const fbFlip = await callToolJson(server, 18, 'navmark_feedback', {
+      targetRef: `rule:${lowCueRule.id}`,
+      signal: 'hurt',
+      note: 'Rule actually caused a detour this session.',
+    });
+    expect(fbFlip.applied).toBe(true);
+    expect(ruleCounts().helped_count).toBe(0);
+    expect(ruleCounts().hurt_count).toBe(1);
+
+    // A signal that cannot be applied to a rule target must error instead of silently returning ok.
+    const fbBad = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 18,
+      method: 'tools/call',
+      params: {
+        name: 'navmark_feedback',
+        arguments: {
+          targetRef: `rule:${lowCueRule.id}`,
+          signal: 'topic_stale',
+          note: 'Mismatched signal for rule target.',
+        },
+      },
+    });
+    expect((fbBad?.result as { isError?: boolean })?.isError).toBe(true);
 
     // 7. MCP Resources (`navmark://workspace/current`, `navmark://items/<id>`, `navmark://rules/<projectKey>`)
     const wsRes = await server.handleMessage({
@@ -385,6 +435,51 @@ describe('Zero-Prompt MCP Server (6 Token-Budgeted Tools, Resources, Stdio Frami
       .prepare<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM session_eval WHERE session_id = ?')
       .get(mainWin!.sessionId);
     expect(evalRow?.cnt ?? 0).toBe(0);
+
+    await server.close();
+  });
+
+  it('never claims host_attested when navmark_verify_run records no verification row', async () => {
+    const repoDir = join(tempDir, 'repos', 'mcp-unattested-repo');
+    initTestGitRepo(repoDir, {
+      'src/app.ts': 'export const v = 1;\n',
+      'scripts/check.mjs': 'console.log("ok");\n',
+    });
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/mcp-unattested.git');
+    registerCheckoutRow(db, project.id, repoDir);
+    setProjectTrustedCommands(
+      db,
+      project.projectKey,
+      [{ label: 'Check', kind: 'check', executable: 'node', args: ['scripts/check.mjs'] }],
+      { actor: 'human' },
+    );
+
+    const server = new NavmarkMcpServer({
+      db,
+      historyDb,
+      cwd: repoDir,
+      navmarkHome: navHome,
+      userHome: agentHome,
+    });
+    server.start();
+
+    // Natural "verify before claim" order: no itemId argument and no claimed item on the window.
+    const payload = await callToolJson(server, 40, 'navmark_verify_run', { kinds: ['check'] });
+    expect(payload.allPassed).toBe(true);
+    expect(payload.itemId).toBeNull();
+    // Nothing was written to the ledger, so the tool must not tell the model it is host-attested.
+    expect(payload.attestationWarning).toBeTruthy();
+    const results = payload.results as Array<Record<string, unknown>>;
+    expect(results).toHaveLength(1);
+    expect(results[0]?.passed).toBe(true);
+    expect(results[0]?.attestationTier).toBeNull();
+    expect(results[0]?.recorded).toBe(false);
+    expect(results[0]?.verificationId).toBeNull();
+
+    const rows = db
+      .prepare<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM item_verification')
+      .get();
+    expect(rows?.cnt ?? 0).toBe(0);
 
     await server.close();
   });

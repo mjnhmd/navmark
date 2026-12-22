@@ -150,11 +150,17 @@ export function startMaintenanceScheduler(
     if (stopped || active) return;
     const schedule = readInstallation().config?.schedule;
     if (!schedule?.enabled) return;
-    const run = claimScheduledRun(db, schedule);
-    if (!run) return;
     active = true;
     try {
+      const run = claimScheduledRun(db, schedule);
+      if (!run) return;
       await executeMaintenanceRun(db, run.id, runner, { trigger: 'schedule', schedule });
+    } catch (err) {
+      // `void tick()` has no caller to await it: an uncaught throw here becomes an unhandled
+      // rejection and takes down the whole server process. Log and let the next interval retry.
+      console.error(
+        `[navmark] scheduler tick failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
     } finally {
       active = false;
     }
@@ -165,6 +171,11 @@ export function startMaintenanceScheduler(
     draining = true;
     try {
       await drainHookSpoolSafe(db);
+    } catch (err) {
+      // Same `void`-called-without-await hazard as `tick`: never let this kill the process.
+      console.error(
+        `[navmark] hook spool drain failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
     } finally {
       draining = false;
     }

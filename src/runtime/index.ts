@@ -72,7 +72,9 @@ export {
 } from './schemas.js';
 
 export {
+  abortManagedRuntimeSession,
   dispatchInboxEventToRuntime,
+  isManagedRuntimeSessionAbortable,
   resolveEffectiveBaseBranch,
   runAgentPipeline,
   startManagedRuntimeSession,

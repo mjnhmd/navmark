@@ -719,6 +719,109 @@ export async function evaluateSessionRules(
   };
 }
 
+/**
+ * Single writer for externally-submitted rule verdicts (MCP `navmark_feedback`, Web retire).
+ *
+ * Every caller MUST go through here: it upserts the `rule_evaluation` row and adjusts the rule
+ * counters as a DELTA (roll back whatever the previous verdict contributed, then apply the new
+ * one). Blind `col = col + 1` writes double-count on repeated calls for the same
+ * `(rule_id, session_id)` and let a stale `helped` credit survive a flip to `hurt`, which is
+ * exactly the state `enforceRuleDarwinism` fast-kills on.
+ */
+export function applyRuleVerdict(
+  db: Db,
+  input: {
+    ruleId: number;
+    sessionId: string;
+    verdict: Exclude<RuleEvaluationVerdict, 'pending'>;
+    evidence: string;
+    itemId?: string | null;
+    isFalseTrigger?: boolean;
+    mountTier?: RuleMountTier;
+  },
+): { applied: boolean; previousVerdict: RuleEvaluationVerdict | null; ruleExists: boolean } {
+  const { ruleId, sessionId, verdict } = input;
+  if (!Number.isInteger(ruleId) || ruleId <= 0) {
+    throw new Error(`Invalid rule id: ${ruleId}`);
+  }
+  if (!sessionId.trim()) {
+    throw new Error('sessionId is required');
+  }
+
+  const ruleExists = Boolean(
+    db.prepare<{ id: number }>('SELECT id FROM rule WHERE id = ? LIMIT 1').get(ruleId),
+  );
+  if (!ruleExists) {
+    return { applied: false, previousVerdict: null, ruleExists: false };
+  }
+
+  const now = nowIso();
+  const evidence = redactText(input.evidence).slice(0, 260);
+  const mountTier: RuleMountTier = input.mountTier ?? 'on_demand_read';
+
+  return withTx(db, () => {
+    const existing = db
+      .prepare<{ id: number; verdict: string }>(
+        'SELECT id, verdict FROM rule_evaluation WHERE rule_id = ? AND session_id = ? LIMIT 1',
+      )
+      .get(ruleId, sessionId);
+
+    const prevVerdict = (existing?.verdict as RuleEvaluationVerdict | undefined) ?? null;
+    // Re-submitting the same verdict is a no-op: never count the same session twice.
+    if (existing && prevVerdict === verdict) {
+      return { applied: false, previousVerdict: prevVerdict, ruleExists: true };
+    }
+
+    if (existing) {
+      db.prepare(
+        'UPDATE rule_evaluation SET verdict = ?, evidence = ?, evaluated_at = ? WHERE id = ?',
+      ).run(verdict, evidence, now, existing.id);
+    } else {
+      db.prepare(
+        `INSERT INTO rule_evaluation (rule_id, session_id, item_id, mount_tier, cue_score, actually_read, verdict, evidence, evaluated_at, created_at)
+         VALUES (?, ?, ?, ?, 2, 1, ?, ?, ?, ?)`,
+      ).run(ruleId, sessionId, input.itemId ?? null, mountTier, verdict, evidence, now, now);
+    }
+
+    // Roll back the previous verdict's contribution before applying the new one.
+    if (prevVerdict !== null) {
+      if (prevVerdict === 'helped') {
+        db.prepare('UPDATE rule SET helped_count = MAX(0, helped_count - 1) WHERE id = ?').run(ruleId);
+      } else if (prevVerdict === 'hurt') {
+        db.prepare('UPDATE rule SET hurt_count = MAX(0, hurt_count - 1) WHERE id = ?').run(ruleId);
+      } else if (prevVerdict === 'confounded') {
+        db.prepare('UPDATE rule SET confounded_count = MAX(0, confounded_count - 1) WHERE id = ?').run(
+          ruleId,
+        );
+      } else if (prevVerdict === 'no_effect') {
+        db.prepare(
+          'UPDATE rule SET false_trigger_count = MAX(0, false_trigger_count - 1), in_scope_no_effect_count = MAX(0, in_scope_no_effect_count - 1) WHERE id = ?',
+        ).run(ruleId);
+      }
+    }
+
+    if (verdict === 'helped') {
+      db.prepare(
+        'UPDATE rule SET helped_count = helped_count + 1, last_helped_at = ?, updated_at = ? WHERE id = ?',
+      ).run(now, now, ruleId);
+    } else if (verdict === 'hurt') {
+      db.prepare('UPDATE rule SET hurt_count = hurt_count + 1, updated_at = ? WHERE id = ?').run(
+        now,
+        ruleId,
+      );
+    } else if (verdict === 'confounded') {
+      db.prepare(
+        'UPDATE rule SET confounded_count = confounded_count + 1, updated_at = ? WHERE id = ?',
+      ).run(now, ruleId);
+    } else if (verdict === 'no_effect') {
+      const col = input.isFalseTrigger ? 'false_trigger_count' : 'in_scope_no_effect_count';
+      db.prepare(`UPDATE rule SET ${col} = ${col} + 1, updated_at = ? WHERE id = ?`).run(now, ruleId);
+    }
+
+    return { applied: true, previousVerdict: prevVerdict, ruleExists: true };
+  });
+}
+
 function deriveNarrowGlobsFromSourceBugs(db: Db, sourceBugs: string[]): string[] {
   if (sourceBugs.length === 0) return [];
   const placeholders = sourceBugs.map(() => '?').join(',');

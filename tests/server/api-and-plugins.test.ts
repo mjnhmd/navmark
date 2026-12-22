@@ -1370,4 +1370,81 @@ describe('src/server HTTP API, plugin boundary fault-isolation & SPA serving', (
     expect(humanPromoted.event.handlingStatus).toBe('processed');
     expect(humanPromoted.event.handlingReason).toBe(`Promoted to ${existing.id}`);
   });
+
+  it('rejects cross-origin webhook writes while keeping non-browser (curl/CI) ingestion working', async () => {
+    const hookPlugin: NavMarkPlugin = {
+      id: 'origin-guard-plugin',
+      version: '1.0.0',
+      displayName: { en: 'Origin Guard Plugin', 'zh-CN': '来源校验插件' },
+      inboxSources: [
+        {
+          id: 'guard-hook',
+          label: 'Guard Hook',
+          async handleWebhook(_ctx, req) {
+            const parsed = JSON.parse(req.rawBody) as { id: string; title: string };
+            const now = Date.now();
+            return {
+              events: [
+                {
+                  externalEventId: parsed.id,
+                  channelType: 'webhook',
+                  channelName: 'guard-alerts',
+                  sender: 'browser',
+                  title: parsed.title,
+                  kind: 'bug',
+                  firstTsMs: now,
+                  lastTsMs: now,
+                  messageCount: 1,
+                  inputFingerprint: `fp-${parsed.id}`,
+                },
+              ],
+            };
+          },
+        },
+      ],
+    };
+
+    registerInMemoryPlugins([hookPlugin]);
+    const app = createApp(db!);
+    const url = 'http://127.0.0.1:4790/api/inbox/webhooks/guard-hook';
+
+    // A browser page can POST `text/plain` with no CORS preflight: cross-origin Origin MUST be rejected.
+    const crossOrigin = await app.request(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'text/plain',
+        host: '127.0.0.1:4790',
+        origin: 'http://evil.example',
+      },
+      body: JSON.stringify({ id: 'evt-cross-origin', title: 'injected from a web page' }),
+    });
+    expect(crossOrigin.status).toBe(403);
+    expect(await crossOrigin.json()).toMatchObject({ code: 'forbidden_origin' });
+
+    // Same-site fetch metadata must also be rejected.
+    const crossSiteFetch = await app.request(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'text/plain',
+        host: '127.0.0.1:4790',
+        'sec-fetch-site': 'cross-site',
+      },
+      body: JSON.stringify({ id: 'evt-cross-site', title: 'injected via Sec-Fetch-Site' }),
+    });
+    expect(crossSiteFetch.status).toBe(403);
+
+    // Non-browser callers send neither header and must keep working without NAVMARK_TOKEN.
+    const curlStyle = await app.request(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', host: '127.0.0.1:4790' },
+      body: JSON.stringify({ id: 'evt-curl', title: 'legitimate CI webhook' }),
+    });
+    expect(curlStyle.status).toBe(200);
+    expect(await curlStyle.json()).toMatchObject({ upsertedEvents: 1 });
+
+    const listJson = (await (
+      await app.request('http://127.0.0.1:4790/api/inbox/events')
+    ).json()) as { events: Array<{ title: string }> };
+    expect(listJson.events.map((e) => e.title)).toEqual(['legitimate CI webhook']);
+  });
 });

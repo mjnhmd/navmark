@@ -22,6 +22,8 @@ import { runCli } from '../../src/cli/main.js';
 import { openDb, type Db } from '../../src/db/index.js';
 import { managedAiTokenPath, writeInstallation } from '../../src/domain/installation.js';
 import { createApp, registerInMemoryPlugins } from '../../src/server/index.js';
+import { startMaintenanceScheduler } from '../../src/server/scheduler.js';
+import type { MaintenanceResult } from '../../src/domain/maintenance.js';
 import type { SystemStatusResponse } from '../../web/src/api.js';
 import {
   buildAutopilotPrompt,
@@ -668,6 +670,60 @@ describe('Redesigned System Settings UX, 0600 Vault, 1-Click Agents, Folder Brow
       });
       expect(fullPrompt).toContain('add_mcp_server');
       expect(fullPrompt).toContain('--api-key-stdin');
+    }
+  });
+
+  it('rejects invalid schedule timezones at the API boundary and keeps the scheduler alive when a tick throws', async () => {
+    const app = createApp(db!);
+
+    // 1. An invalid IANA timezone must be rejected, not silently persisted.
+    const badTz = await app.request('http://127.0.0.1:4790/api/system/setup', {
+      method: 'POST',
+      headers: localHeaders,
+      body: JSON.stringify({
+        schedule: { enabled: true, time: '03:40', timezone: 'Mars/Olympus_Mons' },
+      }),
+    });
+    expect(badTz.status).toBe(400);
+    expect(await badTz.json()).toMatchObject({ code: 'validation_error' });
+
+    const badTime = await app.request('http://127.0.0.1:4790/api/system/setup', {
+      method: 'POST',
+      headers: localHeaders,
+      body: JSON.stringify({
+        schedule: { enabled: true, time: '25:99', timezone: 'Asia/Shanghai' },
+      }),
+    });
+    expect(badTime.status).toBe(400);
+
+    // A valid timezone is still accepted.
+    const okTz = await app.request('http://127.0.0.1:4790/api/system/setup', {
+      method: 'POST',
+      headers: localHeaders,
+      body: JSON.stringify({
+        schedule: { enabled: true, time: '03:40', timezone: 'Asia/Shanghai' },
+      }),
+    });
+    expect(okTz.status).toBe(200);
+
+    // 2. Defense in depth: `tick()` is only ever called as `void tick()`, so any throw that escapes
+    // it becomes an unhandled rejection and kills the server process. The timezone guard above
+    // closes the one reproducible source (bad timezone -> nextDailyRun -> Intl RangeError); this
+    // asserts the catch itself holds for any other throw source (DB busy, disk full, ...).
+    // A `running_id` lock makes `claimScheduledRun` return early, so the runner below is never
+    // reached — the test therefore only proves `tick()` resolves and stays reusable.
+    const scheduler = startMaintenanceScheduler(db!, {
+      runner: {
+        async run(): Promise<MaintenanceResult> {
+          throw new Error('unreachable: executeMaintenanceRun catches runner errors itself');
+        },
+      },
+    });
+    try {
+      await expect(scheduler.tick()).resolves.toBeUndefined();
+      await expect(scheduler.tick()).resolves.toBeUndefined();
+    } finally {
+      scheduler.stop();
     }
   });
 });

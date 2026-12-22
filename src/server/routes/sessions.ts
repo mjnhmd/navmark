@@ -45,6 +45,7 @@ import {
   getCleanWorkspaceDiff,
   revertSessionChanges,
 } from '../../domain/workspaceGitReview.js';
+import { abortManagedRuntimeSession } from '../../runtime/pipelineRunner.js';
 import { isOwnMachineRequest } from '../access.js';
 import {
   createPluginContext,
@@ -208,6 +209,11 @@ export function createSessionRoutes(db: Db): Hono {
     const existing = getAgentSession(db, id);
     if (!existing) throw new NotFoundError(`Agent session not found: ${id}`);
 
+    // Actually cancel the spawned child process for sessions launched by this NavMark instance.
+    // Without this, `claude`/`codex` keeps editing the workspace, still commits at stage 5, and
+    // overwrites `stopped` with `completed`. External sessions are stopped via their plugin below.
+    const abortedInProcess = abortManagedRuntimeSession(id);
+
     const surface = await getActivePluginSurface();
     const rt = surface.agentRuntimes.find((r) => r.adapter.id === existing.runtimePlugin);
     if (rt?.adapter.stopSession) {
@@ -231,7 +237,7 @@ export function createSessionRoutes(db: Db): Hono {
       status: 'stopped',
       settled: true,
     });
-    return c.json({ session });
+    return c.json({ session, abortedInProcess });
   });
 
   api.post('/sessions/:id/message', async (c) => {

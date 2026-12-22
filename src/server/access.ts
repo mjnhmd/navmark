@@ -126,7 +126,11 @@ export function apiAccess(token: string | undefined): MiddlewareHandler {
       ['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) ||
       /^\/api\/items\/[^/]+\/copy$/.test(c.req.path);
 
-    if (!read && !isWebhookPath) {
+    // Origin/Sec-Fetch-Site guard applies to EVERY non-read request, including webhook ingestion:
+    // a browser page can POST `text/plain` to /api/inbox/webhooks/* with no preflight, so skipping
+    // this check turns any visited web page into a remote trigger for inbox -> auto-dispatch.
+    // Non-browser callers (curl, CI, GitHub) send neither header and stay unaffected.
+    if (!read) {
       const origin = c.req.header('Origin');
       if (
         (origin && origin !== new URL(c.req.url).origin) ||
@@ -140,28 +144,33 @@ export function apiAccess(token: string | undefined): MiddlewareHandler {
           403,
         );
       }
-      if (token) {
-        if (!authenticated) {
-          const localPage = Boolean(origin) && local;
-          if (!localPage) {
-            return c.json(
-              {
-                code: 'unauthorized',
-                message: 'Write operations require NAVMARK_TOKEN bearer authentication.',
-              },
-              401,
-            );
+
+      // Webhook ingestion keeps its own signature verifier (or local access) instead of NAVMARK_TOKEN,
+      // since external systems cannot hold the local bearer token.
+      if (!isWebhookPath) {
+        if (token) {
+          if (!authenticated) {
+            const localPage = Boolean(origin) && local;
+            if (!localPage) {
+              return c.json(
+                {
+                  code: 'unauthorized',
+                  message: 'Write operations require NAVMARK_TOKEN bearer authentication.',
+                },
+                401,
+              );
+            }
           }
+        } else if (!local) {
+          return c.json(
+            {
+              code: 'unauthorized',
+              message:
+                'Write operations without NAVMARK_TOKEN are restricted to loopback requests.',
+            },
+            401,
+          );
         }
-      } else if (!local) {
-        return c.json(
-          {
-            code: 'unauthorized',
-            message:
-              'Write operations without NAVMARK_TOKEN are restricted to loopback requests.',
-          },
-          401,
-        );
       }
     }
 

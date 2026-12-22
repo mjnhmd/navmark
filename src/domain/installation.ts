@@ -310,6 +310,16 @@ export function normalizeEvalConfig(
   };
 }
 
+export function isValidTimeZone(timeZone: string): boolean {
+  if (!timeZone.trim()) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function defaultInstallationConfig(userHome: string = homedir()): InstallationConfig {
   const navHome = installationHome(userHome);
   const dataDir = join(navHome, 'data');
@@ -424,7 +434,7 @@ function normalizeConfig(raw: Record<string, unknown>, userHome: string): Instal
         ? rawSched.time
         : base.schedule.time,
     timezone:
-      typeof rawSched.timezone === 'string' && rawSched.timezone.trim()
+      typeof rawSched.timezone === 'string' && isValidTimeZone(rawSched.timezone)
         ? rawSched.timezone.trim()
         : base.schedule.timezone,
   };

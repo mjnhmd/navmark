@@ -15,7 +15,11 @@ import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { openDb, type Db } from '../../src/db/index.js';
-import { getAgentSession, listAgentSessions } from '../../src/domain/agentSessions.js';
+import {
+  getAgentSession,
+  listAgentSessions,
+  updateAgentSessionStatus,
+} from '../../src/domain/agentSessions.js';
 import {
   getDualTokenSummary,
   listAutomationSteps,
@@ -30,11 +34,13 @@ import { listRuleEvaluationsForSession } from '../../src/domain/ruleAttribution.
 import { getSessionHarvest } from '../../src/domain/sessionHarvest.js';
 import { createRuntimeContext, loadPluginRegistry } from '../../src/plugins/index.js';
 import {
+  abortManagedRuntimeSession,
   acquireExecutionWorkspace,
   createClaudeCliRuntime,
   createCodexCliRuntime,
   dispatchInboxEventToRuntime,
   installReadOnlyGitHooksGuard,
+  isManagedRuntimeSessionAbortable,
   listManagedWorktrees,
   runAgentPipeline,
   setWorktreePolicy,
@@ -938,5 +944,109 @@ describe('Host-Driven AgentRuntimePlugin SPI, Git Guards, Worktree Quotas & Mult
         (s) => s.action === 'review_stage_failed' && s.status === 'warning',
       ),
     ).toBe(true);
+  });
+
+  it('aborts a running managed session on stop: no commit after abort and no status overwrite', async () => {
+    const repoDir = join(tempDir, 'repos', 'stop-abort-repo');
+    initTestGitRepo(repoDir, { 'src/app.ts': 'export const v = 1;\n' });
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/stop-abort.git');
+    registerCheckoutRow(db, project.id, repoDir);
+
+    // The edit stage writes a file, then blocks until the test aborts the session.
+    let releaseEdit!: () => void;
+    const editGate = new Promise<void>((r) => {
+      releaseEdit = r;
+    });
+    let sawAbort = false;
+
+    const blockingRt: AgentRuntimePlugin = {
+      id: 'mock-stop-abort-rt',
+      displayName: { en: 'Mock Stop Abort Runtime', 'zh-CN': '模拟停止中止运行时' },
+      capabilities: {
+        structuredOutput: 'cli_json_schema',
+        supportsResume: false,
+        enforcesReadOnlySandbox: true,
+        openDesktopApp: false,
+        archiveQuotaRelease: false,
+        subSessionRoles: false,
+        externalSessionSync: false,
+      },
+      async probeStatus() {
+        return { installed: true, reachable: true };
+      },
+      async executeStage<T>(req: StageExecutionRequest) {
+        if (req.stage === 'edit') {
+          req.onStreamEvent?.({
+            kind: 'status',
+            text: 'Started mock-stop-abort-rt session stop-sess-a',
+            timestamp: '2026-12-22T00:00:00.000Z',
+          });
+          await editGate;
+          sawAbort = req.abortSignal?.aborted === true;
+          // Keep editing after the abort signal, exactly like a child process that has not
+          // been reaped yet: only the pipeline-level guard can prevent the commit.
+          writeFileSync(join(repoDir, 'src/app.ts'), 'export const v = 2;\n', 'utf8');
+        }
+        return {
+          externalSessionId: 'stop-sess-a',
+          structured: {
+            summary: 'Edited despite abort',
+            rootCauseMechanism: '',
+            touchedFiles: ['src/app.ts'],
+            openedRuleIds: [],
+            detours: [],
+            wrongRepository: { detected: false, suggestedProjectKey: null, reason: '' },
+          } as unknown as T,
+          rawLastMessage: 'done',
+          usage: { promptTokens: 10, completionTokens: 5, cachedTokens: 0, estimated: false },
+        };
+      },
+    };
+
+    const launched = await startManagedRuntimeSession(db, {
+      runtime: blockingRt,
+      projectKey: project.projectKey,
+      cwd: repoDir,
+      origin: 'navmark_manual',
+      title: 'Stop abort test',
+      enableForensic: false,
+      enableReview: false,
+      autoCommit: 'on_pass',
+      startTimeoutMs: 2_000,
+    } as Parameters<typeof startManagedRuntimeSession>[1]);
+    const sid = launched.session.sessionId;
+
+    // While the edit stage is blocked, the session must be abortable in-process.
+    expect(isManagedRuntimeSessionAbortable(sid)).toBe(true);
+    expect(abortManagedRuntimeSession(sid)).toBe(true);
+    // Aborting twice is a no-op, and an unknown session reports false.
+    expect(abortManagedRuntimeSession(sid)).toBe(false);
+    expect(abortManagedRuntimeSession('never-launched')).toBe(false);
+
+    // Simulate the stop route flipping DB state.
+    updateAgentSessionStatus(db, sid, { status: 'stopped', settled: true });
+    releaseEdit();
+
+    // Give the background pipeline time to reach stage 5 / settle.
+    await new Promise((r) => setTimeout(r, 250));
+
+    expect(sawAbort).toBe(true);
+    // Nothing was committed: stage 5 must refuse to commit an aborted run.
+    const headSha = spawnSync('git', ['rev-parse', 'HEAD'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+    }).stdout.trim();
+    const committedLog = spawnSync('git', ['log', '--oneline'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+    }).stdout.trim();
+    expect(committedLog.split('\n')).toHaveLength(1);
+    expect(committedLog).toContain('chore: init runtime repo');
+    expect(headSha).toBeTruthy();
+
+    // The user's `stopped` status must survive: the pipeline must not overwrite it.
+    expect(getAgentSession(db, sid)?.status).toBe('stopped');
+    // The registry entry is cleaned up once the pipeline settles.
+    expect(isManagedRuntimeSessionAbortable(sid)).toBe(false);
   });
 });

@@ -1784,6 +1784,12 @@ export async function runAgentPipeline(
       });
     };
 
+    // The edit stage may have run to completion after the user pressed Stop (the child process is
+    // only reaped asynchronously). Re-asserting `status: 'running'` here would silently undo the
+    // user's `stopped`, so bail out before any further state write.
+    if (options.abortSignal?.aborted) {
+      throw new Error('Session was stopped by user during the edit stage');
+    }
     upsertAgentSession(db, {
       sessionId: mainSessionId,
       sessionRole: 'main',
@@ -2357,6 +2363,12 @@ export async function runAgentPipeline(
     // ========================================================================
     // Stage 5: Host-Owned Clean Git Commit (`host_clean_commit`)
     // ========================================================================
+    // A user-initiated stop must never be followed by a commit: `/sessions/:id/stop` aborts
+    // `options.abortSignal`, and without this guard the child may already have exited by the time
+    // we reach stage 5, so the pipeline would still commit its edits after the user said stop.
+    if (options.abortSignal?.aborted) {
+      throw new Error('Session was stopped by user before host commit; no changes were committed');
+    }
     let commitSha: string | null = null;
     let committedFiles: string[] = [];
 
@@ -2497,11 +2509,15 @@ export async function runAgentPipeline(
     const redactedMsg = redactText(msg).slice(0, 320);
     if (mainSessionId && !mainSessionSettled) {
       try {
-        updateAgentSessionStatus(db, mainSessionId, {
-          status: 'failed',
-          settled: true,
-          lastAssistantMessage: redactedMsg,
-        });
+        // A user stop already wrote `stopped`; do not overwrite it with `failed`.
+        const current = getAgentSession(db, mainSessionId);
+        if (current?.status !== 'stopped') {
+          updateAgentSessionStatus(db, mainSessionId, {
+            status: 'failed',
+            settled: true,
+            lastAssistantMessage: redactedMsg,
+          });
+        }
         mainSessionSettled = true;
       } catch {
         // ignore session settle error
@@ -2835,6 +2851,31 @@ export interface StartManagedRuntimeSessionResult {
   downgradeReason?: string;
 }
 
+/**
+ * In-process registry of abort controllers for running managed sessions.
+ *
+ * `/sessions/:id/stop` can only flip DB state; without a live signal the spawned `claude`/`codex`
+ * child keeps editing the workspace, still commits at stage 5, and then overwrites `stopped` with
+ * `completed`. The registry lets the stop route actually cancel the child process.
+ */
+const activeSessionAborts = new Map<string, AbortController>();
+
+/**
+ * Abort a running managed session's child process. Returns false when no such session is running
+ * in this process (e.g. it finished already, or was launched by another NavMark instance).
+ */
+export function abortManagedRuntimeSession(sessionId: string): boolean {
+  const controller = activeSessionAborts.get(sessionId);
+  if (!controller) return false;
+  controller.abort();
+  activeSessionAborts.delete(sessionId);
+  return true;
+}
+
+export function isManagedRuntimeSessionAbortable(sessionId: string): boolean {
+  return activeSessionAborts.has(sessionId);
+}
+
 function findGitRepoRoot(startDir: string): string | null {
   let cur = resolve(startDir);
   for (let i = 0; i < 12; i += 1) {
@@ -2933,6 +2974,20 @@ export async function startManagedRuntimeSession(
     resolveStarted = r;
   });
 
+  // Wire a real abort signal so `/sessions/:id/stop` can kill the child process instead of only
+  // flipping DB state. Registered under every session id this launch may produce, and passed into
+  // `runAgentPipeline` -> `createChildAbortSignal` -> adapter `child.kill('SIGTERM')`.
+  const pipelineAbort = new AbortController();
+  const registerAbortFor = (sid: string | null | undefined) => {
+    if (!sid || activeSessionAborts.has(sid)) return;
+    activeSessionAborts.set(sid, pipelineAbort);
+  };
+  const unregisterAborts = () => {
+    for (const [sid, controller] of activeSessionAborts) {
+      if (controller === pipelineAbort) activeSessionAborts.delete(sid);
+    }
+  };
+
   const effectiveInboxEventId = opts.inboxEventId ?? inboxEventRef;
   const settleFallbackQueuedSession = (
     nextStatus: 'superseded' | 'failed',
@@ -2972,6 +3027,7 @@ export async function startManagedRuntimeSession(
   const recordActiveMainSession = (sid: string) => {
     if (!sid) return;
     activeSessionId = sid;
+    registerAbortFor(sid);
     if (fallbackQueuedSessionId && fallbackQueuedSessionId !== sid) {
       settleFallbackQueuedSession('superseded', `Superseded by session ${sid}`, sid);
     }
@@ -2992,6 +3048,7 @@ export async function startManagedRuntimeSession(
   const pipelinePromise = runAgentPipeline(db, {
     runtime: opts.runtime,
     pluginId: effectivePluginId,
+    abortSignal: pipelineAbort.signal,
     ...(opts.reviewRuntime ? { reviewRuntime: opts.reviewRuntime } : {}),
     ...(opts.reviewPluginId ? { reviewPluginId: opts.reviewPluginId } : {}),
     ...(opts.securityPolicy ? { securityPolicy: opts.securityPolicy } : {}),
@@ -3033,6 +3090,7 @@ export async function startManagedRuntimeSession(
   // Reconcile any timeout fallback `queued` session when background execution settles
   pipelinePromise
     .then((res) => {
+      unregisterAborts();
       if (!fallbackQueuedSessionId) return;
       settleFallbackQueuedSession(
         res.status === 'circuit_broken' ? 'failed' : 'superseded',
@@ -3041,6 +3099,7 @@ export async function startManagedRuntimeSession(
       );
     })
     .catch((err) => {
+      unregisterAborts();
       if (!callerReturned) return;
       try {
         const msg = redactText(err instanceof Error ? err.message : String(err)).slice(0, 280);
@@ -3049,7 +3108,8 @@ export async function startManagedRuntimeSession(
         }
         if (activeSessionId) {
           const existing = getAgentSession(db, activeSessionId);
-          if (existing && !existing.settled) {
+          // Never overwrite a user-initiated `stopped` with `failed`.
+          if (existing && !existing.settled && existing.status !== 'stopped') {
             updateAgentSessionStatus(db, activeSessionId, {
               status: 'failed',
               settled: true,
@@ -3157,6 +3217,7 @@ export async function startManagedRuntimeSession(
 
     const fallback = createFallbackQueuedSession();
     fallbackQueuedSessionId = fallback.session.sessionId;
+    registerAbortFor(fallbackQueuedSessionId);
     return fallback;
   } finally {
     callerReturned = true;

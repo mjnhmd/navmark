@@ -84,6 +84,7 @@ import {
   defaultInstallationConfig,
   expandTilde,
   initializeInstallation,
+  isValidTimeZone,
   normalizeEvalConfig,
   readInstallation,
   resolveServerLocalDeviceId,
@@ -152,6 +153,7 @@ import {
   setProjectTrustedCommands,
   syncFastProjectCache,
 } from '../../domain/projects.js';
+import { applyRuleVerdict } from '../../domain/ruleAttribution.js';
 import {
   clearDraftRootCauses,
   confirmRootCause,
@@ -749,6 +751,14 @@ export function createApiRoutes(db: Db): Hono {
         typeof scheduleRaw.timezone !== 'string'
       ) {
         throw new ValidationError('schedule requires enabled, time (HH:mm), and timezone');
+      }
+      if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(scheduleRaw.time)) {
+        throw new ValidationError('schedule.time must match HH:mm');
+      }
+      if (!isValidTimeZone(scheduleRaw.timezone)) {
+        throw new ValidationError(
+          `schedule.timezone is not a valid IANA time zone: ${scheduleRaw.timezone}`,
+        );
       }
       nextSchedule = {
         enabled: scheduleRaw.enabled,
@@ -2064,14 +2074,15 @@ export function createApiRoutes(db: Db): Hono {
     const rule = retireRule(db, ruleId, actor, reason);
     if (sessionId) {
       try {
-        db.prepare(
-          `UPDATE rule_evaluation
-              SET verdict = 'hurt',
-                  evidence = COALESCE(?, 'Marked misleading and retired from workbench drawer'),
-                  evaluated_at = ?
-            WHERE rule_id = ? AND session_id = ?`,
-        ).run(reason ?? null, nowIso(), rule.id, sessionId);
-        db.prepare('UPDATE rule SET hurt_count = hurt_count + 1 WHERE id = ?').run(rule.id);
+        // Route through the single domain writer so counters move as a delta: this retires the
+        // rule AND records the `hurt` verdict for this session, and must roll back whatever the
+        // previous verdict for this `(rule_id, session_id)` contributed instead of blindly adding.
+        applyRuleVerdict(db, {
+          ruleId: rule.id,
+          sessionId,
+          verdict: 'hurt',
+          evidence: reason ?? 'Marked misleading and retired from workbench drawer',
+        });
       } catch {
         // ignore if evaluation row absent
       }
