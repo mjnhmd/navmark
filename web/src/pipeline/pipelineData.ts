@@ -77,6 +77,7 @@ import {
   type WorktreeMode,
 } from '../api';
 import { formatTime, projectLabel as formatProjectSummaryLabel, shortProjectKey } from '../format';
+import { getCurrentLocale } from '../i18n';
 import { isBlocked, statusLabel } from '../labels';
 
 /* ============================================================================
@@ -142,15 +143,27 @@ export function formatRelativeTime(
   isoOrMs: string | number | null | undefined,
   nowMs = Date.now(),
 ): string {
-  if (isoOrMs === null || isoOrMs === undefined || isoOrMs === '') return '未知';
+  // Locale follows the app-wide setting instead of hardcoding Chinese: this helper is called from
+  // the pipeline components, which are the default landing page for English users.
+  const zh = getCurrentLocale() === 'zh-CN';
+  if (isoOrMs === null || isoOrMs === undefined || isoOrMs === '') return zh ? '未知' : 'unknown';
   const ts = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs);
-  if (!Number.isFinite(ts)) return '未知';
+  if (!Number.isFinite(ts)) return zh ? '未知' : 'unknown';
   const diffSec = Math.round((nowMs - ts) / 1_000);
   if (diffSec < 0) return formatTime(new Date(ts).toISOString());
-  if (diffSec < 60) return '刚刚';
-  if (diffSec < 3_600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86_400) return `${Math.floor(diffSec / 3_600)} 小时前`;
-  if (diffSec < 7 * 86_400) return `${Math.floor(diffSec / 86_400)} 天前`;
+  if (diffSec < 60) return zh ? '刚刚' : 'just now';
+  if (diffSec < 3_600) {
+    const m = Math.floor(diffSec / 60);
+    return zh ? `${m} 分钟前` : `${m}m ago`;
+  }
+  if (diffSec < 86_400) {
+    const h = Math.floor(diffSec / 3_600);
+    return zh ? `${h} 小时前` : `${h}h ago`;
+  }
+  if (diffSec < 7 * 86_400) {
+    const d = Math.floor(diffSec / 86_400);
+    return zh ? `${d} 天前` : `${d}d ago`;
+  }
   return formatTime(new Date(ts).toISOString());
 }
 
@@ -1123,9 +1136,14 @@ export async function loadPipelineOverviewSnapshot(
     res: PromiseSettledResult<T>,
     label: string,
     fallback: T,
+    labelEn = label,
   ): T => {
     if (res.status === 'fulfilled') return res.value;
-    warnings.push(`${label}加载失败：${describeError(res.reason).text}`);
+    warnings.push(
+      getCurrentLocale() === 'zh-CN'
+        ? `${label}加载失败：${describeError(res.reason).text}`
+        : `Failed to load ${labelEn}: ${describeError(res.reason).text}`,
+    );
     return fallback;
   };
 
@@ -1155,17 +1173,17 @@ export async function loadPipelineOverviewSnapshot(
     deps.listProjects(false),
   ]);
 
-  const workflow = capture<WorkflowSummary | null>(workflowRes, '工作流产线摘要', null);
-  const inboxPending = capture<InboxEventsResponse | null>(inboxPendingRes, '收件箱待处理列表', null);
-  const inboxAll = capture<InboxEventsResponse | null>(inboxAllRes, '收件箱近期消息', null);
-  const releasedResp = capture<{ items: Item[] } | null>(releasedRes, '已上线归档事项', null);
-  const scorecard = capture<EvolutionScorecard | null>(scorecardRes, '30 天自演进计分板', null);
-  const experience = capture<ExperienceResponse | null>(experienceRes, '经验规则库', null);
-  const automationOverview = capture<AutomationOverview | null>(automationRes, '自动化概览', null);
-  const stepsResp = capture<{ steps: AutomationStep[] } | null>(stepsRes, '自动化审计步骤', null);
-  const negativeResp = capture<{ samples: NegativeSample[] } | null>(negativeRes, '纠偏反例池', null);
-  const knowledgeMetrics = capture<KnowledgeMetrics | null>(knowledgeRes, '知识库指标', null);
-  const projectsResp = capture<{ projects: ProjectSummary[] } | null>(projectsRes, '项目目录', null);
+  const workflow = capture<WorkflowSummary | null>(workflowRes, '工作流产线摘要', null, 'workflow pipeline summary');
+  const inboxPending = capture<InboxEventsResponse | null>(inboxPendingRes, '收件箱待处理列表', null, 'pending inbox list');
+  const inboxAll = capture<InboxEventsResponse | null>(inboxAllRes, '收件箱近期消息', null, 'recent inbox messages');
+  const releasedResp = capture<{ items: Item[] } | null>(releasedRes, '已上线归档事项', null, 'released archive items');
+  const scorecard = capture<EvolutionScorecard | null>(scorecardRes, '30 天自演进计分板', null, '30-day evolution scorecard');
+  const experience = capture<ExperienceResponse | null>(experienceRes, '经验规则库', null, 'experience rule library');
+  const automationOverview = capture<AutomationOverview | null>(automationRes, '自动化概览', null, 'automation overview');
+  const stepsResp = capture<{ steps: AutomationStep[] } | null>(stepsRes, '自动化审计步骤', null, 'automation audit steps');
+  const negativeResp = capture<{ samples: NegativeSample[] } | null>(negativeRes, '纠偏反例池', null, 'negative sample pool');
+  const knowledgeMetrics = capture<KnowledgeMetrics | null>(knowledgeRes, '知识库指标', null, 'knowledge metrics');
+  const projectsResp = capture<{ projects: ProjectSummary[] } | null>(projectsRes, '项目目录', null, 'project directory');
 
   const projects = projectsResp?.projects ?? [];
   const { labelOf } = buildProjectLabelLookup(projects);
@@ -1189,7 +1207,11 @@ export async function loadPipelineOverviewSnapshot(
       loadedProjectKeys.push(pk);
       rawTopics.push(...(res.value.topics ?? []));
     } else {
-      warnings.push(`项目 ${shortProjectKey(pk)} 主题知识加载失败：${describeError(res.reason).text}`);
+      warnings.push(
+        getCurrentLocale() === 'zh-CN'
+          ? `项目 ${shortProjectKey(pk)} 主题知识加载失败：${describeError(res.reason).text}`
+          : `Failed to load topic knowledge for ${shortProjectKey(pk)}: ${describeError(res.reason).text}`,
+      );
     }
   });
 

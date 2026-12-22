@@ -5,6 +5,7 @@ import {
   type PipelineSelection,
   type PipelineTopicAsset,
 } from '../../pipeline/pipelineData';
+import { useI18n, type I18nContextValue } from '../../i18n';
 import { statusLabel } from '../../labels';
 import { PlanetAnchor } from '../../universe/context';
 import { hash, itemNodeId } from '../../universe/model';
@@ -45,14 +46,17 @@ function entityMatchesProject(
   return entity.projectKey === projectKey || entity.projectKeys.includes(projectKey);
 }
 
-function topicBadge(topic: PipelineTopicAsset): { text: string; cls: string } {
+function topicBadge(
+  topic: PipelineTopicAsset,
+  t: I18nContextValue['t'],
+): { text: string; cls: string } {
   if (topic.verification === 'conflicted') {
-    return { text: '文档冲突', cls: 'po-badge po-badge-orange' };
+    return { text: t('po.badge.docConflict'), cls: 'po-badge po-badge-orange' };
   }
   if (topic.summaryStale || topic.needsCompile) {
-    return { text: '待重算', cls: 'po-badge po-badge-warn' };
+    return { text: t('po.badge.needsRecompile'), cls: 'po-badge po-badge-warn' };
   }
-  return { text: '已验证', cls: 'po-badge po-badge-ok' };
+  return { text: t('po.badge.verified'), cls: 'po-badge po-badge-ok' };
 }
 
 export function PipelineFocusList({
@@ -69,6 +73,7 @@ export function PipelineFocusList({
   onUndoStep,
 }: PipelineFocusListProps) {
   const [internalTab, setInternalTab] = useState<FocusTab>('all');
+  const { t } = useI18n();
   const tab = activeTab ?? internalTab;
   const setTab = onTabChange ?? setInternalTab;
 
@@ -122,7 +127,7 @@ export function PipelineFocusList({
 
   return (
     <div className="po-focus-viewport" data-testid="pipeline-focus-list">
-      <div className="po-focus-tabs" role="tablist" aria-label="五大支柱清单筛选">
+      <div className="po-focus-tabs" role="tablist" aria-label={t('po.focus.tabsAria')}>
         <button
           type="button"
           role="tab"
@@ -130,7 +135,7 @@ export function PipelineFocusList({
           className={tab === 'all' ? 'po-focus-tab po-focus-tab-active' : 'po-focus-tab'}
           onClick={() => setTab('all')}
         >
-          全部五大支柱
+          {t('po.focus.tabAll')}
         </button>
         <button
           type="button"
@@ -139,7 +144,7 @@ export function PipelineFocusList({
           className={tab === 'p1' ? 'po-focus-tab po-focus-tab-active' : 'po-focus-tab'}
           onClick={() => setTab('p1')}
         >
-          01 消息分诊 ({snapshot.intake.counts.pending})
+          {t('po.focus.tabIntake', { count: snapshot.intake.counts.pending })}
         </button>
         <button
           type="button"
@@ -148,7 +153,7 @@ export function PipelineFocusList({
           className={tab === 'p2' ? 'po-focus-tab po-focus-tab-active' : 'po-focus-tab'}
           onClick={() => setTab('p2')}
         >
-          02 在途产线 ({activeItems.length})
+          {t('po.focus.tabPipeline', { count: activeItems.length })}
         </button>
         <button
           type="button"
@@ -157,7 +162,9 @@ export function PipelineFocusList({
           className={tab === 'p3' ? 'po-focus-tab po-focus-tab-active' : 'po-focus-tab'}
           onClick={() => setTab('p3')}
         >
-          03 归档脉搏 ({activeFilterKey ? archivedItems.length : snapshot.processing.counts.recentReleasedCount})
+          {t('po.focus.tabArchive', {
+            count: activeFilterKey ? archivedItems.length : snapshot.processing.counts.recentReleasedCount,
+          })}
         </button>
         <button
           type="button"
@@ -166,7 +173,9 @@ export function PipelineFocusList({
           className={tab === 'p4' ? 'po-focus-tab po-focus-tab-active' : 'po-focus-tab'}
           onClick={() => setTab('p4')}
         >
-          04 经验规则 ({activeFilterKey ? rulesList.length : snapshot.evolution.activeRules.length})
+          {t('po.focus.tabRules', {
+            count: activeFilterKey ? rulesList.length : snapshot.evolution.activeRules.length,
+          })}
         </button>
         <button
           type="button"
@@ -175,28 +184,31 @@ export function PipelineFocusList({
           className={tab === 'p5' ? 'po-focus-tab po-focus-tab-active' : 'po-focus-tab'}
           onClick={() => setTab('p5')}
         >
-          05 Wiki 资产 ({topicsCompiled}/{topicsTotal})
+          {t('po.focus.tabWiki', { compiled: topicsCompiled, total: topicsTotal })}
         </button>
       </div>
 
       {/* PILLAR 1: INTAKE */}
       {show('p1') ? (
-        <section className="po-focus-section" aria-label="消息进来分诊清单">
+        <section className="po-focus-section" aria-label={t('po.focus.intakeSectionAria')}>
           <div className="po-focus-section-head">
-            <span>01 // 消息进来 · AI 认知分诊队列</span>
+            <span>{t('po.focus.intakeHead')}</span>
             <span className="po-focus-meta">
-              待处理 {snapshot.intake.counts.pending} / 自动解决 {snapshot.intake.counts.processed} /
-              拦噪声 {snapshot.intake.counts.ignored}
+              {t('po.focus.intakeMeta', {
+                pending: snapshot.intake.counts.pending,
+                processed: snapshot.intake.counts.processed,
+                ignored: snapshot.intake.counts.ignored,
+              })}
             </span>
           </div>
           <table className="po-table">
             <thead>
               <tr>
                 <th>ID</th>
-                <th>来源</th>
-                <th>标题</th>
-                <th>状态</th>
-                <th>快捷操作</th>
+                <th>{t('po.th.source')}</th>
+                <th>{t('po.th.title')}</th>
+                <th>{t('po.th.status')}</th>
+                <th>{t('po.th.actions')}</th>
               </tr>
             </thead>
             <tbody>
@@ -220,7 +232,7 @@ export function PipelineFocusList({
                       <td>
                         <div>{ev.channelName}</div>
                         <div className="po-cell-sub">
-                          {ev.sender || '未知'} ·{' '}
+                          {ev.sender || t('po.common.unknown')} ·{' '}
                           {formatRelativeTime(ev.lastTsMs || ev.updatedAt)}
                         </div>
                       </td>
@@ -240,7 +252,7 @@ export function PipelineFocusList({
                                 onInboxAction(ev.id, 'promote');
                               }}
                             >
-                              入队
+                              {t('po.btn.enqueue')}
                             </button>
                             <button
                               type="button"
@@ -251,7 +263,7 @@ export function PipelineFocusList({
                                 onInboxAction(ev.id, 'ignore');
                               }}
                             >
-                              忽略
+                              {t('po.btn.ignore')}
                             </button>
                           </span>
                         ) : (
@@ -264,7 +276,7 @@ export function PipelineFocusList({
               ) : (
                 <tr>
                   <td colSpan={5} className="po-table-empty">
-                    暂无近期收件箱信号
+                    {t('po.focus.intakeEmpty')}
                   </td>
                 </tr>
               )}
@@ -275,21 +287,21 @@ export function PipelineFocusList({
 
       {/* PILLAR 2: PROCESSING */}
       {show('p2') ? (
-        <section className="po-focus-section" aria-label="在途产线清单">
+        <section className="po-focus-section" aria-label={t('po.focus.pipelineSectionAria')}>
           <div className="po-focus-section-head">
-            <span>02 // 问题处理 · 5 阶段产线清单</span>
+            <span>{t('po.focus.pipelineHead')}</span>
             <span className="po-badge po-badge-orange po-mono">
-              正交阻塞 {snapshot.processing.counts.blockedCount}
+              {t('po.focus.blockedCount', { count: snapshot.processing.counts.blockedCount })}
             </span>
           </div>
           <table className="po-table">
             <thead>
               <tr>
-                <th>事项</th>
-                <th>阶段</th>
-                <th>项目</th>
-                <th>标题 &amp; 阻塞态</th>
-                <th>Agent / 审查</th>
+                <th>{t('po.th.item')}</th>
+                <th>{t('po.th.stage')}</th>
+                <th>{t('po.th.project')}</th>
+                <th>{t('po.th.titleAndBlock')}</th>
+                <th>{t('po.th.agentReview')}</th>
               </tr>
             </thead>
             <tbody>
@@ -326,7 +338,9 @@ export function PipelineFocusList({
                       <td>
                         <div className="po-cell-primary">{it.title}</div>
                         {it.blockedReason ? (
-                          <div className="po-cell-sub po-tone-orange">⚠ 阻塞：{it.blockedReason}</div>
+                          <div className="po-cell-sub po-tone-orange">
+                            {t('po.focus.blockedReason', { reason: it.blockedReason })}
+                          </div>
                         ) : null}
                       </td>
                       <td className="po-mono">
@@ -340,7 +354,7 @@ export function PipelineFocusList({
               ) : (
                 <tr>
                   <td colSpan={5} className="po-table-empty">
-                    {activeFilterKey ? '该项目当前无在途事项' : '当前产线无在途事项'}
+                    {activeFilterKey ? t('po.focus.pipelineEmptyProject') : t('po.focus.pipelineEmpty')}
                   </td>
                 </tr>
               )}
@@ -351,24 +365,27 @@ export function PipelineFocusList({
 
       {/* PILLAR 3: ARCHIVE */}
       {show('p3') ? (
-        <section className="po-focus-section" aria-label="近期已上线归档清单">
+        <section className="po-focus-section" aria-label={t('po.focus.archiveSectionAria')}>
           <div className="po-focus-section-head">
             <span>
-              03 // 问题归档 · 近期上线（7日 +{snapshot.archived.recentReleasedCount7d}）
+              {t('po.focus.archiveHead', { count: snapshot.archived.recentReleasedCount7d })}
             </span>
             <span className="po-focus-meta po-tone-ok">
-              24h 自动: 分诊{p24.autoInboxResolved} · 流转{p24.autoLifecycleMoved} · 自愈
-              {p24.selfHealFixed}
+              {t('po.focus.archiveMeta', {
+                triaged: p24.autoInboxResolved,
+                moved: p24.autoLifecycleMoved,
+                healed: p24.selfHealFixed,
+              })}
             </span>
           </div>
           <table className="po-table">
             <thead>
               <tr>
-                <th>事项</th>
-                <th>项目</th>
-                <th>标题</th>
-                <th>归档时间</th>
-                <th>0ms 撤销</th>
+                <th>{t('po.th.item')}</th>
+                <th>{t('po.th.project')}</th>
+                <th>{t('po.th.title')}</th>
+                <th>{t('po.th.archivedAt')}</th>
+                <th>{t('po.th.undo')}</th>
               </tr>
             </thead>
             <tbody>
@@ -412,10 +429,10 @@ export function PipelineFocusList({
                               onUndoStep(r.undoableStep!.id, r.undoableStep!.title);
                             }}
                           >
-                            ↩ 0ms 撤销
+                            {t('po.btn.undo0ms')}
                           </button>
                         ) : (
-                          <span className="po-focus-meta">已归档</span>
+                          <span className="po-focus-meta">{t('po.focus.archived')}</span>
                         )}
                       </td>
                     </tr>
@@ -424,7 +441,7 @@ export function PipelineFocusList({
               ) : (
                 <tr>
                   <td colSpan={5} className="po-table-empty">
-                    {activeFilterKey ? '该项目暂无近期归档记录' : '暂无近期归档记录'}
+                    {activeFilterKey ? t('po.focus.archiveEmptyProject') : t('po.focus.archiveEmpty')}
                   </td>
                 </tr>
               )}
@@ -435,9 +452,9 @@ export function PipelineFocusList({
 
       {/* PILLAR 4: EXPERIENCE RULES */}
       {show('p4') ? (
-        <section className="po-focus-section" aria-label="经验规则与墓碑清单">
+        <section className="po-focus-section" aria-label={t('po.focus.rulesSectionAria')}>
           <div className="po-focus-section-head">
-            <span>04 // 经验总结 · Tier A/B &amp; 淘汰墓碑</span>
+            <span>{t('po.focus.rulesHead')}</span>
             <span className="po-focus-meta po-tone-orange">
               Brain {dual.brain.pct !== null ? `${dual.brain.pct.toFixed(1)}%` : '—'} ≠ Agent{' '}
               {dual.agentRuntime.estimated ? '~' : ''}
@@ -447,11 +464,11 @@ export function PipelineFocusList({
           <table className="po-table">
             <thead>
               <tr>
-                <th>规则</th>
-                <th>层级</th>
-                <th>项目</th>
-                <th>内容</th>
-                <th>因果效用</th>
+                <th>{t('po.th.rule')}</th>
+                <th>{t('po.th.tier')}</th>
+                <th>{t('po.th.project')}</th>
+                <th>{t('po.th.content')}</th>
+                <th>{t('po.th.causalUtility')}</th>
               </tr>
             </thead>
             <tbody>
@@ -488,10 +505,10 @@ export function PipelineFocusList({
                       <td>
                         <span className={tierCls}>
                           {isRetired
-                            ? '淘汰墓碑'
+                            ? t('po.tier.tombstone')
                             : r.mountTier === 'inline'
-                              ? 'Tier A 内联'
-                              : 'Tier B 索引'}
+                              ? t('po.tier.aInline')
+                              : t('po.tier.bIndex')}
                         </span>
                       </td>
                       <td>{r.projectLabel}</td>
@@ -505,7 +522,7 @@ export function PipelineFocusList({
               ) : (
                 <tr>
                   <td colSpan={5} className="po-table-empty">
-                    暂无经验规则记录
+                    {t('po.focus.rulesEmpty')}
                   </td>
                 </tr>
               )}
@@ -516,37 +533,42 @@ export function PipelineFocusList({
 
       {/* PILLAR 5: WIKI TOPICS */}
       {show('p5') ? (
-        <section className="po-focus-section" aria-label="Wiki 主题资产清单">
+        <section className="po-focus-section" aria-label={t('po.focus.wikiSectionAria')}>
           <div className="po-focus-section-head">
             <span>
-              05 // 知识沉淀 · Wiki 主题资产（7d {wm?.queries.total ?? 0}次 · p50{' '}
-              {wm?.queries.p50 !== null && wm?.queries.p50 !== undefined
-                ? `${Math.round(wm.queries.p50)}ms`
-                : '—'}
-              ）
+              {t('po.focus.wikiHead', {
+                queries: wm?.queries.total ?? 0,
+                p50:
+                  wm?.queries.p50 !== null && wm?.queries.p50 !== undefined
+                    ? `${Math.round(wm.queries.p50)}ms`
+                    : '—',
+              })}
             </span>
             <span className="po-focus-meta po-tone-ok">
-              {wm?.topics.verified ?? 0} 已验证 · {wm?.topics.stale ?? 0} 待重算 ·{' '}
-              {wm?.topics.conflicted ?? 0} 冲突
+              {t('po.focus.wikiMeta', {
+                verified: wm?.topics.verified ?? 0,
+                stale: wm?.topics.stale ?? 0,
+                conflicted: wm?.topics.conflicted ?? 0,
+              })}
             </span>
           </div>
           <table className="po-table">
             <thead>
               <tr>
                 <th>Topic Key</th>
-                <th>项目</th>
-                <th>主题标题</th>
-                <th>状态</th>
-                <th>codeRefs / 7d 命中</th>
+                <th>{t('po.th.project')}</th>
+                <th>{t('po.th.topicTitle')}</th>
+                <th>{t('po.th.status')}</th>
+                <th>{t('po.th.codeRefsHits')}</th>
               </tr>
             </thead>
             <tbody>
               {topicsList.length > 0 ? (
-                topicsList.slice(0, 12).map((t) => {
-                  const tb = topicBadge(t);
-                  const isSel = selection.type === 'topic' && selection.id === t.id;
+                topicsList.slice(0, 12).map((topic) => {
+                  const tb = topicBadge(topic, t);
+                  const isSel = selection.type === 'topic' && selection.id === topic.id;
                   const isProjMatch =
-                    activeHighlightKey !== null && t.projectKey === activeHighlightKey;
+                    activeHighlightKey !== null && topic.projectKey === activeHighlightKey;
                   const isProjDim = activeHighlightKey !== null && !isProjMatch;
                   const rowCls = [
                     isSel ? 'po-row-selected' : '',
@@ -557,28 +579,32 @@ export function PipelineFocusList({
                     .join(' ') || undefined;
                   return (
                     <tr
-                      key={t.id}
+                      key={topic.id}
                       className={rowCls}
-                      onClick={() => onSelect({ type: 'topic', id: t.id }, true)}
+                      onClick={() => onSelect({ type: 'topic', id: topic.id }, true)}
                     >
-                      <td className="po-mono po-cell-primary">{t.topicKey}</td>
+                      <td className="po-mono po-cell-primary">{topic.topicKey}</td>
                       <td>
-                        <span className="po-focus-proj-cell" title={t.projectKey}>
-                          <span className={projectDotClass(t.projectKey)} aria-hidden="true" />
-                          <span>{t.projectLabel}</span>
+                        <span className="po-focus-proj-cell" title={topic.projectKey}>
+                          <span className={projectDotClass(topic.projectKey)} aria-hidden="true" />
+                          <span>{topic.projectLabel}</span>
                         </span>
                       </td>
                       <td>
-                        <div className="po-cell-primary">{t.title}</div>
-                        {t.conflictNote ? (
-                          <div className="po-cell-sub po-tone-orange">{t.conflictNote}</div>
+                        <div className="po-cell-primary">{topic.title}</div>
+                        {topic.conflictNote ? (
+                          <div className="po-cell-sub po-tone-orange">{topic.conflictNote}</div>
                         ) : null}
                       </td>
                       <td>
                         <span className={tb.cls}>{tb.text}</span>
                       </td>
                       <td className="po-mono">
-                        {t.codeRefs} ({t.staleCode}旧) · {t.hits7d}次
+                        {t('po.focus.topicRefs', {
+                          codeRefs: topic.codeRefs,
+                          stale: topic.staleCode,
+                          hits: topic.hits7d,
+                        })}
                       </td>
                     </tr>
                   );
@@ -586,7 +612,7 @@ export function PipelineFocusList({
               ) : (
                 <tr>
                   <td colSpan={5} className="po-table-empty">
-                    {activeFilterKey ? '该项目暂无已编译 Wiki 主题资产' : '暂无已编译 Wiki 主题资产'}
+                    {activeFilterKey ? t('po.focus.wikiEmptyProject') : t('po.focus.wikiEmpty')}
                   </td>
                 </tr>
               )}

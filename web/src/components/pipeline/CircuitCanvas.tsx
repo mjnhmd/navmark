@@ -18,6 +18,7 @@ import {
   type PipelineTopicAsset,
 } from '../../pipeline/pipelineData';
 import { statusLabel } from '../../labels';
+import { useI18n, type I18nContextValue } from '../../i18n';
 import { PlanetAnchor } from '../../universe/context';
 import { hash, itemNodeId } from '../../universe/model';
 
@@ -157,10 +158,13 @@ function markerUrlFor(tone: WireTone): string {
   return `url(#po-arr-${tone})`;
 }
 
-function topicTone(topic: PipelineTopicAsset): { text: string; tone: WireTone } {
-  if (topic.verification === 'conflicted') return { text: '文档冲突', tone: 'orange' };
-  if (topic.summaryStale || topic.needsCompile) return { text: '待重算', tone: 'warn' };
-  return { text: '已验证', tone: 'ok' };
+function topicTone(
+  topic: PipelineTopicAsset,
+  t: I18nContextValue['t'],
+): { text: string; tone: WireTone } {
+  if (topic.verification === 'conflicted') return { text: t('po.badge.docConflict'), tone: 'orange' };
+  if (topic.summaryStale || topic.needsCompile) return { text: t('po.badge.needsRecompile'), tone: 'warn' };
+  return { text: t('po.badge.verified'), tone: 'ok' };
 }
 
 function formatPct(rate: number | null | undefined): string {
@@ -195,6 +199,7 @@ export function CircuitCanvas({
   const boardRef = useRef<HTMLDivElement>(null);
   const pulseLayerRef = useRef<SVGGElement>(null);
   const pulseRunIdRef = useRef(0);
+  const { t } = useI18n();
   const [wireLayout, setWireLayout] = useState<WireLayout>({ width: 0, height: 0, wires: [] });
   const [pulseHits, setPulseHits] = useState<ReadonlySet<string>>(() => new Set());
   const [facets, setFacets] = useState<WikiFacetState>({
@@ -375,7 +380,7 @@ export function CircuitCanvas({
         dashed: true,
         pts: [pTrNoise, { x: pTrNoise.x, y: noiseBusY }, { x: pNoiseIn.x, y: noiseBusY }, pNoiseIn],
         label: {
-          text: `噪声直排 · ${snapshot.archived.filteredNoiseCount}`,
+          text: t('po.wire.noiseDrain', { count: snapshot.archived.filteredNoiseCount }),
           x: (pTrNoise.x + pNoiseIn.x) / 2 + 22,
           y: noiseBusY,
         },
@@ -416,7 +421,7 @@ export function CircuitCanvas({
         returnBus: true,
         pts: [pArchTop, { x: pArchTop.x, y: pDistIn.y }, pDistIn],
         label: {
-          text: '提炼 & 反例',
+          text: t('po.wire.distill'),
           x: (pArchTop.x + pDistIn.x) / 2,
           y: pDistIn.y - 12,
         },
@@ -440,7 +445,7 @@ export function CircuitCanvas({
         returnBus: true,
         pts: [pDistOut, { x: pTrTop.x, y: pDistOut.y }, pTrTop],
         label: {
-          text: '规则注入',
+          text: t('po.wire.ruleInject'),
           x: Math.min(pDistOut.x - 32, (pDistOut.x + pTrTop.x) / 2),
           y: pDistOut.y - 12,
         },
@@ -482,7 +487,7 @@ export function CircuitCanvas({
       for (const topic of featuredTopics) {
         const tp = getPort(`topic-${topic.id}:in`);
         if (!tp) continue;
-        const meta = topicTone(topic);
+        const meta = topicTone(topic, t);
         rawWires.push({
           id: `w-wiki-t${topic.id}`,
           tone: meta.tone,
@@ -518,7 +523,7 @@ export function CircuitCanvas({
     }));
 
     setWireLayout({ width, height, wires });
-  }, [featuredTopics, snapshot.archived.filteredNoiseCount]);
+  }, [featuredTopics, snapshot.archived.filteredNoiseCount, t]);
 
   useIsomorphicLayoutEffect(() => {
     if (typeof window === 'undefined') return;
@@ -634,13 +639,15 @@ export function CircuitCanvas({
       const topRule = snapshot.evolution.tierARules[0] ?? snapshot.evolution.activeRules[0] ?? null;
       const firstTopic = featuredTopics[0] ?? null;
 
-      onPulseStateChange(true, '脉冲 [1/7] 信号总线采集 → AI 认知分诊路由');
+      onPulseStateChange(true, t('po.pulse.step1'));
       flash('src-webhook');
       await animateWire(
         'w-src-webhook',
         'accent',
         440,
-        `脉冲 [1/7] ${topEvent?.trackerKey ?? topEvent?.channelName ?? '外部信号'} → AI 认知分诊路由`,
+        t('po.pulse.step1Src', {
+          source: topEvent?.trackerKey ?? topEvent?.channelName ?? t('po.pulse.externalSignal'),
+        }),
       );
       if (cancelled) return;
 
@@ -649,7 +656,7 @@ export function CircuitCanvas({
         'w-triage-dev',
         'accent',
         420,
-        `脉冲 [2/7] 认知分诊路由 → 派发 开发中 (${topDev?.id ?? '产线主干'})`,
+        t('po.pulse.step2', { item: topDev?.id ?? t('po.pulse.mainline') }),
       );
       if (cancelled) return;
 
@@ -660,14 +667,17 @@ export function CircuitCanvas({
           'w-rack-1',
           'accent',
           460,
-          `脉冲 [3/7] Agent (${snapshot.processing.computeQuota.activeSessions}/${snapshot.processing.computeQuota.maxSessions}) + Worktree 执行修复 → 待测试`,
+          t('po.pulse.step3', {
+            active: snapshot.processing.computeQuota.activeSessions,
+            max: snapshot.processing.computeQuota.maxSessions,
+          }),
         ),
         animateWire('w-dev-pt', 'accent', 460),
       ]);
       if (cancelled) return;
 
       flash('stage-pending_test', 260);
-      await animateWire('w-pt-test', 'accent', 300, '脉冲 [4/7] 产线推进：待测试 → 测试中 → 待上线');
+      await animateWire('w-pt-test', 'accent', 300, t('po.pulse.step4'));
       if (cancelled) return;
 
       flash('stage-testing', 260);
@@ -679,7 +689,7 @@ export function CircuitCanvas({
         'w-pr-arch',
         'ok',
         400,
-        `脉冲 [5/7] 验收通过 → 已上线归档 (${snapshot.processing.counts.recentReleasedCount})`,
+        t('po.pulse.step5', { count: snapshot.processing.counts.recentReleasedCount }),
       );
       if (cancelled) return;
 
@@ -689,7 +699,7 @@ export function CircuitCanvas({
           'w-arch-orange',
           'orange',
           520,
-          '脉冲 [6/7] 触发顶部经验闭环返回总线 → 经验提炼引擎 + Wiki 增量编译',
+          t('po.pulse.step6'),
         ),
         animateWire('w-arch-wiki', 'ok', 580),
       ]);
@@ -702,7 +712,10 @@ export function CircuitCanvas({
           'w-orange-to-dev',
           'orange',
           500,
-          `脉冲 [7/7] 闭环回灌完成：${topRule ? `RULE-${topRule.id}` : '经验规则'} 注入分诊与开发${firstTopic ? `，Wiki ${firstTopic.shortKey} 同步校验` : ''}`,
+          t('po.pulse.step7', {
+            rule: topRule ? `RULE-${topRule.id}` : t('po.pulse.experienceRule'),
+            wiki: firstTopic ? t('po.pulse.step7Wiki', { topic: firstTopic.shortKey }) : '',
+          }),
         ),
         animateWire('w-orange-to-triage', 'orange', 540),
       ];
@@ -716,22 +729,19 @@ export function CircuitCanvas({
       flash('stage-developing', 360);
       if (firstTopic) flash(`topic-${firstTopic.id}`, 440);
 
-      onPulseStateChange(
-        false,
-        '闭环脉冲完成：消息信号 → 5 阶段产线 → 归档 → 经验回灌 & Wiki 沉淀',
-      );
+      onPulseStateChange(false, t('po.pulse.done'));
     };
 
     void run();
 
     return () => {
       cancelled = true;
-      for (const t of timers) window.clearTimeout(t);
+      for (const timer of timers) window.clearTimeout(timer);
       if (pulseLayerRef.current) {
         pulseLayerRef.current.innerHTML = '';
       }
     };
-  }, [pulseSerial, snapshot, featuredTopics, onPulseStateChange]);
+  }, [pulseSerial, snapshot, featuredTopics, onPulseStateChange, t]);
 
   const stationClass = (
     stationId: string,
@@ -876,10 +886,10 @@ export function CircuitCanvas({
       if (it.agentSession.status === 'running' || it.agentSession.status === 'queued') {
         badgeEl = <span className="po-badge po-badge-orange po-mono">● Agent</span>;
       } else {
-        badgeEl = <span className="po-badge po-badge-warn po-mono">{it.isBlocked ? '阻塞' : '等待'}</span>;
+        badgeEl = <span className="po-badge po-badge-warn po-mono">{it.isBlocked ? t('po.chip.blocked') : t('po.chip.waiting')}</span>;
       }
     } else if (it.isBlocked) {
-      badgeEl = <span className="po-badge po-badge-orange po-mono">阻塞</span>;
+      badgeEl = <span className="po-badge po-badge-orange po-mono">{t('po.chip.blocked')}</span>;
     } else if (it.harvestSummary?.reviewVerdict === 'pass') {
       badgeEl = <span className="po-badge po-badge-ok po-mono">PASS</span>;
     }
@@ -907,9 +917,9 @@ export function CircuitCanvas({
         <span className="po-issue-foot">
           <span>{it.projectLabel}</span>
           {it.isBlocked ? (
-            <span className="po-tone-orange">{it.blockedReason?.slice(0, 8) ?? '阻塞'}</span>
+            <span className="po-tone-orange">{it.blockedReason?.slice(0, 8) ?? t('po.chip.blocked')}</span>
           ) : it.dirtyCount > 0 ? (
-            <span className="po-mono po-tone-accent">{it.dirtyCount}改动</span>
+            <span className="po-mono po-tone-accent">{t('po.chip.dirty', { count: it.dirtyCount })}</span>
           ) : it.trackerKey ? (
             <span className="po-mono" title={it.trackerKey}>{it.trackerKey}</span>
           ) : null}
@@ -1023,10 +1033,10 @@ export function CircuitCanvas({
           <div className="po-return-bus-caption">
             <div className="po-bus-pill-banner">
               <span aria-hidden="true">↺</span>
-              <span className="po-mono">04 // 经验闭环返回总线</span>
+              <span className="po-mono">{t('po.bus.title')}</span>
             </div>
             <div className="po-return-bus-sub">
-              归档提炼 &amp; 撤销反例 → 回灌分诊/开发
+              {t('po.bus.sub')}
             </div>
           </div>
 
@@ -1050,18 +1060,18 @@ export function CircuitCanvas({
             <div className="po-station-head">
               <div className="po-station-title">
                 <span className="po-dot po-dot-orange" />
-                <span>经验提炼引擎</span>
+                <span>{t('po.distiller.title')}</span>
                 <span className="po-station-code">DISTILLER</span>
               </div>
               <div className="po-station-head-right">
                 <span className="po-badge po-badge-orange po-mono">
-                  Tier A 内联 {snapshot.evolution.tierARules.length}
+                  {t('po.tier.aInlineCount', { count: snapshot.evolution.tierARules.length })}
                 </span>
                 <span className="po-badge po-badge-accent po-mono">
-                  Tier B 索引 {snapshot.evolution.tierBRules.length}
+                  {t('po.tier.bIndexCount', { count: snapshot.evolution.tierBRules.length })}
                 </span>
                 <span className="po-badge po-badge-slate po-mono">
-                  淘汰 {snapshot.evolution.retiredRules.length}
+                  {t('po.common.retiredCount', { count: snapshot.evolution.retiredRules.length })}
                 </span>
               </div>
             </div>
@@ -1096,7 +1106,7 @@ export function CircuitCanvas({
                             onSelect({ type: 'rule', id: r.id }, true);
                           }}
                         >
-                          RULE-{r.id} [墓碑]
+                          {t('po.distiller.tombstone', { id: r.id })}
                         </button>
                       );
                     }
@@ -1128,18 +1138,18 @@ export function CircuitCanvas({
                     );
                   })
                 ) : (
-                  <span className="po-mini-chip-meta">暂无已提炼规则，归档或撤销后自动沉淀</span>
+                  <span className="po-mini-chip-meta">{t('po.distiller.empty')}</span>
                 )}
               </div>
 
               <div className="po-distiller-metrics">
                 <span>
                   30d:{' '}
-                  <strong className="po-tone-ok">分诊 {formatPct(sc?.triage.precisionRate)}</strong>
+                  <strong className="po-tone-ok">{t('po.distiller.triagePct', { pct: formatPct(sc?.triage.precisionRate) })}</strong>
                   {' · '}
-                  <strong className="po-tone-accent">首通 {formatPct(sc?.execution.firstPassRate)}</strong>
+                  <strong className="po-tone-accent">{t('po.distiller.firstPassPct', { pct: formatPct(sc?.execution.firstPassRate) })}</strong>
                   {' · '}
-                  反例{' '}
+                  {t('po.distiller.negatives')}{' '}
                   <strong className="po-tone-orange">
                     {sc?.negativeSamples.totalHitsBlocked ?? snapshot.evolution.negativeSamples.length}
                   </strong>
@@ -1168,7 +1178,7 @@ export function CircuitCanvas({
           {/* COL 1: 01 // 消息进来 Source Bus */}
           <div className="po-source-col">
             <div className="po-col-kicker">
-              <span>01 // 消息进来</span>
+              <span>{t('po.col.intake')}</span>
               <span className="po-kicker-poll">LIVE</span>
             </div>
 
@@ -1201,8 +1211,8 @@ export function CircuitCanvas({
                       <span>{src.label}</span>
                       <span className={badgeCls}>{src.count}</span>
                     </div>
-                    <div className="po-source-meta" title={latestEvt?.channelName ?? '等待新信号'}>
-                      {latestEvt?.channelName ?? '暂无最新会话'}
+                    <div className="po-source-meta" title={latestEvt?.channelName ?? t('po.source.awaitingSignal')}>
+                      {latestEvt?.channelName ?? t('po.source.noSession')}
                     </div>
                     <div
                       className={
@@ -1214,7 +1224,9 @@ export function CircuitCanvas({
                       }
                     >
                       {latestEvt?.trackerKey
-                        ?? (src.pendingCount > 0 ? `${src.pendingCount} 待分诊` : latestEvt?.title ?? '队列空闲')}
+                        ?? (src.pendingCount > 0
+                          ? t('po.source.pendingTriage', { count: src.pendingCount })
+                          : latestEvt?.title ?? t('po.source.queueIdle'))}
                     </div>
                   </div>
                 );
@@ -1247,7 +1259,7 @@ export function CircuitCanvas({
               <div className="po-station-head">
                 <div className="po-station-title">
                   <span className="po-dot po-dot-accent" />
-                  <span>AI 认知分诊</span>
+                  <span>{t('po.triage.title')}</span>
                 </div>
                 <span className="po-station-code">ROUTER</span>
               </div>
@@ -1257,22 +1269,22 @@ export function CircuitCanvas({
                   <div className="po-triage-stat-box">
                     <div className="po-triage-stat-num po-tone-orange">{snapshot.intake.counts.pending}</div>
                     <div className="po-triage-stat-lbl">
-                      <span className="po-lbl-full">待处理</span>
-                      <span className="po-lbl-short">待分</span>
+                      <span className="po-lbl-full">{t('po.triage.pendingFull')}</span>
+                      <span className="po-lbl-short">{t('po.triage.pendingShort')}</span>
                     </div>
                   </div>
                   <div className="po-triage-stat-box">
                     <div className="po-triage-stat-num po-tone-ok">{snapshot.intake.counts.processed}</div>
                     <div className="po-triage-stat-lbl">
-                      <span className="po-lbl-full">自动解</span>
-                      <span className="po-lbl-short">自解</span>
+                      <span className="po-lbl-full">{t('po.triage.autoFull')}</span>
+                      <span className="po-lbl-short">{t('po.triage.autoShort')}</span>
                     </div>
                   </div>
                   <div className="po-triage-stat-box">
                     <div className="po-triage-stat-num po-tone-slate">{snapshot.intake.counts.ignored}</div>
                     <div className="po-triage-stat-lbl">
-                      <span className="po-lbl-full">拦噪声</span>
-                      <span className="po-lbl-short">拦噪</span>
+                      <span className="po-lbl-full">{t('po.triage.noiseFull')}</span>
+                      <span className="po-lbl-short">{t('po.triage.noiseShort')}</span>
                     </div>
                   </div>
                 </div>
@@ -1286,7 +1298,7 @@ export function CircuitCanvas({
                           : ev.kind === 'requirement'
                             ? 'po-tone-accent'
                             : 'po-tone-warn';
-                      const tag = ev.dispatchedSessionId ? '执行中' : '待入队';
+                      const tag = ev.dispatchedSessionId ? t('po.triage.running') : t('po.triage.queued');
                       return (
                         <button
                           key={ev.id}
@@ -1308,7 +1320,7 @@ export function CircuitCanvas({
                       );
                     })
                   ) : (
-                    <div className="po-triage-mini-evt po-triage-empty">待处理队列已清空 ✓</div>
+                    <div className="po-triage-mini-evt po-triage-empty">{t('po.triage.queueCleared')}</div>
                   )}
                 </div>
               </div>
@@ -1319,9 +1331,9 @@ export function CircuitCanvas({
           <div className="po-center-col">
             <div className="po-stages-wrap">
               <div className="po-col-kicker">
-                <span className="po-kicker-indent">02 // 问题处理 · 5 阶段主干（阻塞为正交态）</span>
+                <span className="po-kicker-indent">{t('po.col.processing')}</span>
                 <span className="po-badge po-badge-orange po-mono">
-                  正交阻塞 {snapshot.processing.counts.blockedCount}
+                  {t('po.focus.blockedCount', { count: snapshot.processing.counts.blockedCount })}
                 </span>
               </div>
 
@@ -1393,13 +1405,13 @@ export function CircuitCanvas({
                           visible.map(renderIssueChip)
                         ) : (
                           <div className="po-stage-empty">
-                            {activeFilterKey ? '该项目空闲' : '空闲'}
+                            {activeFilterKey ? t('po.stage.projectIdle') : t('po.stage.idle')}
                           </div>
                         )}
                         {hiddenCount > 0 ? (
                           <div className="po-stage-extra-hint">
-                            <span>+{hiddenCount} 项</span>
-                            <span>全部 →</span>
+                            <span>{t('po.stage.moreCount', { count: hiddenCount })}</span>
+                            <span>{t('po.stage.viewAll')}</span>
                           </div>
                         ) : null}
                       </div>
@@ -1430,7 +1442,7 @@ export function CircuitCanvas({
               <div className="po-station-head">
                 <div className="po-station-title">
                   <span className="po-dot po-dot-accent" />
-                  <span>Agent &amp; Worktree 算力机架</span>
+                  <span>{t('po.rack.title')}</span>
                   <span className="po-station-code">RACK</span>
                 </div>
                 <div className="po-station-head-right">
@@ -1441,7 +1453,10 @@ export function CircuitCanvas({
                     WT {q.activeManagedWorktrees}/{q.maxGlobalWorktrees}
                   </span>
                   <span className="po-rack-idle-hint">
-                    {q.archivableIdleSessions} 空闲 · {q.staleDirtyWorktrees} 脏
+                    {t('po.rack.idleDirty', {
+                      idle: q.archivableIdleSessions,
+                      dirty: q.staleDirtyWorktrees,
+                    })}
                   </span>
                 </div>
               </div>
@@ -1451,7 +1466,7 @@ export function CircuitCanvas({
                   <div className="po-rack-quota-col">
                     <div className="po-seg-meter-row">
                       <div className="po-seg-meter-head">
-                        <span>会话槽位</span>
+                        <span>{t('po.rack.sessionSlots')}</span>
                         <span className="po-mono">
                           {q.activeSessions}/{q.maxSessions}
                         </span>
@@ -1497,7 +1512,7 @@ export function CircuitCanvas({
                     if (!slotItem) {
                       return (
                         <div key={`idle-${slotIdx}`} className="po-rack-slot po-rack-slot-empty">
-                          <span>槽位 #{slotIdx + 1} 待命中</span>
+                          <span>{t('po.rack.slotIdle', { index: slotIdx + 1 })}</span>
                         </div>
                       );
                     }
@@ -1538,16 +1553,21 @@ export function CircuitCanvas({
                           </span>
                         </span>
                         <span className="po-rack-slot-branch">
-                          branch: {slotItem.activeBranch ?? '主分支'}
+                          branch: {slotItem.activeBranch ?? t('po.common.mainBranch')}
                         </span>
                         <span className="po-rack-slot-foot">
                           <span className={slotItem.isBlocked ? 'po-tone-orange' : 'po-tone-ok'}>
                             {slotItem.isBlocked
-                              ? slotItem.blockedReason?.slice(0, 14) ?? '阻塞中'
-                              : `${slotItem.agentSession?.worktreePath ? 'Worktree' : '本地'} · ${slotItem.dirtyCount} 改动`}
+                              ? slotItem.blockedReason?.slice(0, 14) ?? t('po.rack.blocking')
+                              : t('po.rack.worktreeDirty', {
+                                  where: slotItem.agentSession?.worktreePath ? 'Worktree' : t('po.rack.local'),
+                                  count: slotItem.dirtyCount,
+                                })}
                           </span>
                           <span className="po-mono po-tone-accent">
-                            {slotItem.triggeredRulesCount > 0 ? `${slotItem.triggeredRulesCount} 规则` : slotItem.projectLabel}
+                            {slotItem.triggeredRulesCount > 0
+                              ? t('po.rack.rulesCount', { count: slotItem.triggeredRulesCount })
+                              : slotItem.projectLabel}
                           </span>
                         </span>
                       </button>
@@ -1562,7 +1582,7 @@ export function CircuitCanvas({
           <div className="po-sink-col">
             <div>
               <div className="po-col-kicker">
-                <span>03 // 问题归档</span>
+                <span>{t('po.col.archive')}</span>
               </div>
               <div
                 className={archiveCls}
@@ -1584,7 +1604,7 @@ export function CircuitCanvas({
                 <div className="po-station-head">
                   <span className="po-station-title">
                     <span className="po-dot po-dot-ok" />
-                    已上线归档
+                    {t('po.archive.title')}
                   </span>
                 </div>
 
@@ -1597,16 +1617,23 @@ export function CircuitCanvas({
                       )}
                     </span>
                     <span className="po-badge po-badge-ok po-mono">
-                      7日 +{snapshot.archived.recentReleasedCount7d}
+                      {t('po.archive.last7d', { count: snapshot.archived.recentReleasedCount7d })}
                     </span>
                   </div>
 
                   <div className="po-archive-pulse-mini">
                     <div>
-                      24h: 分诊{p24.autoInboxResolved} · 流转{p24.autoLifecycleMoved}
+                      {t('po.archive.pulseMini', {
+                        triaged: p24.autoInboxResolved,
+                        moved: p24.autoLifecycleMoved,
+                      })}
                     </div>
                     <div>
-                      护{p24.rulesGuardedSessions} · 自愈{p24.selfHealFixed} · 反例{p24.negativeSamplesLearned}
+                      {t('po.archive.pulseMini2', {
+                        guarded: p24.rulesGuardedSessions,
+                        healed: p24.selfHealFixed,
+                        negatives: p24.negativeSamplesLearned,
+                      })}
                     </div>
                   </div>
 
@@ -1643,7 +1670,7 @@ export function CircuitCanvas({
                           <span className="po-archive-rule-tag">
                             {latestReleased.distilledRuleIds[0]
                               ? `→ RULE-${latestReleased.distilledRuleIds[0]}`
-                              : '已归档'}
+                              : t('po.focus.archived')}
                           </span>
                           {(latestReleased.undoableStep ?? fallbackUndoStep) ? (
                             <button
@@ -1657,14 +1684,14 @@ export function CircuitCanvas({
                                 }
                               }}
                             >
-                              ↩ 0ms 撤销
+                              {t('po.btn.undo0ms')}
                             </button>
                           ) : null}
                         </div>
                       </>
                     ) : (
                       <div className="po-noise-sub">
-                        {activeFilterKey ? '该项目近期无归档' : '近期暂无归档事项'}
+                        {activeFilterKey ? t('po.archive.projectEmpty') : t('po.archive.empty')}
                       </div>
                     )}
                   </div>
@@ -1689,16 +1716,16 @@ export function CircuitCanvas({
               <div className="po-station-head">
                 <span className="po-station-title po-station-title-muted">
                   <span className="po-dot po-dot-slate" />
-                  噪声排出
+                  {t('po.noise.title')}
                 </span>
                 <span className="po-stage-count po-tone-slate">
                   {snapshot.archived.filteredNoiseCount}
                 </span>
               </div>
               <div className="po-station-body">
-                <div className="po-noise-sub">AI 自动拦截非研发消息</div>
-                <div className="po-noise-latest" title={latestNoise?.title ?? '近期无噪声拦截'}>
-                  {latestNoise ? `${latestNoise.id.slice(0, 7)} · ${latestNoise.title}` : '队列洁净'}
+                <div className="po-noise-sub">{t('po.noise.sub')}</div>
+                <div className="po-noise-latest" title={latestNoise?.title ?? t('po.noise.noneTitle')}>
+                  {latestNoise ? `${latestNoise.id.slice(0, 7)} · ${latestNoise.title}` : t('po.noise.queueClean')}
                 </div>
               </div>
             </div>
@@ -1726,7 +1753,7 @@ export function CircuitCanvas({
             <div className="po-station-head">
               <span className="po-station-title">
                 <span className="po-dot po-dot-ok" />
-                Wiki 知识编译器
+                {t('po.wiki.title')}
               </span>
               <span className="po-station-code">05</span>
             </div>
@@ -1735,25 +1762,25 @@ export function CircuitCanvas({
               <div className="po-wiki-stat-row">
                 <span className="po-wiki-compiled">
                   {topicsCompiled}/{topicsTotal}{' '}
-                  <span className="po-wiki-compiled-sub">已编译</span>
+                  <span className="po-wiki-compiled-sub">{t('po.wiki.compiled')}</span>
                 </span>
-                <span className="po-badge po-badge-ok po-mono">{topicsVerified} 已验证</span>
+                <span className="po-badge po-badge-ok po-mono">{t('po.wiki.verifiedCount', { count: topicsVerified })}</span>
               </div>
 
               <div className="po-wiki-queries">
-                7d 检索 <strong>{wm?.queries.total ?? 0}</strong>次 · p50{' '}
+                {t('po.wiki.queriesHead')} <strong>{wm?.queries.total ?? 0}</strong>{t('po.wiki.queriesMid')}{' '}
                 <strong>{wm?.queries.p50 !== null && wm?.queries.p50 !== undefined ? `${Math.round(wm.queries.p50)}ms` : '—'}</strong>
               </div>
 
               <div className="po-wiki-badges">
-                <span className="po-badge po-badge-warn po-mono">{topicsStale} 待重算</span>
-                <span className="po-badge po-badge-orange po-mono">{topicsConflicted} 冲突</span>
+                <span className="po-badge po-badge-warn po-mono">{t('po.wiki.staleCount', { count: topicsStale })}</span>
+                <span className="po-badge po-badge-orange po-mono">{t('po.wiki.conflictCount', { count: topicsConflicted })}</span>
               </div>
 
               <div className="po-wiki-foot" title={latestRun?.summary ?? undefined}>
                 {latestRun
                   ? `${formatShortTime(latestRun.finishedAt ?? latestRun.startedAt)} · ${latestRun.summary ?? latestRun.status}`
-                  : `已加载 ${snapshot.knowledge.loadedProjectKeys.length} 个项目知识`}
+                  : t('po.wiki.loadedProjects', { count: snapshot.knowledge.loadedProjectKeys.length })}
               </div>
             </div>
           </div>
@@ -1761,9 +1788,9 @@ export function CircuitCanvas({
           <div className="po-wiki-right-wrap">
             <div className="po-facet-bar">
               <span className="po-col-kicker po-col-kicker-flush">
-                05 // 知识沉淀 · DAGSTER 主题资产血缘
+                {t('po.col.wikiLineage')}
               </span>
-              <div className="po-facet-toggles" role="group" aria-label="Wiki 卡片切面字段开关">
+              <div className="po-facet-toggles" role="group" aria-label={t('po.wiki.facetTogglesAria')}>
                 <button
                   type="button"
                   className={facets.codeRefs ? 'po-facet-toggle po-facet-toggle-on' : 'po-facet-toggle'}
@@ -1794,7 +1821,7 @@ export function CircuitCanvas({
             <div className="po-topics-grid">
               {featuredTopics.length > 0 ? (
                 featuredTopics.map((topic) => {
-                  const meta = topicTone(topic);
+                  const meta = topicTone(topic, t);
                   const topAccent =
                     meta.tone === 'orange'
                       ? 'po-topic-card po-accent-top-orange'
@@ -1868,19 +1895,21 @@ export function CircuitCanvas({
                                 <span>codeRefs</span>
                                 <span className={topic.staleCode > 0 ? 'po-facet-val po-tone-warn' : 'po-facet-val'}>
                                   {topic.codeRefs}
-                                  {topic.staleCode > 0 ? ` (${topic.staleCode}旧)` : ' 有效'}
+                                  {topic.staleCode > 0
+                                    ? t('po.topic.staleRefs', { count: topic.staleCode })
+                                    : t('po.topic.validRefs')}
                                 </span>
                               </div>
                             ) : null}
                             {facets.hits7d ? (
                               <div className="po-facet-row">
                                 <span>7d hits</span>
-                                <span className="po-facet-val po-tone-accent">{topic.hits7d} 次</span>
+                                <span className="po-facet-val po-tone-accent">{t('po.topic.hits', { count: topic.hits7d })}</span>
                               </div>
                             ) : null}
                             {facets.freshness ? (
                               <div className="po-facet-row">
-                                <span>{topic.verification === 'conflicted' ? '冲突点' : '证据/鲜度'}</span>
+                                <span>{topic.verification === 'conflicted' ? t('po.topic.conflictFacet') : t('po.topic.evidenceFacet')}</span>
                                 <span
                                   className={
                                     topic.verification === 'conflicted'
@@ -1891,10 +1920,14 @@ export function CircuitCanvas({
                                   }
                                 >
                                   {topic.verification === 'conflicted'
-                                    ? '存在冲突'
+                                    ? t('po.topic.hasConflict')
                                     : topic.summaryStale
-                                      ? '待重算'
-                                      : `现${topic.counts.current}/提${topic.counts.proposal}/历${topic.counts.history}`}
+                                      ? t('po.badge.needsRecompile')
+                                      : t('po.topic.counts', {
+                                          current: topic.counts.current,
+                                          proposal: topic.counts.proposal,
+                                          history: topic.counts.history,
+                                        })}
                                 </span>
                               </div>
                             ) : null}
@@ -1906,7 +1939,7 @@ export function CircuitCanvas({
                 })
               ) : (
                 <div className="po-topics-empty">
-                  暂未编译项目 Wiki 主题，运行知识编译后将自动展示资产血缘
+                  {t('po.wiki.topicsEmpty')}
                 </div>
               )}
             </div>

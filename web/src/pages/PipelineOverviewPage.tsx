@@ -28,7 +28,7 @@ import { PlanetAnchor, SpaceContext } from '../universe/context';
 import { hash, itemNodeId, projectNodeId } from '../universe/model';
 import { CircuitCanvas } from '../components/pipeline/CircuitCanvas';
 import { PipelineDashboard } from '../components/pipeline/PipelineDashboard';
-import { useI18n } from '../i18n';
+import { useI18n, type I18nContextValue } from '../i18n';
 import { PipelineFocusList, type FocusTab } from '../components/pipeline/PipelineFocusList';
 import {
   PipelineInspector,
@@ -73,7 +73,7 @@ interface QuickTagDockState {
   totalMs: number;
 }
 
-function createEmptySnapshot(): PipelineOverviewSnapshot {
+function createEmptySnapshot(t: I18nContextValue['t']): PipelineOverviewSnapshot {
   return {
     fetchedAt: '',
     warnings: [],
@@ -81,8 +81,8 @@ function createEmptySnapshot(): PipelineOverviewSnapshot {
     intake: {
       counts: { pending: 0, processed: 0, ignored: 0, total: 0 },
       sources: [
-        { id: 'src-webhook', label: 'Webhook 信号', count: 0, pendingCount: 0, sampleTitle: null, events: [] },
-        { id: 'src-chat', label: '会话信号', count: 0, pendingCount: 0, sampleTitle: null, events: [] },
+        { id: 'src-webhook', label: t('po.source.webhookLabel'), count: 0, pendingCount: 0, sampleTitle: null, events: [] },
+        { id: 'src-chat', label: t('po.source.chatLabel'), count: 0, pendingCount: 0, sampleTitle: null, events: [] },
         { id: 'src-tracker', label: 'Issue Tracker', count: 0, pendingCount: 0, sampleTitle: null, events: [] },
       ],
       pendingEvents: [],
@@ -227,14 +227,14 @@ export function PipelineOverviewPage({
   initialSnapshot,
 }: PipelineOverviewPageProps): JSX.Element {
   const space = useContext(SpaceContext);
-  const { pick } = useI18n();
+  const { t } = useI18n();
   const graphNodeIds = useMemo(
     () => (space ? new Set(space.graph.nodes.map((n) => n.id)) : null),
     [space],
   );
 
   const [snapshot, setSnapshot] = useState<PipelineOverviewSnapshot>(
-    () => initialSnapshot ?? createEmptySnapshot(),
+    () => initialSnapshot ?? createEmptySnapshot(t),
   );
   const [loading, setLoading] = useState(!initialSnapshot);
   const [viewMode, setViewMode] = useState<OverviewSubMode>('overview');
@@ -247,9 +247,7 @@ export function PipelineOverviewPage({
   const [wireFocusActive, setWireFocusActive] = useState(false);
   const [pulseSerial, setPulseSerial] = useState(0);
   const [pulseRunning, setPulseRunning] = useState(false);
-  const [pulseText, setPulseText] = useState(
-    'CAD 总线就绪 · 点击任意站点/事项联动检视器与因果高亮',
-  );
+  const [pulseText, setPulseText] = useState(t('po.pulse.idle'));
   const [itemDetail, setItemDetail] = useState<PipelineItemDetailBundle | null>(null);
   const [itemDetailLoading, setItemDetailLoading] = useState(false);
   const [topicDetail, setTopicDetail] = useState<PipelineTopicDetailBundle | null>(null);
@@ -279,13 +277,13 @@ export function PipelineOverviewPage({
           setSelection(pickDefaultSelection(next));
         }
       } catch (err) {
-        onNotice(`产线总览加载失败：${describeError(err).text}`);
+        onNotice(t('po.notice.loadFailed', { error: describeError(err).text }));
       } finally {
         inFlightSnapshotRef.current = false;
         setLoading(false);
       }
     },
-    [onInboxCountsChanged, onNotice],
+    [onInboxCountsChanged, onNotice, t],
   );
 
   // Single refresh driver: App.tsx increments `refreshSignal` every 30s when visible.
@@ -616,7 +614,11 @@ export function PipelineOverviewPage({
       try {
         const res = await advancePipelineItemStage(item);
         onNotice(
-          `${item.id} 已推进：${statusLabel(res.previousStatus)} → ${statusLabel(res.nextStatus)}`,
+          t('po.notice.advanced', {
+            id: item.id,
+            from: statusLabel(res.previousStatus),
+            to: statusLabel(res.nextStatus),
+          }),
         );
         if (res.nextStatus === 'released') {
           setSelection({ type: 'archive', id: item.id });
@@ -628,7 +630,7 @@ export function PipelineOverviewPage({
         setBusyActionKey(null);
       }
     },
-    [loadSnapshot, onNotice],
+    [loadSnapshot, onNotice, t],
   );
 
   const handleRefreshPlainBrief = useCallback(
@@ -642,14 +644,14 @@ export function PipelineOverviewPage({
             ? { ...prev, plainBrief: res.plainBrief }
             : prev,
         );
-        onNotice(`已重新整理 ${itemId} 的一分钟看懂摘要`);
+        onNotice(t('po.notice.briefRefreshed', { id: itemId }));
       } catch (err) {
         onNotice(describeError(err).text);
       } finally {
         setBusyActionKey(null);
       }
     },
-    [onNotice],
+    [onNotice, t],
   );
 
   const handleInboxAction = useCallback(
@@ -659,19 +661,19 @@ export function PipelineOverviewPage({
       try {
         if (action === 'promote') {
           const res = await promoteInboxEventToPipeline(eventId);
-          onNotice(`已入队 ${res.item.id} → 开发中产线站台`);
+          onNotice(t('po.notice.enqueued', { id: res.item.id }));
           await loadSnapshot(true);
           setSelection({ type: 'item', id: res.item.id });
         } else if (action === 'ignore') {
           await ignoreInboxEventNoise(eventId);
-          onNotice(`已将事件 ${eventId.slice(0, 10)} 标为噪声`);
+          onNotice(t('po.notice.markedNoise', { id: eventId.slice(0, 10) }));
           await loadSnapshot(true);
         } else {
           const res = await dispatchInboxEventInRuntime(eventId);
           onNotice(
             res.item
-              ? `已派发 Agent 处理并关联 ${res.item.id}`
-              : `已派发 Agent 处理会话 (${res.session.sessionId.slice(0, 8)})`,
+              ? t('po.notice.dispatchedLinked', { id: res.item.id })
+              : t('po.notice.dispatchedSession', { sessionId: res.session.sessionId.slice(0, 8) }),
           );
           await loadSnapshot(true);
           if (res.item) setSelection({ type: 'item', id: res.item.id });
@@ -682,7 +684,7 @@ export function PipelineOverviewPage({
         setBusyActionKey(null);
       }
     },
-    [loadSnapshot, onNotice],
+    [loadSnapshot, onNotice, t],
   );
 
   const handleUndoStep = useCallback(
@@ -693,12 +695,12 @@ export function PipelineOverviewPage({
         const res = await undoPipelineAutomationStep(stepId);
         setQuickTagDock({
           sampleId: res.negativeSampleId,
-          summary: `已回滚「${label}」，已写入反例池`,
+          summary: t('po.notice.rolledBack', { label }),
           tags: res.suggestedQuickTags.length > 0 ? res.suggestedQuickTags : [...DEFAULT_QUICK_TAGS],
           remainingMs: 8000,
           totalMs: 8000,
         });
-        onNotice(`已 0ms 撤销步骤 #${stepId}`);
+        onNotice(t('po.notice.undoneStep', { stepId }));
         await loadSnapshot(true);
       } catch (err) {
         onNotice(describeError(err).text);
@@ -706,7 +708,7 @@ export function PipelineOverviewPage({
         setBusyActionKey(null);
       }
     },
-    [loadSnapshot, onNotice],
+    [loadSnapshot, onNotice, t],
   );
 
   const handleRetireRule = useCallback(
@@ -717,7 +719,7 @@ export function PipelineOverviewPage({
         const res = await retirePipelineRule(ruleId, '产线总览手动标记误导停用');
         setQuickTagDock({
           sampleId: res.negativeSampleId ?? null,
-          summary: `已停用 RULE-${ruleId}「${title.slice(0, 24)}」并写入防复活墓碑`,
+          summary: t('po.notice.ruleRetired', { ruleId, title: title.slice(0, 24) }),
           tags:
             res.suggestedQuickTags && res.suggestedQuickTags.length > 0
               ? res.suggestedQuickTags
@@ -725,7 +727,7 @@ export function PipelineOverviewPage({
           remainingMs: 8000,
           totalMs: 8000,
         });
-        onNotice(`已停用 RULE-${ruleId}`);
+        onNotice(t('po.notice.ruleRetiredShort', { ruleId }));
         await loadSnapshot(true);
       } catch (err) {
         onNotice(describeError(err).text);
@@ -733,7 +735,7 @@ export function PipelineOverviewPage({
         setBusyActionKey(null);
       }
     },
-    [loadSnapshot, onNotice],
+    [loadSnapshot, onNotice, t],
   );
 
   const handleApplyQuickTag = useCallback(
@@ -741,14 +743,14 @@ export function PipelineOverviewPage({
       if (!quickTagDock || quickTagSaving) return;
       if (quickTagDock.sampleId === null) {
         setQuickTagDock(null);
-        onNotice(`已记录反例标签「${tag}」`);
+        onNotice(t('po.notice.tagRecorded', { tag }));
         return;
       }
       setQuickTagSaving(true);
       try {
         await tagPipelineNegativeSample(quickTagDock.sampleId, tag);
         setQuickTagDock(null);
-        onNotice(`已写入反例标签「${tag}」，后续将沿经验闭环自动规避`);
+        onNotice(t('po.notice.tagWritten', { tag }));
         await loadSnapshot(true);
       } catch (err) {
         onNotice(describeError(err).text);
@@ -756,7 +758,7 @@ export function PipelineOverviewPage({
         setQuickTagSaving(false);
       }
     },
-    [quickTagDock, quickTagSaving, loadSnapshot, onNotice],
+    [quickTagDock, quickTagSaving, loadSnapshot, onNotice, t],
   );
 
   if (viewMode === 'overview') {
@@ -790,7 +792,7 @@ export function PipelineOverviewPage({
   return (
     <div className="po-root" data-testid="pipeline-overview-page">
       {/* ==================== TOP TELEMETRY BEZEL ==================== */}
-      <header className="po-bezel" aria-label="产线硬件遥测顶栏">
+      <header className="po-bezel" aria-label={t('po.bezel.aria')}>
         <div className="po-bezel-left">
           <svg className="po-grille" width="14" height="22" viewBox="0 0 14 22" aria-hidden="true">
             <circle cx="2.5" cy="3.5" r="1.15" fill="currentColor" />
@@ -811,7 +813,7 @@ export function PipelineOverviewPage({
             <button
               type="button"
               className="po-hw-housing"
-              title="点击查看 Agent & Worktree 算力机架配额"
+              title={t('po.bezel.rackTitle')}
               onClick={() => handleSelect({ type: 'rack' }, true)}
             >
               <span className="po-hw-row">
@@ -846,16 +848,16 @@ export function PipelineOverviewPage({
               </span>
             </button>
 
-            <div className="po-dual-token-rack" aria-label="物理分离双 Token 账本">
+            <div className="po-dual-token-rack" aria-label={t('po.insp.dualLedgerAria')}>
               <button
                 type="button"
                 className="po-token-housing"
-                title="navmark_brain 精确账本（独立于 Agent 执行账本）"
+                title={t('po.bezel.brainTitle')}
                 onClick={() => handleSelect({ type: 'distiller' }, true)}
               >
                 <span className="po-token-top">
                   <span className="po-token-name">BRAIN</span>
-                  <span className="po-token-tag po-token-tag-exact">精确</span>
+                  <span className="po-token-tag po-token-tag-exact">{t('po.ledger.exact')}</span>
                 </span>
                 <span className="po-token-bot">
                   <span className="po-seg-bar">
@@ -871,14 +873,14 @@ export function PipelineOverviewPage({
                 </span>
               </button>
 
-              <div className="po-ledger-neq" title="双 Token 账本物理分离，永不相加" aria-hidden="true">
+              <div className="po-ledger-neq" title={t('po.bezel.neqTitle')} aria-hidden="true">
                 ≠
               </div>
 
               <button
                 type="button"
                 className="po-token-housing po-token-agent"
-                title="agent_runtime 执行估算账本 (~)（独立于 navmark_brain）"
+                title={t('po.bezel.agentTitle')}
                 onClick={() => handleSelect({ type: 'distiller' }, true)}
               >
                 <span className="po-token-top">
@@ -886,7 +888,7 @@ export function PipelineOverviewPage({
                     AGENT {dual.agentRuntime.estimated ? '~' : ''}
                   </span>
                   <span className="po-token-tag po-token-tag-est">
-                    {dual.agentRuntime.estimated ? '估算' : '实测'}
+                    {dual.agentRuntime.estimated ? t('po.ledger.estimatedTag') : t('po.ledger.measuredTag')}
                   </span>
                 </span>
                 <span className="po-token-bot">
@@ -910,11 +912,11 @@ export function PipelineOverviewPage({
         <div className="po-bezel-actions">
           {snapshot.warnings.length > 0 ? (
             <span className="po-warn-pill" title={snapshot.warnings.join('\n')}>
-              ⚠ {snapshot.warnings.length} 项局部降级
+              {t('po.bezel.warnings', { count: snapshot.warnings.length })}
             </span>
           ) : null}
 
-          <div className="po-mode-switch" role="tablist" aria-label="产线总览视图模式">
+          <div className="po-mode-switch" role="tablist" aria-label={t('po.mode.aria')}>
             <button
               type="button"
               role="tab"
@@ -922,7 +924,7 @@ export function PipelineOverviewPage({
               className="po-mode-btn"
               onClick={() => setViewMode('overview')}
             >
-              {pick('Overview', '概览')}
+              {t('po.mode.overview')}
             </button>
             <button
               type="button"
@@ -931,7 +933,7 @@ export function PipelineOverviewPage({
               className={viewMode === 'circuit' ? 'po-mode-btn po-mode-btn-active' : 'po-mode-btn'}
               onClick={() => setViewMode('circuit')}
             >
-              拓扑电路
+              {t('po.mode.circuit')}
             </button>
             <button
               type="button"
@@ -940,7 +942,7 @@ export function PipelineOverviewPage({
               className={viewMode === 'focus' ? 'po-mode-btn po-mode-btn-active' : 'po-mode-btn'}
               onClick={() => setViewMode('focus')}
             >
-              专注清单
+              {t('po.mode.focus')}
             </button>
           </div>
 
@@ -950,17 +952,17 @@ export function PipelineOverviewPage({
             disabled={loading}
             onClick={() => void loadSnapshot(false)}
           >
-            {loading ? '同步中…' : '刷新'}
+            {loading ? t('po.btn.syncing') : t('po.btn.refresh')}
           </button>
 
           <button
             type="button"
             className={pulseRunning ? 'po-btn-pulse po-btn-pulse-running' : 'po-btn-pulse'}
-            title="触发全链路闭环脉冲（含顶部橙色经验回灌总线）"
+            title={t('po.pulse.triggerTitle')}
             onClick={handleTriggerPulse}
           >
             <span className="po-pulse-btn-dot" aria-hidden="true" />
-            <span>{pulseRunning ? '脉冲传输中…' : '触发信号脉冲'}</span>
+            <span>{pulseRunning ? t('po.btn.pulseRunning') : t('po.btn.triggerPulse')}</span>
           </button>
         </div>
       </header>
@@ -969,7 +971,7 @@ export function PipelineOverviewPage({
       <div
         className="po-project-strip"
         role="region"
-        aria-label="本机项目星球栏"
+        aria-label={t('po.strip.aria')}
         data-testid="pipeline-project-strip"
         onWheel={(e) => {
           const el = e.currentTarget;
@@ -990,7 +992,7 @@ export function PipelineOverviewPage({
             onClick={handleResetProjectFilter}
           >
             <span className="po-proj-all-glyph" aria-hidden="true">✦</span>
-            <span>全部项目</span>
+            <span>{t('po.strip.allProjects')}</span>
             <span className="po-proj-all-count po-mono">{stripProjects.length}</span>
           </button>
 
@@ -1020,7 +1022,7 @@ export function PipelineOverviewPage({
                   type="button"
                   className="po-proj-chip-main"
                   aria-pressed={isActive}
-                  title={`${entry.label}（${pk}）· 单击筛选高亮，双击进入项目详情`}
+                  title={t('po.strip.chipTitle', { label: entry.label, key: pk })}
                   onClick={() => handleToggleProjectFilter(pk)}
                   onDoubleClick={() => handleOpenProject(pk)}
                 >
@@ -1036,16 +1038,16 @@ export function PipelineOverviewPage({
                   {entry.blockedCount > 0 ? (
                     <span
                       className="po-proj-blocked-dot"
-                      title={`${entry.blockedCount} 项阻塞`}
-                      aria-label={`${entry.blockedCount} 项阻塞`}
+                      title={t('po.strip.blockedTitle', { count: entry.blockedCount })}
+                      aria-label={t('po.strip.blockedTitle', { count: entry.blockedCount })}
                     />
                   ) : null}
                 </button>
                 <button
                   type="button"
                   className="po-proj-open-btn"
-                  title={`打开项目详情：${entry.label}`}
-                  aria-label={`进入项目 ${entry.label} 详情`}
+                  title={t('po.strip.openTitle', { label: entry.label })}
+                  aria-label={t('po.strip.openAria', { label: entry.label })}
                   onClick={() => handleOpenProject(pk)}
                 >
                   ↗
@@ -1055,35 +1057,35 @@ export function PipelineOverviewPage({
           })}
 
           {stripProjects.length === 0 ? (
-            <span className="po-proj-strip-empty">暂无本机项目星球</span>
+            <span className="po-proj-strip-empty">{t('po.strip.empty')}</span>
           ) : null}
         </div>
       </div>
 
       {/* ==================== MAIN SPLIT: LEFT CIRCUIT/FOCUS + RIGHT INSPECTOR ==================== */}
       <div className="po-workspace">
-        <section className="po-canvas-shell" aria-label="五支柱产线画布">
+        <section className="po-canvas-shell" aria-label={t('po.canvas.aria')}>
           <div className="po-subbar">
             <div className="po-legend-group">
               <span className="po-legend-item">
                 <span className="po-legend-line po-legend-accent" />
-                主产线信号
+                {t('po.legend.mainSignal')}
               </span>
               <span className="po-legend-item">
                 <span className="po-legend-line po-legend-dashed" />
-                Agent 算力
+                {t('po.legend.agentCompute')}
               </span>
               <span className="po-legend-item">
                 <span className="po-legend-line po-legend-orange" />
-                经验闭环返回总线
+                {t('po.legend.returnBus')}
               </span>
               <span className="po-legend-item">
                 <span className="po-legend-line po-legend-ok" />
-                归档 / Wiki
+                {t('po.legend.archiveWiki')}
               </span>
               <span className="po-legend-item">
                 <span className="po-legend-line po-legend-warn" />
-                过期 / 待确认
+                {t('po.legend.stalePending')}
               </span>
             </div>
 
@@ -1093,7 +1095,7 @@ export function PipelineOverviewPage({
                 aria-hidden="true"
               />
               <span className="po-pulse-text">
-                {loading && !snapshot.fetchedAt ? '正在聚合五大产线支柱真实数据…' : pulseText}
+                {loading && !snapshot.fetchedAt ? t('po.pulse.aggregating') : pulseText}
               </span>
             </div>
           </div>
@@ -1168,7 +1170,7 @@ export function PipelineOverviewPage({
         >
           <div className="po-quick-tag-head">
             <div className="po-quick-tag-msg-wrap">
-              <span className="po-badge po-badge-solid-orange po-mono">0ms 已生效</span>
+              <span className="po-badge po-badge-solid-orange po-mono">{t('po.dock.applied')}</span>
               <span className="po-quick-tag-msg">{quickTagDock.summary}</span>
             </div>
             <button
@@ -1176,11 +1178,11 @@ export function PipelineOverviewPage({
               className="po-btn-key po-btn-sm"
               onClick={() => setQuickTagDock(null)}
             >
-              跳过 (Esc)
+              {t('po.dock.skip')}
             </button>
           </div>
           <div className="po-quick-tag-hint">
-            可选补充反例原因标签（将沿顶部橙色闭环总线校准后续分诊与流转，不点也已生效）：
+            {t('po.dock.hint')}
           </div>
           <div className="po-quick-tag-pills">
             {quickTagDock.tags.map((tag) => (
