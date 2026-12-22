@@ -192,7 +192,7 @@ export function PipelineInspector({
   onUndoStep,
   onRetireRule,
 }: PipelineInspectorProps) {
-  const { resolveText, t } = useI18n();
+  const { resolveText, t, locale } = useI18n();
   const [itemTab, setItemTab] = useState<ItemInspectTab>('combined');
   const [inboxFilter, setInboxFilter] = useState<InboxStatusFilter>('all');
   const [activeCiteIdx, setActiveCiteIdx] = useState<number | null>(null);
@@ -226,6 +226,7 @@ export function PipelineInspector({
     itemDetail,
     snapshot.evolution.recentSteps,
     snapshot.intake.recentEvents,
+    locale,
   ]);
 
   /* ---------------- 1. ITEM INSPECTOR ---------------- */

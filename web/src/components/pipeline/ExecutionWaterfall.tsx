@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useI18n, type I18nContextValue } from '../../i18n';
 import type {
   ExecutionWaterfallModel,
   WaterfallSpan,
@@ -13,7 +14,10 @@ export interface ExecutionWaterfallProps {
   onJumpRule?: (ruleId: number) => void;
 }
 
-function statusDisplayLabel(status: WaterfallSpanStatus): string {
+function statusDisplayLabel(
+  status: WaterfallSpanStatus,
+  t: I18nContextValue['t'],
+): string {
   switch (status) {
     case 'done':
       return 'DONE';
@@ -22,9 +26,9 @@ function statusDisplayLabel(status: WaterfallSpanStatus): string {
     case 'isolated':
       return 'ISOLATED';
     case 'running':
-      return '运行中';
+      return t('po.wf.status.running');
     case 'waiting':
-      return '等待中';
+      return t('po.wf.status.waiting');
     case 'pass':
       return 'PASS';
     case 'blocked':
@@ -91,6 +95,7 @@ export function ExecutionWaterfall({
   blocked = false,
   onJumpRule,
 }: ExecutionWaterfallProps) {
+  const { t } = useI18n();
   const [selectedIdx, setSelectedIdx] = useState<number>(model.defaultSelectedIndex);
 
   useEffect(() => {
@@ -116,13 +121,13 @@ export function ExecutionWaterfall({
   return (
     <section
       className="po-insp-card po-insp-card-flush"
-      aria-label="执行瀑布流"
+      aria-label={t('po.wf.title')}
       data-testid="execution-waterfall"
     >
       <div className="po-insp-card-head po-wf-head">
         <span className="po-insp-card-head-left po-wf-head-title">
           <span className={ledClass} aria-hidden="true" />
-          <span>执行瀑布流</span>
+          <span>{t('po.wf.title')}</span>
         </span>
         <span className="po-insp-card-sub po-wf-head-sub" title={fullHeaderMeta}>
           {compactThreadLabel}
@@ -139,7 +144,7 @@ export function ExecutionWaterfall({
         <span className="po-wf-ruler-right">LATENCY</span>
       </div>
 
-      <div className="po-wf-rows" role="listbox" aria-label={`${itemId} 执行阶段列表`}>
+      <div className="po-wf-rows" role="listbox" aria-label={t('po.wf.stepsAria', { id: itemId })}>
         {model.spans.map((span, idx) => {
           const isSelected = idx === safeIdx;
           const leftPct = Math.min(94, Math.max(0, span.startPct));
@@ -181,7 +186,7 @@ export function ExecutionWaterfall({
               </span>
               <span className="po-wf-status">
                 <span className="po-wf-dur">{span.durationLabel}</span>
-                <span className={stateClass}>{statusDisplayLabel(span.status)}</span>
+                <span className={stateClass}>{statusDisplayLabel(span.status, t)}</span>
               </span>
             </button>
           );
@@ -204,7 +209,7 @@ export function ExecutionWaterfall({
               className="po-btn-key po-btn-sm po-btn-accent po-mono"
               onClick={() => onJumpRule(firstRuleId)}
             >
-              查看 RULE-{firstRuleId}
+              {t('po.wf.viewRule', { ruleId: firstRuleId })}
             </button>
           ) : metaSummary ? (
             <span className="po-wf-readout-meta">{metaSummary}</span>

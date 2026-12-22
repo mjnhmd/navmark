@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useI18n } from '../i18n';
 import { useTheme, type ThemeMode } from '../theme';
 import { firstNeighbors, hash, type Point, type SpaceGraph, type SpaceNode } from './model';
 import { anchoredPlanetSize } from './planetSize';
@@ -555,6 +556,7 @@ export function UniverseScene({
   const root = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
+  const { t } = useI18n();
   const { theme } = useTheme();
   const bitmaps = usePlanetBitmaps();
   const [reducedMotion, setReducedMotion] = useState(
@@ -2146,7 +2148,7 @@ export function UniverseScene({
       ref={root}
       className={`universe-scene${universe ? ' universe-scene-live' : ''}`}
       hidden={!visible}
-      aria-label="三维项目关系图"
+      aria-label={t('universe.aria')}
       tabIndex={universe ? 0 : -1}
       onContextMenu={(e) => {
         if (universeRef.current) e.preventDefault();

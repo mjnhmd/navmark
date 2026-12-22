@@ -1,7 +1,7 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { describeError, type InboxCounts, type ProjectSummary } from '../api';
 import {
-  DEFAULT_QUICK_TAGS,
+  defaultQuickTags,
   PIPELINE_ACTIVE_STAGES,
   advancePipelineItemStage,
   buildEntityLineage,
@@ -227,7 +227,7 @@ export function PipelineOverviewPage({
   initialSnapshot,
 }: PipelineOverviewPageProps): JSX.Element {
   const space = useContext(SpaceContext);
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const graphNodeIds = useMemo(
     () => (space ? new Set(space.graph.nodes.map((n) => n.id)) : null),
     [space],
@@ -247,7 +247,10 @@ export function PipelineOverviewPage({
   const [wireFocusActive, setWireFocusActive] = useState(false);
   const [pulseSerial, setPulseSerial] = useState(0);
   const [pulseRunning, setPulseRunning] = useState(false);
-  const [pulseText, setPulseText] = useState(t('po.pulse.idle'));
+  // Idle / done text is resolved through `t` at render so a locale switch is not baked into state.
+  // Only the in-flight step text (regenerated on every pulse run) is stored verbatim.
+  const [pulseText, setPulseText] = useState<string | null>(null);
+  const [pulseDone, setPulseDone] = useState(false);
   const [itemDetail, setItemDetail] = useState<PipelineItemDetailBundle | null>(null);
   const [itemDetailLoading, setItemDetailLoading] = useState(false);
   const [topicDetail, setTopicDetail] = useState<PipelineTopicDetailBundle | null>(null);
@@ -373,7 +376,7 @@ export function PipelineOverviewPage({
 
   const lineage = useMemo(
     () => buildEntityLineage(snapshot, selection),
-    [snapshot, selection],
+    [snapshot, selection, locale],
   );
 
   const highlightProjectKey = hoveredProjectKey ?? selectedProjectKey;
@@ -597,7 +600,8 @@ export function PipelineOverviewPage({
 
   const handlePulseStateChange = useCallback((running: boolean, text: string) => {
     setPulseRunning(running);
-    setPulseText(text);
+    setPulseText(running ? text : null);
+    setPulseDone(!running && text.length > 0);
   }, []);
 
   const handleTriggerPulse = useCallback(() => {
@@ -696,7 +700,7 @@ export function PipelineOverviewPage({
         setQuickTagDock({
           sampleId: res.negativeSampleId,
           summary: t('po.notice.rolledBack', { label }),
-          tags: res.suggestedQuickTags.length > 0 ? res.suggestedQuickTags : [...DEFAULT_QUICK_TAGS],
+          tags: res.suggestedQuickTags.length > 0 ? res.suggestedQuickTags : defaultQuickTags(),
           remainingMs: 8000,
           totalMs: 8000,
         });
@@ -716,14 +720,14 @@ export function PipelineOverviewPage({
       const key = `retire:${ruleId}`;
       setBusyActionKey(key);
       try {
-        const res = await retirePipelineRule(ruleId, '产线总览手动标记误导停用');
+        const res = await retirePipelineRule(ruleId, t('po.retireReason.manual'));
         setQuickTagDock({
           sampleId: res.negativeSampleId ?? null,
           summary: t('po.notice.ruleRetired', { ruleId, title: title.slice(0, 24) }),
           tags:
             res.suggestedQuickTags && res.suggestedQuickTags.length > 0
               ? res.suggestedQuickTags
-              : [...DEFAULT_QUICK_TAGS],
+              : defaultQuickTags(),
           remainingMs: 8000,
           totalMs: 8000,
         });
@@ -1095,7 +1099,9 @@ export function PipelineOverviewPage({
                 aria-hidden="true"
               />
               <span className="po-pulse-text">
-                {loading && !snapshot.fetchedAt ? t('po.pulse.aggregating') : pulseText}
+                {loading && !snapshot.fetchedAt
+                  ? t('po.pulse.aggregating')
+                  : (pulseText ?? (pulseDone ? t('po.pulse.done') : t('po.pulse.idle')))}
               </span>
             </div>
           </div>

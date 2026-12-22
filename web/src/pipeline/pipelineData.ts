@@ -77,7 +77,7 @@ import {
   type WorktreeMode,
 } from '../api';
 import { formatTime, projectLabel as formatProjectSummaryLabel, shortProjectKey } from '../format';
-import { getCurrentLocale } from '../i18n';
+import { getCurrentLocale, tGlobal } from '../i18n';
 import { isBlocked, statusLabel } from '../labels';
 
 /* ============================================================================
@@ -100,12 +100,15 @@ export const PIPELINE_STAGE_ORDER: readonly ItemStatus[] = [
   'released',
 ];
 
-export const DEFAULT_QUICK_TAGS: readonly string[] = [
-  '代码尚未合并/发版',
-  '非Bug/纯咨询',
-  '项目路由错了',
-  '规则太泛/空话',
-];
+/** Fallback counter-example tags, used only when the server returns none. */
+export function defaultQuickTags(): string[] {
+  return [
+    tGlobal('po.quickTag.notMerged'),
+    tGlobal('po.quickTag.notBug'),
+    tGlobal('po.quickTag.wrongProject'),
+    tGlobal('po.quickTag.vagueRule'),
+  ];
+}
 
 export function getNextPipelineStage(status: ItemStatus): ItemStatus | null {
   const idx = PIPELINE_STAGE_ORDER.indexOf(status);
@@ -625,7 +628,7 @@ function buildProjectLabelLookup(projects: readonly ProjectSummary[]): {
 
   return {
     labelOf(projectKey: string | null | undefined): string {
-      if (!projectKey) return '未关联项目';
+      if (!projectKey) return tGlobal('po.project.unlinked');
       const hit = byExact.get(projectKey);
       if (hit) return formatProjectSummaryLabel(hit);
       return shortProjectKey(projectKey);
@@ -1392,11 +1395,11 @@ export async function loadPipelineItemDetail(
 
   const workbench = wbRes.status === 'fulfilled' ? wbRes.value : null;
   if (wbRes.status === 'rejected') {
-    warnings.push(`工作台执行详情加载失败：${describeError(wbRes.reason).text}`);
+    warnings.push(tGlobal('po.warn.workbenchLoad', { error: describeError(wbRes.reason).text }));
   }
   const itemDetail = detailRes.status === 'fulfilled' ? detailRes.value : null;
   if (detailRes.status === 'rejected') {
-    warnings.push(`事项完整档案加载失败：${describeError(detailRes.reason).text}`);
+    warnings.push(tGlobal('po.warn.itemDetailLoad', { error: describeError(detailRes.reason).text }));
   }
 
   return {
@@ -1473,6 +1476,23 @@ function safeDiffMs(startIso: string | null | undefined, endIso: string | null |
   return e - s;
 }
 
+function humanOutcomeLabel(outcome: string): string {
+  switch (outcome) {
+    case 'pending':
+      return tGlobal('po.outcome.pending');
+    case 'accepted':
+      return tGlobal('po.outcome.accepted');
+    case 'reworked':
+      return tGlobal('po.outcome.reworked');
+    case 'rolled_back':
+      return tGlobal('po.outcome.rolled_back');
+    case 'abandoned':
+      return tGlobal('po.outcome.abandoned');
+    default:
+      return outcome;
+  }
+}
+
 function clipText(raw: string | null | undefined, max = 180): string {
   if (!raw) return '';
   const cleaned = raw.replace(/\s+/g, ' ').trim();
@@ -1487,15 +1507,15 @@ function reviewVerdictMapping(verdict: ReviewVerdict | null | undefined): {
 } {
   switch (verdict) {
     case 'pass':
-      return { status: 'pass', tone: 'ok', sublabel: 'PASS', label: '三方对抗审查 · 通过' };
+      return { status: 'pass', tone: 'ok', sublabel: 'PASS', label: tGlobal('po.wf.verdict.pass') };
     case 'conditional':
-      return { status: 'conditional', tone: 'warn', sublabel: 'CONDITIONAL', label: '三方对抗审查 · 有条件通过' };
+      return { status: 'conditional', tone: 'warn', sublabel: 'CONDITIONAL', label: tGlobal('po.wf.verdict.conditional') };
     case 'block':
-      return { status: 'blocked', tone: 'orange', sublabel: 'BLOCK', label: '三方对抗审查 · 阻塞打回' };
+      return { status: 'blocked', tone: 'orange', sublabel: 'BLOCK', label: tGlobal('po.wf.verdict.block') };
     case 'skipped_fallback':
-      return { status: 'done', tone: 'slate', sublabel: 'FALLBACK', label: '自查收口（跳过子审查）' };
+      return { status: 'done', tone: 'slate', sublabel: 'FALLBACK', label: tGlobal('po.wf.verdict.fallback') };
     default:
-      return { status: 'waiting', tone: 'slate', sublabel: 'UNREVIEWED', label: '三方对抗审查 · 待结论' };
+      return { status: 'waiting', tone: 'slate', sublabel: 'UNREVIEWED', label: tGlobal('po.wf.verdict.unreviewed') };
   }
 }
 
@@ -1545,17 +1565,22 @@ export function buildExecutionWaterfall(
   if (linkedEvent) {
     const stepDurMs = intakeStep?.durationMs ?? null;
     drafts.push({
-      label: '外部信号抓取与分诊',
+      label: tGlobal('po.wf.intake.external'),
       sublabel: linkedEvent.trackerKey ?? linkedEvent.id.slice(0, 10),
       status: 'done',
       tone: 'ok',
       durationLabel:
-        stepDurMs !== null ? formatDurationMs(stepDurMs) : `${linkedEvent.messageCount} 条消息`,
+        stepDurMs !== null
+          ? formatDurationMs(stepDurMs)
+          : tGlobal('po.common.countMessages', { count: linkedEvent.messageCount }),
       note: [
-        `来源：${linkedEvent.channelName || '未知频道'}（${linkedEvent.sender || '未知发起人'}）`,
+        tGlobal('po.wf.intake.source', {
+          channel: linkedEvent.channelName || tGlobal('po.wf.intake.unknownChannel'),
+          sender: linkedEvent.sender || tGlobal('po.wf.intake.unknownSender'),
+        }),
         linkedEvent.summary ? clipText(linkedEvent.summary, 140) : clipText(linkedEvent.title, 120),
         intakeStep && intakeStep.totalTokens > 0
-          ? `分诊消耗 ${formatCompactTokens(intakeStep.totalTokens)} tok`
+          ? tGlobal('po.wf.intake.triageTokens', { tokens: formatCompactTokens(intakeStep.totalTokens) })
           : null,
       ]
         .filter(Boolean)
@@ -1580,7 +1605,7 @@ export function buildExecutionWaterfall(
           ? formatDurationMs(intakeStep.durationMs)
           : formatRelativeTime(intakeStep.createdAt),
       note: intakeStep.reason
-        ? `${intakeStep.title}：${clipText(intakeStep.reason, 160)}`
+        ? tGlobal('po.wf.intake.stepReason', { title: intakeStep.title, reason: clipText(intakeStep.reason, 160) })
         : intakeStep.title,
       meta: {
         kind: 'intake',
@@ -1594,12 +1619,14 @@ export function buildExecutionWaterfall(
   } else {
     const createdAt = itemDetail?.createdAt ?? item.updatedAt;
     drafts.push({
-      label: item.trackerKey ? `工单登记 · ${item.trackerKey}` : '看板事项登记',
+      label: item.trackerKey
+        ? tGlobal('po.wf.intake.tracker', { key: item.trackerKey })
+        : tGlobal('po.wf.intake.board'),
       sublabel: item.trackerKey ?? item.id,
       status: 'done',
       tone: 'slate',
       durationLabel: formatRelativeTime(createdAt),
-      note: `${item.projectLabel} · ${statusLabel(item.status)}${item.trackerKey ? ` · 关联工单 ${item.trackerKey}` : ''}`,
+      note: `${item.projectLabel} · ${statusLabel(item.status)}${item.trackerKey ? tGlobal('po.wf.intake.linkedTicket', { key: item.trackerKey }) : ''}`,
       meta: {
         kind: 'intake',
         timestamp: createdAt,
@@ -1617,20 +1644,22 @@ export function buildExecutionWaterfall(
     const ruleIds = triggeredRules.map((r) => r.ruleId);
     const titles = triggeredRules
       .slice(0, 3)
-      .map((r) => `RULE-${r.ruleId}${r.ruleTitle ? `「${clipText(r.ruleTitle, 24)}」` : ''}`)
-      .join('、');
+      .map((r) =>
+        `RULE-${r.ruleId}${r.ruleTitle ? tGlobal('po.wf.rules.titleQuote', { title: clipText(r.ruleTitle, 24) }) : ''}`,
+      )
+      .join(tGlobal('po.wf.join.enum'));
     const helped = triggeredRules.filter((r) => r.verdict === 'helped').length;
     const hurt = triggeredRules.filter((r) => r.verdict === 'hurt').length;
     drafts.push({
-      label: `窄触发挂载 ${triggeredRules.length} 条规则`,
+      label: tGlobal('po.wf.rules.narrowMount', { count: triggeredRules.length }),
       sublabel:
         inlineCount > 0
           ? `INLINE ×${inlineCount}`
           : `INDEX ×${onDemandCount}`,
       status: inlineCount > 0 ? 'inline' : 'done',
       tone: hurt > 0 ? 'warn' : 'accent',
-      durationLabel: `${triggeredRules.length} 条规则`,
-      note: `${titles}${helped > 0 || hurt > 0 ? `（实测 helped ${helped} / hurt ${hurt}）` : '（待收口因果归因）'}`,
+      durationLabel: tGlobal('po.wf.rules.count', { count: triggeredRules.length }),
+      note: `${titles}${helped > 0 || hurt > 0 ? tGlobal('po.wf.rules.measured', { helped, hurt }) : tGlobal('po.wf.rules.awaitingAttribution')}`,
       meta: {
         kind: 'rules',
         timestamp: triggeredRules[0]?.createdAt ?? null,
@@ -1641,12 +1670,12 @@ export function buildExecutionWaterfall(
     });
   } else if (item.triggeredRulesCount > 0) {
     drafts.push({
-      label: `挂载 ${item.triggeredRulesCount} 条项目避坑规则`,
+      label: tGlobal('po.wf.rules.projectMount', { count: item.triggeredRulesCount }),
       sublabel: `RULES ×${item.triggeredRulesCount}`,
       status: 'inline',
       tone: 'accent',
-      durationLabel: `${item.triggeredRulesCount} 条规则`,
-      note: `本次执行命中 ${item.triggeredRulesCount} 条窄情境避坑规则（按项目隔离挂载）。`,
+      durationLabel: tGlobal('po.wf.rules.count', { count: item.triggeredRulesCount }),
+      note: tGlobal('po.wf.rules.projectMountNote', { count: item.triggeredRulesCount }),
       meta: {
         kind: 'rules',
         timestamp: briefSession?.updatedAt ?? item.updatedAt,
@@ -1656,12 +1685,12 @@ export function buildExecutionWaterfall(
     });
   } else if (hasAnyExecution) {
     drafts.push({
-      label: '规则窄触发检索 · 0 命中',
+      label: tGlobal('po.wf.rules.zeroHit'),
       sublabel: 'ZERO BLOAT',
       status: 'idle',
       tone: 'slate',
-      durationLabel: '0 命中',
-      note: '当前任务未命中窄情境 cue 规则，零常驻内联膨胀（按需索引保留在 rules/INDEX.md）。',
+      durationLabel: tGlobal('po.wf.rules.zeroHitShort'),
+      note: tGlobal('po.wf.rules.zeroHitNote'),
       meta: {
         kind: 'rules',
         timestamp: activeSession?.createdAt ?? briefSession?.updatedAt ?? null,
@@ -1677,12 +1706,18 @@ export function buildExecutionWaterfall(
   const worktreePath = activeSession?.worktreePath ?? briefSession?.worktreePath ?? null;
   if (worktreePath) {
     drafts.push({
-      label: '受控 Worktree 隔离环境',
+      label: tGlobal('po.wf.worktree.isolated'),
       sublabel: branch ? clipText(branch, 22) : 'WORKTREE',
       status: 'isolated',
       tone: item.dirtyCount > 0 ? 'warn' : 'slate',
-      durationLabel: item.dirtyCount > 0 ? `${item.dirtyCount} 脏改` : 'ISOLATED',
-      note: `隔离工作树：${worktreePath}${branch ? ` · 分支 ${branch}` : ''}${item.dirtyCount > 0 ? ` · 当前 ${item.dirtyCount} 个未提交改动` : ' · 基线干净'}`,
+      durationLabel: item.dirtyCount > 0 ? tGlobal('po.wf.worktree.dirty', { count: item.dirtyCount }) : 'ISOLATED',
+      note: [
+        tGlobal('po.wf.worktree.note', { path: worktreePath }),
+        branch ? tGlobal('po.wf.worktree.noteBranch', { branch }) : '',
+        item.dirtyCount > 0
+          ? tGlobal('po.wf.worktree.noteDirty', { count: item.dirtyCount })
+          : tGlobal('po.wf.worktree.noteClean'),
+      ].join(''),
       meta: {
         kind: 'worktree',
         branch,
@@ -1692,12 +1727,19 @@ export function buildExecutionWaterfall(
     });
   } else if (branch || item.dirtyCount > 0) {
     drafts.push({
-      label: branch ? `工作分支 · ${clipText(branch, 22)}` : '本地检出工作区',
+      label: branch
+        ? tGlobal('po.wf.branch.active', { branch: clipText(branch, 22) })
+        : tGlobal('po.wf.branch.localCheckout'),
       sublabel: item.dirtyCount > 0 ? `DIRTY ${item.dirtyCount}` : 'CLEAN',
       status: item.dirtyCount > 0 ? 'waiting' : 'isolated',
       tone: item.dirtyCount > 0 ? 'warn' : 'slate',
-      durationLabel: item.dirtyCount > 0 ? `${item.dirtyCount} 未提交` : 'CLEAN',
-      note: `${branch ? `分支 ${branch}` : '主仓检出'}${item.dirtyCount > 0 ? ` · 探测到 ${item.dirtyCount} 个未提交改动` : ' · 工作区干净'}`,
+      durationLabel: item.dirtyCount > 0 ? tGlobal('po.wf.branch.uncommitted', { count: item.dirtyCount }) : 'CLEAN',
+      note: [
+        branch ? tGlobal('po.wf.branch.note', { branch }) : tGlobal('po.wf.branch.mainCheckout'),
+        item.dirtyCount > 0
+          ? tGlobal('po.wf.branch.noteDirty', { count: item.dirtyCount })
+          : tGlobal('po.wf.branch.noteClean'),
+      ].join(''),
       meta: {
         kind: 'worktree',
         branch,
@@ -1707,12 +1749,12 @@ export function buildExecutionWaterfall(
     });
   } else {
     drafts.push({
-      label: '工作分支 / Worktree 待绑定',
+      label: tGlobal('po.wf.branch.unbound'),
       sublabel: 'UNBOUND',
       status: 'idle',
       tone: 'slate',
-      durationLabel: '未绑定',
-      note: '尚未关联本地分支或托管 Worktree。',
+      durationLabel: tGlobal('po.wf.branch.unboundShort'),
+      note: tGlobal('po.wf.branch.unboundNote'),
       meta: { kind: 'worktree', branch: null },
       realDurationMs: null,
       weight: 8,
@@ -1757,23 +1799,28 @@ export function buildExecutionWaterfall(
       item.changedFileCount;
 
     drafts.push({
-      label: `Agent 主会话${effectiveModel ? ` · ${clipText(effectiveModel, 18)}` : ''}`,
+      label: effectiveModel
+        ? tGlobal('po.wf.runtime.mainWithModel', { model: clipText(effectiveModel, 18) })
+        : tGlobal('po.wf.runtime.main'),
       sublabel: effectiveModel ? clipText(effectiveModel, 18) : effectiveSessionId?.slice(0, 8) ?? 'AGENT',
       status: runtimeStatus,
       tone: runtimeTone,
       durationLabel:
         runtimeStatus === 'running'
           ? runtimeDurMs !== null
-            ? `已运行 ${formatDurationMs(runtimeDurMs)}`
-            : '运行中'
+            ? tGlobal('po.wf.runtime.elapsed', { duration: formatDurationMs(runtimeDurMs) })
+            : tGlobal('po.wf.runtime.running')
           : runtimeStatus === 'waiting'
-            ? '等待输入'
+            ? tGlobal('po.wf.runtime.waitingInput')
             : runtimeDurMs !== null
               ? formatDurationMs(runtimeDurMs)
               : formatRelativeTime(activeSession?.externalUpdatedAt ?? briefSession?.updatedAt),
       note:
         snippet ||
-        `会话 ${(effectiveSessionId ?? '').slice(0, 8)} 状态 ${effectiveSessionStatus || 'idle'}${changedCnt > 0 ? ` · 改动 ${changedCnt} 文件` : ''}`,
+        `${tGlobal('po.wf.runtime.note', {
+          sessionId: (effectiveSessionId ?? '').slice(0, 8),
+          status: effectiveSessionStatus || 'idle',
+        })}${changedCnt > 0 ? tGlobal('po.wf.runtime.noteChanged', { count: changedCnt }) : ''}`,
       meta: {
         kind: 'runtime',
         timestamp: activeSession?.externalUpdatedAt ?? briefSession?.updatedAt ?? null,
@@ -1786,12 +1833,12 @@ export function buildExecutionWaterfall(
     });
   } else {
     drafts.push({
-      label: 'Agent 执行会话 · 尚未派单',
+      label: tGlobal('po.wf.runtime.notDispatched'),
       sublabel: 'IDLE',
       status: 'idle',
       tone: 'slate',
-      durationLabel: '未启动',
-      note: '该事项当前无关联的 Agent 主会话，可在工作台或收件箱一键启动隔离会话。',
+      durationLabel: tGlobal('po.wf.runtime.notStarted'),
+      note: tGlobal('po.wf.runtime.notDispatchedNote'),
       meta: { kind: 'runtime', sessionId: null },
       realDurationMs: null,
       weight: 22,
@@ -1812,10 +1859,12 @@ export function buildExecutionWaterfall(
       ? clipText(harvest.forensicBrief.hypothesis, 160)
       : forensicSession?.lastAssistantMessage
         ? clipText(forensicSession.lastAssistantMessage, 160)
-        : '已完成子会话取证并生成简报。';
+        : tGlobal('po.wf.forensic.briefDone');
 
     drafts.push({
-      label: `子会话取证${forensicSession?.model ? ` · ${clipText(forensicSession.model, 16)}` : ''}`,
+      label: forensicSession?.model
+        ? tGlobal('po.wf.forensic.labelWithModel', { model: clipText(forensicSession.model, 16) })
+        : tGlobal('po.wf.forensic.label'),
       sublabel: forensicSession?.model ? clipText(forensicSession.model, 16) : 'FORENSIC',
       isChild: true,
       parentKind: 'runtime',
@@ -1825,10 +1874,10 @@ export function buildExecutionWaterfall(
         fDurMs !== null
           ? formatDurationMs(fDurMs)
           : suspectCount > 0
-            ? `${suspectCount} 疑点文件`
+            ? tGlobal('po.wf.forensic.suspectFiles', { count: suspectCount })
             : fRunning
-              ? '取证中'
-              : '已完成',
+              ? tGlobal('po.wf.forensic.running')
+              : tGlobal('po.wf.forensic.done'),
       note: briefNote,
       meta: {
         kind: 'forensic',
@@ -1850,13 +1899,13 @@ export function buildExecutionWaterfall(
       const cmdPreview = harvest.commandsRan
         .slice(0, 3)
         .map((c) => `${c.cmd}${c.passed === true ? ' ✓' : c.passed === false ? ' ✗' : ''}`)
-        .join('；');
+        .join(tGlobal('po.wf.join.semicolon'));
       drafts.push({
-        label: `实测验证命令 (${passedCount}/${harvest.commandsRan.length})`,
+        label: tGlobal('po.wf.verify.commands', { passed: passedCount, total: harvest.commandsRan.length }),
         sublabel: failedCount > 0 ? `${failedCount} FAILED` : passedCount === harvest.commandsRan.length ? 'CMD PASS' : 'RAN',
         status: failedCount > 0 ? 'blocked' : passedCount === harvest.commandsRan.length ? 'pass' : 'done',
         tone: failedCount > 0 ? 'orange' : passedCount === harvest.commandsRan.length ? 'ok' : 'accent',
-        durationLabel: `${harvest.commandsRan.length} 条命令`,
+        durationLabel: tGlobal('po.wf.verify.commandsCount', { count: harvest.commandsRan.length }),
         note: cmdPreview,
         meta: {
           kind: 'verification',
@@ -1873,7 +1922,7 @@ export function buildExecutionWaterfall(
         !harvest.reviewVerdict &&
         (reviewSession?.status === 'running' || reviewSession?.status === 'queued');
       const mapped = reviewRunning
-        ? { status: 'running' as const, tone: 'orange' as const, sublabel: 'REVIEWING', label: '三方对抗审查 · 进行中' }
+        ? { status: 'running' as const, tone: 'orange' as const, sublabel: 'REVIEWING', label: tGlobal('po.wf.verdict.reviewing') }
         : reviewVerdictMapping(harvest.reviewVerdict);
       const mustFixOpen = harvest.reviewFindings.filter(
         (f) => f.severity === 'must_fix' && !f.fixedInRework,
@@ -1894,16 +1943,18 @@ export function buildExecutionWaterfall(
             ? formatDurationMs(reviewDurMs)
             : harvest.commitShas.length > 0
               ? `${harvest.commitShas.length} commit`
-              : `${harvest.finalChangedFiles.length} 文件`,
+              : tGlobal('po.wf.count.files', { count: harvest.finalChangedFiles.length }),
         note: [
-          `改动 ${harvest.finalChangedFiles.length} 文件`,
-          `${harvest.commitShas.length} 次本地提交`,
+          tGlobal('po.wf.review.changed', { count: harvest.finalChangedFiles.length }),
+          tGlobal('po.wf.review.commits', { count: harvest.commitShas.length }),
           harvest.reviewFindings.length > 0
-            ? `审查意见 ${harvest.reviewFindings.length} 条（未闭环 must_fix ${mustFixOpen}）`
+            ? tGlobal('po.wf.review.findings', { count: harvest.reviewFindings.length, open: mustFixOpen })
             : null,
-          harvest.reworkCommitsCount > 0 ? `返工提交 ${harvest.reworkCommitsCount} 次` : null,
-          `人工结果：${harvest.humanOutcome}`,
-          staleness?.whyStale ? `⚠ 过期提示：${staleness.whyStale}` : null,
+          harvest.reworkCommitsCount > 0
+            ? tGlobal('po.wf.review.rework', { count: harvest.reworkCommitsCount })
+            : null,
+          tGlobal('po.wf.review.humanOutcome', { outcome: humanOutcomeLabel(harvest.humanOutcome) }),
+          staleness?.whyStale ? tGlobal('po.wf.review.stale', { reason: staleness.whyStale }) : null,
         ]
           .filter(Boolean)
           .join(' · '),
@@ -1920,7 +1971,7 @@ export function buildExecutionWaterfall(
       });
     } else {
       drafts.push({
-        label: '会话产物收割（未见三方审查结论）',
+        label: tGlobal('po.wf.harvest.noVerdict'),
         sublabel:
           harvest.commitShas.length > 0
             ? `${harvest.commitShas.length} COMMIT`
@@ -1929,12 +1980,15 @@ export function buildExecutionWaterfall(
         tone: staleness?.status === 'stale' ? 'warn' : 'slate',
         durationLabel:
           harvest.commitShas.length > 0
-            ? `${harvest.commitShas.length} 提交 / ${harvest.finalChangedFiles.length} 文件`
-            : `${harvest.finalChangedFiles.length} 文件`,
+            ? tGlobal('po.wf.harvest.commitsFiles', {
+                commits: harvest.commitShas.length,
+                files: harvest.finalChangedFiles.length,
+              })
+            : tGlobal('po.wf.count.files', { count: harvest.finalChangedFiles.length }),
         note: [
-          harvest.distilledDigest ? clipText(harvest.distilledDigest, 120) : '已采集会话收割记录，尚无三方对抗审查 verdict。',
-          `人工结果：${harvest.humanOutcome}`,
-          staleness?.whyStale ? `⚠ ${staleness.whyStale}` : null,
+          harvest.distilledDigest ? clipText(harvest.distilledDigest, 120) : tGlobal('po.wf.harvest.noVerdictNote'),
+          tGlobal('po.wf.review.humanOutcome', { outcome: humanOutcomeLabel(harvest.humanOutcome) }),
+          staleness?.whyStale ? tGlobal('po.wf.harvest.stale', { reason: staleness.whyStale }) : null,
         ]
           .filter(Boolean)
           .join(' · '),
@@ -1956,21 +2010,24 @@ export function buildExecutionWaterfall(
       label:
         harvestSummary.reviewVerdict !== null
           ? mapped.label
-          : '会话收割摘要（待审查结论）',
+          : tGlobal('po.wf.harvest.summaryPending'),
       sublabel: mapped.sublabel,
       status: mapped.status,
       tone: mapped.tone,
       durationLabel:
         harvestSummary.commitShasCount > 0
           ? `${harvestSummary.commitShasCount} commit`
-          : `${harvestSummary.changedFileCount} 文件`,
+          : tGlobal('po.wf.count.files', { count: harvestSummary.changedFileCount }),
       note: [
-        `改动 ${harvestSummary.changedFileCount} 文件 · ${harvestSummary.commitShasCount} 次提交`,
+        tGlobal('po.wf.harvest.summaryChanged', {
+          files: harvestSummary.changedFileCount,
+          commits: harvestSummary.commitShasCount,
+        }),
         harvestSummary.mustFixOpenCount > 0
-          ? `未闭环 must_fix ${harvestSummary.mustFixOpenCount} 项`
+          ? tGlobal('po.wf.harvest.mustFixOpen', { count: harvestSummary.mustFixOpenCount })
           : null,
-        `人工结果：${harvestSummary.humanOutcome}`,
-        harvestSummary.whyStale ? `⚠ ${harvestSummary.whyStale}` : null,
+        tGlobal('po.wf.review.humanOutcome', { outcome: humanOutcomeLabel(harvestSummary.humanOutcome) }),
+        harvestSummary.whyStale ? tGlobal('po.wf.harvest.stale', { reason: harvestSummary.whyStale }) : null,
       ]
         .filter(Boolean)
         .join(' · '),
@@ -1988,15 +2045,15 @@ export function buildExecutionWaterfall(
     const passed = verificationChecks.filter((v) => v.result === 'passed').length;
     const failed = verificationChecks.filter((v) => v.result === 'failed').length;
     drafts.push({
-      label: `验证清单 (${passed}/${verificationChecks.length})`,
+      label: tGlobal('po.wf.verify.checklist', { passed, total: verificationChecks.length }),
       sublabel: failed > 0 ? `${failed} FAILED` : passed === verificationChecks.length ? 'VERIFIED' : 'PARTIAL',
       status: failed > 0 ? 'blocked' : passed === verificationChecks.length ? 'pass' : 'waiting',
       tone: failed > 0 ? 'orange' : passed === verificationChecks.length ? 'ok' : 'warn',
-      durationLabel: `${passed}/${verificationChecks.length} 通过`,
+      durationLabel: tGlobal('po.wf.verify.passed', { passed, total: verificationChecks.length }),
       note: verificationChecks
         .slice(0, 3)
         .map((v) => `${v.checkName}(${v.result})`)
-        .join('、'),
+        .join(tGlobal('po.wf.join.enum')),
       meta: {
         kind: 'verification',
         timestamp: verificationChecks[0]?.updatedAt ?? null,
@@ -2006,12 +2063,12 @@ export function buildExecutionWaterfall(
     });
   } else {
     drafts.push({
-      label: '产物收割与三方审查 · 待执行',
+      label: tGlobal('po.wf.harvest.pending'),
       sublabel: 'PENDING',
       status: 'idle',
       tone: 'slate',
-      durationLabel: '暂无记录',
-      note: '尚无 SessionHarvest 实测命令、代码改动收割或三方对抗审查记录（绝不伪造通过结论）。',
+      durationLabel: tGlobal('po.wf.harvest.noRecord'),
+      note: tGlobal('po.wf.harvest.pendingNote'),
       meta: {
         kind: 'harvest',
         verdict: null,
@@ -2027,13 +2084,13 @@ export function buildExecutionWaterfall(
   // 7) 正交阻塞门控（只要 item.blockedReason 非空就必须独立显式呈现）
   if (item.blockedReason) {
     drafts.push({
-      label: '正交阻塞门控',
+      label: tGlobal('po.wf.blocked.label'),
       sublabel: 'BLOCKED',
       status: 'blocked',
       tone: 'warn',
-      durationLabel: '阻塞中',
+      durationLabel: tGlobal('po.wf.blocked.duration'),
       note: item.nextStep
-        ? `${item.blockedReason}（下一步：${item.nextStep}）`
+        ? tGlobal('po.wf.blocked.note', { reason: item.blockedReason, next: item.nextStep })
         : item.blockedReason,
       meta: {
         kind: 'blocked',
@@ -2111,7 +2168,13 @@ export function buildExecutionWaterfall(
     ? [0, 0.25, 0.5, 0.75, 1].map((ratio) =>
         ratio === 0 ? '0s' : formatDurationMs(totalMeasuredMs * ratio),
       )
-    : ['入队', '规则', '工作区', '执行', '收口'];
+    : [
+        tGlobal('po.wf.axis.intake'),
+        tGlobal('po.wf.axis.rules'),
+        tGlobal('po.wf.axis.workspace'),
+        tGlobal('po.wf.axis.execute'),
+        tGlobal('po.wf.axis.close'),
+      ];
 
   const pickDefaultIndex = (): number => {
     const blockedIdx = spans.findIndex((s) => s.status === 'blocked');
@@ -2135,7 +2198,7 @@ export function buildExecutionWaterfall(
 
   const threadLabel = effectiveSessionId
     ? `agent/${effectiveSessionId.slice(0, 8)}${effectiveModel ? ` · ${effectiveModel}` : ''}`
-    : `${item.id} · 未绑定 Agent 会话`;
+    : tGlobal('po.wf.thread.unbound', { id: item.id });
 
   const statusBadge = item.blockedReason
     ? 'BLOCKED'
@@ -2261,7 +2324,7 @@ export function buildEntityLineage(
         wireIds.add(`w-${bucket}`);
         if (chips.length < 6) {
           chips.push({
-            label: `收件箱 ${ev.trackerKey ?? ev.id.slice(0, 8)}`,
+            label: tGlobal('po.lineage.inbox', { key: ev.trackerKey ?? ev.id.slice(0, 8) }),
             sublabel: ev.channelName,
             selection: { type: 'inbox-event', id: ev.id },
             tone: 'accent',
@@ -2368,7 +2431,7 @@ export function buildEntityLineage(
           if (archivedHit) {
             stationIds.add('archive');
             chips.push({
-              label: `${archivedHit.id} (已上线)`,
+              label: tGlobal('po.lineage.released', { id: archivedHit.id }),
               sublabel: archivedHit.title.slice(0, 20),
               selection: { type: 'archive', id: archivedHit.id },
               tone: 'ok',
@@ -2481,7 +2544,7 @@ export function buildEntityLineage(
         } else if (allArchivedItems.some((it) => it.id === itemId)) {
           stationIds.add('archive');
           chips.push({
-            label: `${itemId} (已上线)`,
+            label: tGlobal('po.lineage.released', { id: itemId }),
             selection: { type: 'archive', id: itemId },
             tone: 'ok',
           });
@@ -2635,7 +2698,7 @@ export async function advancePipelineItemStage(
 ): Promise<AdvanceItemStageResult> {
   const nextStatus = getNextPipelineStage(target.status);
   if (!nextStatus) {
-    throw new Error(`事项 ${target.id} 已处于终态「${statusLabel(target.status)}」，无法继续推进`);
+    throw new Error(tGlobal('po.error.terminalStage', { id: target.id, status: statusLabel(target.status) }));
   }
   let expectVersion = target.version;
   if (expectVersion === null || expectVersion === undefined) {
@@ -2667,7 +2730,7 @@ export async function undoPipelineAutomationStep(
   const tags =
     res.suggestedQuickTags && res.suggestedQuickTags.length > 0
       ? res.suggestedQuickTags
-      : [...DEFAULT_QUICK_TAGS];
+      : defaultQuickTags();
   return {
     ...res,
     negativeSampleId: res.negativeSampleId ?? null,
