@@ -21,8 +21,11 @@ import { nowIso } from '../../domain/ids.js';
 import { readInstallation } from '../../domain/installation.js';
 import {
   getSessionEvalDetail,
+  isEvalReviewLocalizationInFlight,
   listEvalSessionSummaries,
   listLatestSessionEvals,
+  localizeSessionEvalReviews,
+  needsEvalReviewLocalization,
   runSessionEvaluation,
   submitFindingFeedback,
 } from '../../domain/sessionEval.js';
@@ -366,11 +369,56 @@ export function createSessionRoutes(db: Db): Hono {
     const harvest = getSessionHarvest(db, id);
     const stagedCandidate =
       !evalDetail && harvest?.metadata?.evalCandidate ? harvest.metadata.evalCandidate : null;
+
+    const reqLocaleRaw = c.req.query('locale');
+    const install = readInstallation().config;
+    const effectiveLocale: LocaleCode =
+      reqLocaleRaw === 'zh-CN' || reqLocaleRaw === 'en'
+        ? reqLocaleRaw
+        : (install?.locale ?? 'en');
+
+    let localizing = isEvalReviewLocalizationInFlight(id);
+    if (
+      evalDetail &&
+      !localizing &&
+      install?.ai?.mode === 'openai-compatible' &&
+      install.ai.baseUrl &&
+      needsEvalReviewLocalization(evalDetail, effectiveLocale)
+    ) {
+      localizing = true;
+      void localizeSessionEvalReviews(db, id, { locale: effectiveLocale }).catch(() => {
+        // non-blocking background translation
+      });
+    }
+
     return c.json({
       status: evalDetail ? 'evaluated' : stagedCandidate ? 'staged' : 'none',
       evalDetail,
       stagedCandidate,
       canMarkOutcome: Boolean(harvest),
+      ...(localizing ? { localizing: true } : {}),
+    });
+  });
+
+  api.post('/sessions/:id/eval/localize', async (c) => {
+    if (!isOwnMachineRequest(c)) return localOnly(c);
+    const id = decodeURIComponent(c.req.param('id'));
+    const body = await readBody(c).catch(() => ({} as Body));
+    const locale: LocaleCode =
+      body.locale === 'zh-CN' || body.locale === 'en'
+        ? body.locale
+        : (readInstallation().config?.locale ?? 'zh-CN');
+    const res = await localizeSessionEvalReviews(db, id, {
+      locale,
+      force: body.force === true,
+    });
+    if (!res.detail) {
+      throw new NotFoundError(`Session eval not found: ${id}`);
+    }
+    return c.json({
+      localized: res.localized,
+      evalDetail: res.detail,
+      canMarkOutcome: Boolean(getSessionHarvest(db, id)),
     });
   });
 

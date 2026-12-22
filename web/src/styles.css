@@ -8431,7 +8431,7 @@ html, body { font-size: var(--font-body); }
 }
 .eval-findings-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px 12px;
@@ -8439,8 +8439,41 @@ html, body { font-size: var(--font-body); }
 .eval-findings-head h4 {
   margin: 0;
 }
+.eval-findings-head-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.eval-localizing-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  border: 1px solid var(--accent-bd);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
 .eval-findings-hint {
   font-size: 11.5px;
+}
+.eval-finding-compact {
+  padding: 11px 13px;
+}
+.eval-finding-inline-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.4;
+}
+.eval-finding-meta-right {
+  margin-left: auto;
+  font-size: 11.5px;
+}
+.eval-finding-consequence {
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
 }
 .eval-finding-foot {
   display: flex;
@@ -8451,6 +8484,33 @@ html, body { font-size: var(--font-body); }
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--border-subtle);
+}
+.eval-tech-details {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.eval-finding-tech-panel {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+.eval-finding-tech-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.eval-finding-tech-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
 }
 .eval-finding-loc-row {
   display: flex;

@@ -2803,10 +2803,31 @@ export interface SessionEvalResponse {
   evalDetail: SessionEvalDetail | null;
   stagedCandidate: EvalCandidateSnapshot | null;
   canMarkOutcome?: boolean;
+  localizing?: boolean;
 }
 
-export function getSessionEvalApi(sessionId: string): Promise<SessionEvalResponse> {
-  return request(`/api/sessions/${encodeURIComponent(sessionId)}/eval`);
+export function getSessionEvalApi(
+  sessionId: string,
+  opts: { locale?: LocaleCode } = {},
+): Promise<SessionEvalResponse> {
+  return request(
+    `/api/sessions/${encodeURIComponent(sessionId)}/eval${query(opts)}`,
+  );
+}
+
+export function localizeSessionEvalApi(
+  sessionId: string,
+  opts: { locale?: LocaleCode; force?: boolean } = {},
+): Promise<{
+  localized: boolean;
+  evalDetail: SessionEvalDetail;
+  canMarkOutcome?: boolean;
+}> {
+  return request(`/api/sessions/${encodeURIComponent(sessionId)}/eval/localize`, {
+    method: 'POST',
+    body: opts,
+    timeoutMs: 90_000,
+  });
 }
 
 export function runSessionEvalApi(

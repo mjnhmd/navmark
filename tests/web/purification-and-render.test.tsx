@@ -973,7 +973,8 @@ describe('web/ Workbench 2.0 purification, schema-driven components & bilingual 
     expect(cardHtml).toContain('1.5★');
     expect(cardHtml).toContain('eval-score-strip');
     expect(cardHtml).toContain('缺少原始任务说明和本地验证记录');
-    expect(cardHtml).toContain('点「瞎挑刺」会自动恢复被误扣的星级');
+    expect(cardHtml).toContain('点「瞎挑刺」自动恢复被扣星级');
+    expect(cardHtml).toContain('查看触发条件与代码位置');
     expect(cardHtml).not.toContain('eval-dim-grid-4');
     expect(cardHtml).not.toContain('>点击查看评委理由<');
     expect(cardHtml).not.toContain('重新盲审');

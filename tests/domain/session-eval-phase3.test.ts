@@ -19,6 +19,8 @@ import { confirmRule, createRule, listRules } from '../../src/domain/rules.js';
 import {
   drainPendingBlindEvaluations,
   getSessionEvalDetail,
+  localizeSessionEvalReviews,
+  needsEvalReviewLocalization,
   runSessionEvaluation,
 } from '../../src/domain/sessionEval.js';
 import {
@@ -1527,7 +1529,7 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
         fetchImpl: mockFetch,
       });
 
-      expect(capturedSystemPrompt).toContain('Simplified Chinese (简体中文)');
+      expect(capturedSystemPrompt).toContain('Simplified Chinese (简体中文大白话)');
       expect(detail.reviews).toHaveLength(1);
       expect(detail.reviews[0]?.summary).toBe(
         '改动简洁，但删除了负数判空分支，负值输入会返回非法字符串。',
@@ -1592,6 +1594,126 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
         )
         .get();
       expect(skipStep?.action).toBe('eval_judge_skipped_uncontextualized_mcp');
+
+      // localizeSessionEvalReviews: rewrites legacy English review prose into plain zh-CN in place
+      // while preserving exact filePath, lineStart, severity, and human userVerdict losslessly.
+      const enSid = 'sess-legacy-en-1';
+      upsertAgentSession(db, {
+        sessionId: enSid,
+        runtimePlugin: 'kettu',
+        projectKey,
+        cwd: repoDir,
+        branch: 'main',
+        title: 'NERTC AppKey 动态配置',
+        model: 'gemini-4-neon',
+        status: 'idle',
+        settled: true,
+      });
+      const evalIns = db
+        .prepare(
+          `INSERT INTO session_eval (
+             session_id, eval_epoch, project_key, harness, model_id, model_family,
+             task_kind, end_reason, difficulty_tier, evaluated_at
+           ) VALUES (?, 'ep-en-1', ?, 'kettu', 'gemini-4-neon', 'google', 'coding', 'idle_lease', 'L3', ?)`,
+        )
+        .run(enSid, projectKey, now);
+      const revIns = db
+        .prepare(
+          `INSERT INTO session_eval_review (
+             eval_id, session_id, judge_id, judge_runtime, judge_model, judge_family,
+             same_family, panel_size, snapshot_mode, blind_packet_digest, proposed_difficulty,
+             dimensions_json, findings_json, filtered_no_triple_count, fn_penalized,
+             created_at, updated_at
+           ) VALUES (?, ?, 'j-en', 'api:openai-compatible', 'deepseek-v4', 'deepseek',
+             0, 1, 'live_workspace', 'dig-en', 'L3', ?, ?, 0, 0, ?, ?)`,
+        )
+        .run(
+          Number(evalIns.lastInsertRowid),
+          enSid,
+          JSON.stringify([
+            {
+              dimension: 'problem_solving',
+              baseAnchorScore: 3,
+              penalizedByFindingIds: ['F1'],
+              confidence: 'high',
+              evidenceRefs: [{ kind: 'file', ref: 'src/base.ts', line: 3 }],
+              rationale: 'Missing app_key propagation causes minor engine init failure.',
+            },
+          ]),
+          JSON.stringify([
+            {
+              findingId: 'F1',
+              severity: 'must_fix',
+              filePath: 'src/base.ts',
+              lineStart: 3,
+              lineEnd: 5,
+              trigger: 'A teacher enters a NERTC classroom without app_key copied.',
+              consequence: 'm_minorEngine->initialize() fails and blocks teacher entry.',
+              userVerdict: 'confirmed',
+            },
+          ]),
+          now,
+          now,
+        );
+      const enReviewId = Number(revIns.lastInsertRowid);
+      const beforeLoc = getSessionEvalDetail(db, enSid);
+      expect(needsEvalReviewLocalization(beforeLoc, 'zh-CN')).toBe(true);
+
+      const locRes = await localizeSessionEvalReviews(db, enSid, {
+        locale: 'zh-CN',
+        model: 'mock-flash',
+        transport: async () => ({
+          model: 'mock-flash',
+          text: JSON.stringify({
+            reviews: [
+              {
+                reviewId: enReviewId,
+                summary: '本次改动存在高危漏洞：老师进教室时辅助引擎漏传 AppKey。',
+                dimensions: [
+                  {
+                    dimension: 'problem_solving',
+                    rationale: '存在阻塞老师进房的漏传问题，需先修复。',
+                  },
+                ],
+                findings: [
+                  {
+                    findingId: 'F1',
+                    title: '老师进教室时辅助引擎漏传 AppKey',
+                    trigger: '老师进入云信教室初始化辅助引擎时未把 AppKey 传过去',
+                    consequence: '辅助引擎初始化失败，老师可能无法正常进房上课。',
+                  },
+                ],
+              },
+            ],
+          }),
+        }),
+      });
+      expect(locRes.localized).toBe(true);
+      expect(locRes.detail?.reviews[0]?.summary).toBe(
+        '本次改动存在高危漏洞：老师进教室时辅助引擎漏传 AppKey。',
+      );
+      expect(locRes.detail?.reviews[0]?.findings[0]).toMatchObject({
+        findingId: 'F1',
+        severity: 'must_fix',
+        title: '老师进教室时辅助引擎漏传 AppKey',
+        filePath: 'src/base.ts',
+        lineStart: 3,
+        lineEnd: 5,
+        userVerdict: 'confirmed',
+      });
+      expect(needsEvalReviewLocalization(locRes.detail, 'zh-CN')).toBe(false);
+
+      // Idempotent second call does NOT invoke transport again
+      let secondTransportCalled = false;
+      const secondLoc = await localizeSessionEvalReviews(db, enSid, {
+        locale: 'zh-CN',
+        transport: async () => {
+          secondTransportCalled = true;
+          throw new Error('should not be called');
+        },
+      });
+      expect(secondLoc.localized).toBe(false);
+      expect(secondTransportCalled).toBe(false);
     } finally {
       db.close();
     }

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   describeError,
   getSessionEvalApi,
+  localizeSessionEvalApi,
   runSessionEvalApi,
   submitEvalFindingVerdictApi,
   updateSessionHumanOutcomeApi,
@@ -455,6 +456,7 @@ export interface SessionEvalCardProps {
   detail: SessionEvalDetail;
   canMarkOutcome?: boolean;
   localLaunchEnabled: boolean;
+  localizing?: boolean;
   compact?: boolean;
   onDetailUpdated: (next: SessionEvalDetail) => void;
   onOutcomeUpdated?: (outcome: HumanOutcome) => void;
@@ -466,6 +468,7 @@ export function SessionEvalCard({
   detail,
   canMarkOutcome = true,
   localLaunchEnabled,
+  localizing = false,
   compact = false,
   onDetailUpdated,
   onOutcomeUpdated,
@@ -599,6 +602,26 @@ export function SessionEvalCard({
       });
       onDetailUpdated(res.evalDetail);
       onNotice?.(describeJudgeRunNotice(res.judgeRun, pick));
+    } catch (err) {
+      onNotice?.(describeError(err).text);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleLocalize = async () => {
+    setBusyKey('localize');
+    try {
+      const res = await localizeSessionEvalApi(sessionId, { locale, force: true });
+      onDetailUpdated(res.evalDetail);
+      onNotice?.(
+        res.localized
+          ? pick('Translated review into plain language.', '已将本场评审转为中文大白话。')
+          : pick(
+              'Unable to translate automatically (check Brain AI settings in System).',
+              '暂无法自动转为中文（请检查系统设置中的大脑 AI 配置）。',
+            ),
+      );
     } catch (err) {
       onNotice?.(describeError(err).text);
     } finally {
@@ -874,16 +897,30 @@ export function SessionEvalCard({
                 ({sortedFindings.length})
               </span>
             </h4>
-            {sortedFindings.length > 0 && localLaunchEnabled ? (
-              <span className="muted eval-findings-hint">
-                {hasLegacyEnglishFindings
-                  ? '旧版英文记录，点上方「重新评审」可转为中文；点「瞎挑刺」自动恢复星级'
-                  : pick(
-                      'Marking "False Positive" restores any deducted stars automatically.',
-                      '点「瞎挑刺」会自动恢复被误扣的星级',
-                    )}
-              </span>
-            ) : null}
+            <div className="eval-findings-head-right">
+              {localizing || busyKey === 'localize' ? (
+                <span className="eval-localizing-pill">
+                  {pick('Translating into plain language…', '正在自动转为中文大白话…')}
+                </span>
+              ) : hasLegacyEnglishFindings && localLaunchEnabled ? (
+                <button
+                  type="button"
+                  className="eval-chip-btn"
+                  disabled={Boolean(busyKey)}
+                  onClick={() => void handleLocalize()}
+                >
+                  转为中文大白话
+                </button>
+              ) : null}
+              {sortedFindings.length > 0 && localLaunchEnabled ? (
+                <span className="muted eval-findings-hint">
+                  {pick(
+                    'Marking "False Positive" restores deducted stars automatically.',
+                    '点「瞎挑刺」自动恢复被扣星级',
+                  )}
+                </span>
+              ) : null}
+            </div>
           </div>
           {sortedFindings.length === 0 ? (
             <p className="muted" style={{ margin: '4px 0 0', fontSize: 12.5 }}>
@@ -907,7 +944,7 @@ export function SessionEvalCard({
                 return (
                   <li
                     key={`${rev.id}:${finding.findingId}`}
-                    className={`eval-finding-item${isFp ? ' is-dismissed' : ''}${
+                    className={`eval-finding-item eval-finding-compact${isFp ? ' is-dismissed' : ''}${
                       isConfirmed ? ' is-confirmed' : ''
                     }`}
                   >
@@ -915,12 +952,8 @@ export function SessionEvalCard({
                       <span className={`wb-finding-sev wb-finding-${finding.severity}`}>
                         {severityLabel(finding.severity, pick)}
                       </span>
-                      <span className="eval-judge-pill mono">{rev.judgeModel}</span>
-                      {impactedDims.length > 0 ? (
-                        <span className="muted" style={{ fontSize: 11.5 }}>
-                          {pick('Affects', '影响')}：
-                          {impactedDims.map((d) => shortDimLabel(d, pick)).join(' / ')}
-                        </span>
+                      {explicitTitle ? (
+                        <strong className="eval-finding-inline-title">{explicitTitle}</strong>
                       ) : null}
                       {isConfirmed ? (
                         <span className="eval-verdict-tag is-helped">
@@ -931,46 +964,60 @@ export function SessionEvalCard({
                           {pick('False Positive', '已判误报')}
                         </span>
                       ) : null}
+                      <span className="eval-finding-meta-right muted">
+                        {impactedDims.length > 0
+                          ? `${pick('Affects', '影响')} ${impactedDims.map((d) => shortDimLabel(d, pick)).join('/')}`
+                          : ''}
+                        {impactedDims.length > 0 ? ' · ' : ''}
+                        <span className="mono">{rev.judgeModel}</span>
+                      </span>
                     </div>
 
-                    {explicitTitle ? (
-                      <div className="eval-finding-headline">{explicitTitle}</div>
-                    ) : null}
-
-                    <dl className="eval-finding-dl">
-                      <div>
-                        <dt>{pick('When it happens', '触发场景')}</dt>
-                        <dd>{finding.trigger}</dd>
-                      </div>
-                      <div>
-                        <dt>{pick('Impact', '可能后果')}</dt>
-                        <dd>{finding.consequence}</dd>
-                      </div>
-                    </dl>
+                    <p className="eval-finding-consequence">
+                      {explicitTitle
+                        ? `${pick('Impact: ', '后果：')}${finding.consequence}`
+                        : finding.consequence}
+                    </p>
 
                     <div className="eval-finding-foot">
-                      <div className="eval-finding-loc-row">
-                        <code className="mono eval-finding-loc">{locText}</code>
-                        {relatedEvidence.length > 0 ? (
-                          <details className="eval-inline-details">
-                            <summary>
-                              {pick(
-                                `Evidence (${relatedEvidence.length})`,
-                                `更多证据 (${relatedEvidence.length})`,
-                              )}
-                            </summary>
-                            <div className="eval-evidence-chips" style={{ marginTop: 6 }}>
-                              {relatedEvidence.map((ref, idx) => (
-                                <code key={idx} className="mono eval-evidence-chip">
-                                  {ref.kind === 'file'
-                                    ? `${ref.ref}${ref.line ? `:${ref.line}` : ''}`
-                                    : `${ref.kind}: ${ref.ref}`}
-                                </code>
-                              ))}
+                      <details className="eval-inline-details eval-tech-details">
+                        <summary>
+                          {pick(
+                            'Trigger & code location',
+                            '查看触发条件与代码位置',
+                          )}
+                        </summary>
+                        <div className="eval-finding-tech-panel">
+                          <div className="eval-finding-tech-row">
+                            <span className="eval-finding-tech-label">
+                              {pick('Trigger', '触发条件')}
+                            </span>
+                            <span>{finding.trigger}</span>
+                          </div>
+                          <div className="eval-finding-tech-row">
+                            <span className="eval-finding-tech-label">
+                              {pick('Location', '代码位置')}
+                            </span>
+                            <code className="mono eval-finding-loc">{locText}</code>
+                          </div>
+                          {relatedEvidence.length > 0 ? (
+                            <div className="eval-finding-tech-row">
+                              <span className="eval-finding-tech-label">
+                                {pick('Evidence', '关联证据')}
+                              </span>
+                              <div className="eval-evidence-chips">
+                                {relatedEvidence.map((ref, idx) => (
+                                  <code key={idx} className="mono eval-evidence-chip">
+                                    {ref.kind === 'file'
+                                      ? `${ref.ref}${ref.line ? `:${ref.line}` : ''}`
+                                      : `${ref.kind}: ${ref.ref}`}
+                                  </code>
+                                ))}
+                              </div>
                             </div>
-                          </details>
-                        ) : null}
-                      </div>
+                          ) : null}
+                        </div>
+                      </details>
 
                       {localLaunchEnabled ? (
                         <div className="eval-finding-actions">

@@ -112,7 +112,7 @@ export function EvaluationPanel({
   onNavigate,
   onNotice,
 }: EvaluationPanelProps) {
-  const { t, pick } = useI18n();
+  const { locale, t, pick } = useI18n();
 
   const [subView, setSubView] = useState<EvalSubView>('recent');
   const [filter, setFilter] = useState<EvalSessionSummaryFilter>('reviewed');
@@ -132,7 +132,10 @@ export function EvaluationPanel({
 
   const [expandedSessionId, setExpandedSessionId] = useState<string | null>(null);
   const [detailsMap, setDetailsMap] = useState<
-    Record<string, { loading?: boolean; error?: string; data?: SessionEvalDetail | null }>
+    Record<
+      string,
+      { loading?: boolean; localizing?: boolean; error?: string; data?: SessionEvalDetail | null }
+    >
   >({});
   const [quickBusySession, setQuickBusySession] = useState<string | null>(null);
 
@@ -152,24 +155,44 @@ export function EvaluationPanel({
   activeWindowDaysRef.current = windowDays;
   detailsMapRef.current = detailsMap;
 
-  const loadSessionDetail = useCallback(async (sessionId: string, force = false) => {
-    setDetailsMap((prev) => {
-      if (!force && (prev[sessionId]?.data || prev[sessionId]?.loading)) return prev;
-      return { ...prev, [sessionId]: { loading: true, data: prev[sessionId]?.data } };
-    });
-    try {
-      const res = await getSessionEvalApi(sessionId);
-      setDetailsMap((prev) => ({
-        ...prev,
-        [sessionId]: { data: res.evalDetail ?? null },
-      }));
-    } catch (err) {
-      setDetailsMap((prev) => ({
-        ...prev,
-        [sessionId]: { error: describeError(err).text },
-      }));
-    }
-  }, []);
+  const loadSessionDetail = useCallback(
+    async (sessionId: string, force = false, pollAttempt = 0) => {
+      setDetailsMap((prev) => {
+        if (!force && (prev[sessionId]?.data || prev[sessionId]?.loading)) return prev;
+        return {
+          ...prev,
+          [sessionId]: {
+            loading: !prev[sessionId]?.data,
+            localizing: prev[sessionId]?.localizing,
+            data: prev[sessionId]?.data,
+          },
+        };
+      });
+      try {
+        const res = await getSessionEvalApi(sessionId, { locale });
+        setDetailsMap((prev) => ({
+          ...prev,
+          [sessionId]: {
+            data: res.evalDetail ?? null,
+            localizing: Boolean(res.localizing),
+          },
+        }));
+        if (res.localizing && pollAttempt < 4) {
+          window.setTimeout(() => {
+            if (expandedSessionIdRef.current === sessionId) {
+              void loadSessionDetail(sessionId, true, pollAttempt + 1);
+            }
+          }, 2200);
+        }
+      } catch (err) {
+        setDetailsMap((prev) => ({
+          ...prev,
+          [sessionId]: { error: describeError(err).text },
+        }));
+      }
+    },
+    [locale],
+  );
 
   const loadSummaries = useCallback(
     async (
@@ -897,10 +920,11 @@ export function EvaluationPanel({
                               detail={detailState.data}
                               canMarkOutcome={row.canMarkOutcome}
                               localLaunchEnabled={localLaunchEnabled}
+                              localizing={Boolean(detailState.localizing)}
                               onDetailUpdated={(next) => {
                                 setDetailsMap((prev) => ({
                                   ...prev,
-                                  [row.sessionId]: { data: next },
+                                  [row.sessionId]: { data: next, localizing: false },
                                 }));
                                 void refreshLatestRef.current();
                               }}

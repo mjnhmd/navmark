@@ -71,8 +71,11 @@ import {
   type SessionMemoryEvalRecord,
   type WorkspaceRunmark,
 } from '../shared/types.js';
+import type { LlmTransport } from '../indexer/summarize.js';
 import { getAgentSession } from './agentSessions.js';
 import {
+  aiConfigOf,
+  createAiTransport,
   runToolAgent,
   TokenBudgetExceededError,
   validateAiBaseUrl,
@@ -1419,16 +1422,18 @@ function buildBlindJudgeSystemPrompt(
   const languageGuidance =
     locale === 'zh-CN'
       ? [
-          'Output Language & Readability (MANDATORY):',
-          '- Write ALL natural-language fields (`summary`, `dimensions[].rationale`, `findings[].title`, `findings[].trigger`, `findings[].consequence`, `memoryVerdicts[].evidence`) in clear, concise Simplified Chinese (简体中文).',
-          '- Explain user/business impact in plain language FIRST; keep exact symbol/variable/URL names in parentheses only where needed for precision. Do NOT write English paragraphs or raw variable-name dumps.',
-          '- `summary`: 1 plain-Chinese sentence (25-60 chars) stating overall quality and the top risk (if any).',
-          '- `findings[].title`: 10-26 Chinese characters summarizing the defect in plain words (e.g. "云端录制拉取 AppKey 失配后直接放弃重试"). NEVER put a raw URL, file path, or code snippet as `title`.',
+          'Output Language & Plain-Language Readability (MANDATORY):',
+          '- Write ALL natural-language fields (`summary`, `dimensions[].rationale`, `findings[].title`, `findings[].trigger`, `findings[].consequence`, `memoryVerdicts[].evidence`) in clear, everyday Simplified Chinese (简体中文大白话) that a product manager or tech lead can understand in 3 seconds.',
+          '- `summary`: 1 plain-Chinese sentence (20-55 chars) stating overall quality and the biggest user-facing risk. Do NOT dump raw C++/TS variable names or class signatures.',
+          '- `findings[].title`: 10-26 Chinese characters stating the problem in plain words (e.g. "老师进教室时辅助引擎漏传 AppKey"). NEVER put a raw URL, file path, code snippet, or raw variable name like `m_bRecordFaild` as `title`.',
+          '- `findings[].consequence`: 1 concise Chinese sentence describing the concrete user-visible failure or business impact (avoid raw symbol dumps).',
+          '- `findings[].trigger`: concise Chinese description of what user action or runtime condition triggers the issue (exact method/parameter/URL names may appear in parentheses for engineers drilling into details).',
+          '- `dimensions[].rationale`: 1-2 short Chinese sentences explaining why this star score was given.',
         ].join('\n')
       : [
-          'Output Language & Readability (MANDATORY):',
+          'Output Language & Plain-Language Readability (MANDATORY):',
           '- Write ALL natural-language fields (`summary`, `dimensions[].rationale`, `findings[].title`, `findings[].trigger`, `findings[].consequence`, `memoryVerdicts[].evidence`) in clear, concise plain English.',
-          '- Lead with concrete behavior and user/system impact rather than raw symbol dumps.',
+          '- Lead with concrete user/business behavior rather than raw variable-name dumps.',
           '- `summary`: 1 concise sentence stating overall quality and the top risk (if any).',
           '- `findings[].title`: 5-12 words summarizing the defect cleanly. NEVER put a raw URL, file path, or code snippet as `title`.',
         ].join('\n');
@@ -3127,4 +3132,261 @@ export async function drainPendingBlindEvaluations(
     dispatchedCount: evaluatedSessionIds.length,
     evaluatedSessionIds,
   };
+}
+
+const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
+const inFlightReviewLocalizations = new Map<string, Promise<boolean>>();
+
+/**
+ * Returns true when an existing evaluated session contains legacy English-only judge prose
+ * (or missing plain-language summary / finding titles) that should be rewritten into plain zh-CN.
+ */
+export function needsEvalReviewLocalization(
+  detail: SessionEvalDetail | null | undefined,
+  locale: LocaleCode,
+): boolean {
+  if (!detail || locale !== 'zh-CN' || detail.reviews.length === 0) return false;
+  for (const rev of detail.reviews) {
+    if (!rev.summary?.trim() || !CJK_CHAR_RE.test(rev.summary)) return true;
+    for (const f of rev.findings) {
+      if (!f.title?.trim() || !CJK_CHAR_RE.test(f.title)) return true;
+      if (!CJK_CHAR_RE.test(f.consequence)) return true;
+      if (!CJK_CHAR_RE.test(f.trigger)) return true;
+    }
+    for (const d of rev.dimensions) {
+      const r = d.rationale.trim();
+      if (r && r !== 'Omitted by judge (N/A)' && !CJK_CHAR_RE.test(r)) return true;
+    }
+  }
+  return false;
+}
+
+export function isEvalReviewLocalizationInFlight(sessionId: string): boolean {
+  return inFlightReviewLocalizations.has(sessionId);
+}
+
+/**
+ * Rewrites legacy English judge reviews of a session into concise plain-Chinese prose in place
+ * using the configured Brain AI (`installation.ai`), preserving every score, filePath, line number,
+ * findingId, severity, evidenceRef, and human `userVerdict` losslessly.
+ */
+export async function localizeSessionEvalReviews(
+  db: Db,
+  sessionId: string,
+  options: {
+    locale?: LocaleCode;
+    transport?: LlmTransport;
+    model?: string;
+    force?: boolean;
+  } = {},
+): Promise<{ localized: boolean; detail: SessionEvalDetail | null }> {
+  const locale: LocaleCode = options.locale ?? readInstallation().config?.locale ?? 'en';
+  const detail = getSessionEvalDetail(db, sessionId);
+  if (!detail) return { localized: false, detail: null };
+  if (!options.force && !needsEvalReviewLocalization(detail, locale)) {
+    return { localized: false, detail };
+  }
+  if (locale !== 'zh-CN') {
+    return { localized: false, detail };
+  }
+
+  const existingTask = inFlightReviewLocalizations.get(sessionId);
+  if (existingTask) {
+    const localized = await existingTask;
+    return { localized, detail: getSessionEvalDetail(db, sessionId) };
+  }
+
+  let transport = options.transport;
+  let model = options.model ?? 'deepseek-flash';
+  if (!transport) {
+    const ai = readInstallation().config?.ai;
+    const sink = createDatabaseTelemetrySink(db);
+    const cfg = ai
+      ? aiConfigOf(ai, {
+          source: 'navmark_brain',
+          feature: SESSION_EVAL_FEATURE,
+          targetRef: sessionId,
+          sink,
+        })
+      : null;
+    if (!cfg) {
+      return { localized: false, detail };
+    }
+    transport = createAiTransport({ ...cfg, timeoutMs: 60_000 });
+    model = options.model ?? cfg.model;
+  }
+
+  const run = (async (): Promise<boolean> => {
+    const systemPrompt = [
+      '你是一位擅长把晦涩代码评审报告翻译成「3 秒能看懂的大白话」的技术产品顾问。',
+      '请把输入 JSON 里各评委的英文/晦涩技术评审改写成清晰、简短、说人话的简体中文，严格保留每个 reviewId、dimension、findingId。',
+      '',
+      '硬性写作要求：',
+      '1. `summary`：1 句 20~55 字大白话总评，直接说「这次改动靠不靠谱、最要命的风险是什么」，不要堆砌类名或变量名。',
+      '2. `findings[].title`：10~24 字大白话短标题，直接点明什么功能出了什么问题（如「老师进教室时辅助引擎漏传 AppKey」），禁止写 URL、文件路径、代码片段或 `m_bRecordFaild` 这类原始变量名。',
+      '3. `findings[].consequence`：1 句大白话说明会造成什么具体用户故障或业务后果（尽量不要塞代码变量名）。',
+      '4. `findings[].trigger`：1 句简洁中文说明在什么用户操作或运行条件下会触发（必要时可在括号里附关键接口或函数名方便研发核查）。',
+      '5. `dimensions[].rationale`：1 句简洁中文说明该项为什么给这个星级。',
+      '6. 只返回单个纯 JSON 对象，不要输出 Markdown 代码块或任何额外解释：',
+      '{',
+      '  "reviews": [',
+      '    {',
+      '      "reviewId": 1,',
+      '      "summary": "一句话中文总评",',
+      '      "dimensions": [{ "dimension": "understanding", "rationale": "一句中文理由" }],',
+      '      "findings": [{ "findingId": "F1", "title": "10~24字中文短标题", "trigger": "一句中文触发条件", "consequence": "一句中文业务后果" }]',
+      '    }',
+      '  ]',
+      '}',
+    ].join('\n');
+
+    const payload = {
+      sessionTitle: detail.sessionContext?.title ?? sessionId,
+      taskSummary: detail.sessionContext?.taskSummary ?? null,
+      reviews: detail.reviews.map((rev) => ({
+        reviewId: rev.id,
+        judgeModel: rev.judgeModel,
+        summary: rev.summary ?? null,
+        dimensions: rev.dimensions.map((d) => ({
+          dimension: d.dimension,
+          score: d.effectiveScore ?? d.baseAnchorScore,
+          rationale: d.rationale,
+        })),
+        findings: rev.findings.map((f) => ({
+          findingId: f.findingId,
+          severity: f.severity,
+          filePath: f.filePath,
+          lineStart: f.lineStart,
+          title: f.title ?? null,
+          trigger: f.trigger,
+          consequence: f.consequence,
+        })),
+      })),
+    };
+
+    const res = await transport!({
+      model,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: JSON.stringify(payload) },
+      ],
+      maxTokens: 4096,
+    });
+
+    const parsed = tryParseJsonObject(res.text);
+    if (!parsed || !Array.isArray(parsed.reviews)) {
+      return false;
+    }
+
+    const byReviewId = new Map<number, Record<string, unknown>>();
+    for (const item of parsed.reviews) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const obj = item as Record<string, unknown>;
+      const rid = Number(obj.reviewId);
+      if (Number.isInteger(rid) && rid > 0) {
+        byReviewId.set(rid, obj);
+      }
+    }
+    if (byReviewId.size === 0) return false;
+
+    const latestEval = getSessionEvalById(db, detail.eval.id);
+    if (!latestEval) return false;
+    const storedReviews = listSessionEvalReviews(db, latestEval.id);
+    const basisObj = { ...(latestEval.difficultyBasis ?? {}) } as Record<string, unknown>;
+    const existingSummaries =
+      basisObj.judgeSummaries &&
+      typeof basisObj.judgeSummaries === 'object' &&
+      !Array.isArray(basisObj.judgeSummaries)
+        ? { ...(basisObj.judgeSummaries as Record<string, string>) }
+        : {};
+
+    let updatedAny = false;
+    const now = nowIso();
+    for (const rev of storedReviews) {
+      const translated = byReviewId.get(rev.id);
+      if (!translated) continue;
+
+      const summary =
+        typeof translated.summary === 'string' && translated.summary.trim()
+          ? redactText(translated.summary.trim()).slice(0, 300)
+          : '';
+      if (summary) {
+        existingSummaries[rev.judgeId] = summary;
+        updatedAny = true;
+      }
+
+      const dimMap = new Map<string, string>();
+      if (Array.isArray(translated.dimensions)) {
+        for (const d of translated.dimensions) {
+          if (!d || typeof d !== 'object') continue;
+          const rec = d as Record<string, unknown>;
+          const key = typeof rec.dimension === 'string' ? rec.dimension.trim() : '';
+          const rat = typeof rec.rationale === 'string' ? rec.rationale.trim() : '';
+          if (key && rat) dimMap.set(key, redactText(rat).slice(0, 600));
+        }
+      }
+
+      const findingMap = new Map<
+        string,
+        { title?: string; trigger?: string; consequence?: string }
+      >();
+      if (Array.isArray(translated.findings)) {
+        for (const f of translated.findings) {
+          if (!f || typeof f !== 'object') continue;
+          const rec = f as Record<string, unknown>;
+          const fid = typeof rec.findingId === 'string' ? rec.findingId.trim() : '';
+          if (!fid) continue;
+          const title = typeof rec.title === 'string' && rec.title.trim()
+            ? redactText(rec.title.trim()).slice(0, 120)
+            : undefined;
+          const trigger = typeof rec.trigger === 'string' && rec.trigger.trim()
+            ? redactText(rec.trigger.trim()).slice(0, 400)
+            : undefined;
+          const consequence = typeof rec.consequence === 'string' && rec.consequence.trim()
+            ? redactText(rec.consequence.trim()).slice(0, 400)
+            : undefined;
+          findingMap.set(fid, { title, trigger, consequence });
+        }
+      }
+
+      const nextDims = rev.dimensions.map((d) => {
+        const nextRat = dimMap.get(d.dimension);
+        return nextRat ? { ...d, rationale: nextRat } : d;
+      });
+      const nextFindings = rev.findings.map((f) => {
+        const tf = findingMap.get(f.findingId);
+        if (!tf) return f;
+        return {
+          ...f,
+          ...(tf.title ? { title: tf.title } : {}),
+          ...(tf.trigger ? { trigger: tf.trigger } : {}),
+          ...(tf.consequence ? { consequence: tf.consequence } : {}),
+        };
+      });
+
+      if (dimMap.size > 0 || findingMap.size > 0) {
+        db.prepare(
+          'UPDATE session_eval_review SET dimensions_json = ?, findings_json = ?, updated_at = ? WHERE id = ?',
+        ).run(JSON.stringify(nextDims), JSON.stringify(nextFindings), now, rev.id);
+        updatedAny = true;
+      }
+    }
+
+    if (updatedAny) {
+      basisObj.judgeSummaries = existingSummaries;
+      db.prepare('UPDATE session_eval SET difficulty_basis_json = ? WHERE id = ?').run(
+        JSON.stringify(basisObj),
+        latestEval.id,
+      );
+    }
+    return updatedAny;
+  })()
+    .catch(() => false)
+    .finally(() => {
+      inFlightReviewLocalizations.delete(sessionId);
+    });
+
+  inFlightReviewLocalizations.set(sessionId, run);
+  const localized = await run;
+  return { localized, detail: getSessionEvalDetail(db, sessionId) };
 }

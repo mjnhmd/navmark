@@ -310,17 +310,26 @@ export function ItemWorkbenchDrawer({
       return;
     }
     let cancelled = false;
-    getSessionEvalApi(activeSession.sessionId)
-      .then((res) => {
-        if (!cancelled) setSessionEvalRes(res);
-      })
-      .catch(() => {
-        if (!cancelled) setSessionEvalRes(null);
-      });
+    let pollTimer: number | null = null;
+    const fetchOnce = (attempt: number) => {
+      getSessionEvalApi(activeSession.sessionId, { locale })
+        .then((res) => {
+          if (cancelled) return;
+          setSessionEvalRes(res);
+          if (res.localizing && attempt < 4) {
+            pollTimer = window.setTimeout(() => fetchOnce(attempt + 1), 2200);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setSessionEvalRes(null);
+        });
+    };
+    fetchOnce(0);
     return () => {
       cancelled = true;
+      if (pollTimer !== null) window.clearTimeout(pollTimer);
     };
-  }, [open, activeSession?.sessionId]);
+  }, [open, activeSession?.sessionId, locale]);
 
   const handleRunSessionEval = async () => {
     if (!activeSession) return;
@@ -1618,6 +1627,7 @@ export function ItemWorkbenchDrawer({
                       detail={evalDetail}
                       canMarkOutcome={canMarkEvalOutcome}
                       localLaunchEnabled={localLaunchEnabled}
+                      localizing={Boolean(sessionEvalRes?.localizing)}
                       compact
                       onDetailUpdated={(next) => {
                         setSessionEvalRes((prev) => ({
