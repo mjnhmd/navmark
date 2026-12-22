@@ -1088,6 +1088,7 @@ export interface LaunchTargetDescriptor {
   readonly id: string;
   readonly label: LocalizedText;
   readonly hint: LocalizedText;
+  readonly requiresCheckout?: boolean; // 默认 true；对不依赖项目目录的桌面端目标（如多项目客户端）可设为 false
   buildDeepLink?(params: { cwd?: string | null; prompt?: string | null; sessionId?: string | null }): string | null;
   launch?(
     params: {

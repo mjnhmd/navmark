@@ -1077,6 +1077,7 @@ export interface LaunchTargetDescriptor {
   readonly id: string;
   readonly label: LocalizedText;
   readonly hint: LocalizedText;
+  readonly requiresCheckout?: boolean; // Defaults to true; set false for app-level targets that work without a linked project/checkout
   buildDeepLink?(params: { cwd?: string | null; prompt?: string | null; sessionId?: string | null }): string | null;
   launch?(
     params: {

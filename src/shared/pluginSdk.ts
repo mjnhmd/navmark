@@ -616,6 +616,13 @@ export interface LaunchTargetDescriptor {
   readonly id: string;
   readonly label: LocalizedText;
   readonly hint: LocalizedText;
+  /**
+   * Whether launching this target requires a linked project and local checkout path.
+   * Defaults to `true`. Set to `false` for targets (such as a multi-project desktop app)
+   * that can be opened even when an item has no linked project; `projectKey` and `cwd`
+   * are passed as `''` when unavailable.
+   */
+  readonly requiresCheckout?: boolean;
   buildDeepLink?(params: { cwd?: string | null; prompt?: string | null; sessionId?: string | null }): string | null;
   launch?(
     params: {

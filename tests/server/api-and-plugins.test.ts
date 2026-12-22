@@ -848,6 +848,27 @@ describe('src/server HTTP API, plugin boundary fault-isolation & SPA serving', (
             };
           },
         },
+        {
+          id: 'seam-app',
+          label: { en: 'Seam App', 'zh-CN': 'Seam 应用' },
+          hint: { en: 'Bring Seam App to front', 'zh-CN': '唤起 Seam 应用' },
+          requiresCheckout: false,
+          async launch(params) {
+            launchedTargets.push(`app:${params.subject}:${params.projectKey}:${params.cwd}`);
+            return {
+              target: 'seam-app',
+              subject: params.subject,
+              projectKey: params.projectKey || null,
+              cwd: params.cwd || null,
+              branch: params.branch,
+              prompt: params.prompt,
+              command: null,
+              opened: 'SeamApp',
+              clipboardCopied: false,
+              message: 'Opened SeamApp',
+            };
+          },
+        },
       ],
     };
 
@@ -1017,6 +1038,52 @@ describe('src/server HTTP API, plugin boundary fault-isolation & SPA serving', (
     });
     expect(launchRes.status).toBe(200);
     expect(launchedTargets).toEqual([`project:${project.projectKey}:${repoDir}`]);
+
+    const unlinkedItem = createItem(db!, {
+      kind: 'bug',
+      title: 'Unlinked POPO question without repository',
+      actor: 'human',
+    }).item;
+    const strictLaunchRes = await app.request('http://127.0.0.1:4790/api/launch', {
+      method: 'POST',
+      headers: localHeaders,
+      body: JSON.stringify({
+        target: 'seam-desktop',
+        subject: 'item',
+        itemId: unlinkedItem.id,
+      }),
+    });
+    expect(strictLaunchRes.status).toBe(400);
+    expect(((await strictLaunchRes.json()) as { message: string }).message).toContain(
+      'has no linked project',
+    );
+
+    const flexibleLaunchRes = await app.request('http://127.0.0.1:4790/api/launch', {
+      method: 'POST',
+      headers: localHeaders,
+      body: JSON.stringify({
+        target: 'seam-app',
+        subject: 'item',
+        itemId: unlinkedItem.id,
+      }),
+    });
+    expect(flexibleLaunchRes.status).toBe(200);
+    const flexibleBody = (await flexibleLaunchRes.json()) as {
+      launched: boolean;
+      projectKey: string | null;
+      cwd: string | null;
+      prompt: string | null;
+      opened: string | null;
+    };
+    expect(flexibleBody.launched).toBe(true);
+    expect(flexibleBody.projectKey).toBeNull();
+    expect(flexibleBody.cwd).toBeNull();
+    expect(flexibleBody.opened).toBe('SeamApp');
+    expect(flexibleBody.prompt).toContain(unlinkedItem.id);
+    expect(launchedTargets).toEqual([
+      `project:${project.projectKey}:${repoDir}`,
+      'app:item::',
+    ]);
 
     // 7. PATCH /api/automation/budget accepts 2_000_000_000 (2B) and records warning step on dispatch failure
     const budgetRes = await app.request('http://127.0.0.1:4790/api/automation/budget', {

@@ -2041,6 +2041,13 @@ export async function validatePluginManifest(
         }
         validateLocalizedText(lt.label, `${base}.label`, issues);
         validateLocalizedText(lt.hint, `${base}.hint`, issues);
+        if (lt.requiresCheckout !== undefined && typeof lt.requiresCheckout !== 'boolean') {
+          issues.push({
+            severity: 'error',
+            path: `${base}.requiresCheckout`,
+            message: "'requiresCheckout' must be a boolean",
+          });
+        }
         for (const optFn of ['buildDeepLink', 'launch'] as const) {
           if (lt[optFn] !== undefined && typeof lt[optFn] !== 'function') {
             issues.push({

@@ -13,7 +13,7 @@ import { basename, join } from 'node:path';
 import type { Db } from '../db/index.js';
 import type { LaunchTargetDescriptor, PluginContext } from '../shared/pluginSdk.js';
 import { ValidationError } from './errors.js';
-import { buildItemPromptText, GIT_STATE_NOTICE, pickCheckout } from './itemContext.js';
+import { buildLaunchItemPromptText, GIT_STATE_NOTICE, pickCheckout } from './itemContext.js';
 import { requireProject } from './projects.js';
 import {
   BUILTIN_LAUNCH_TARGETS,
@@ -93,8 +93,12 @@ export interface ItemPrompt {
 
 const LAUNCH_DIR = 'navmark-launch';
 
-export function buildItemPrompt(db: Db, itemId: string): ItemPrompt {
-  const context = buildItemPromptText(db, itemId);
+export function buildItemPrompt(
+  db: Db,
+  itemId: string,
+  options?: { requireCheckout?: boolean },
+): ItemPrompt {
+  const context = buildLaunchItemPromptText(db, itemId, options);
   return {
     prompt: context.text,
     projectKey: context.projectKey,
@@ -136,9 +140,11 @@ export async function launch(
     );
   }
 
+  const requiresCheckout = pluginTarget ? pluginTarget.requiresCheckout !== false : true;
+
   const context: LaunchContext = itemId
     ? (() => {
-        const built = buildItemPrompt(db, itemId);
+        const built = buildItemPrompt(db, itemId, { requireCheckout: requiresCheckout });
         return {
           subject: 'item',
           projectKey: built.projectKey ?? '',
@@ -151,14 +157,19 @@ export async function launch(
     : (() => {
         const project = requireProject(db, projectKey);
         const checkout = pickCheckout(db, project.id);
-        if (!checkout) {
+        if (!checkout && requiresCheckout) {
           throw new ValidationError(`Project ${project.projectKey} has no local checkout`);
         }
+        const resolvedCwd = checkout
+          ? !requiresCheckout && checkout.deviceId
+            ? ''
+            : checkout.path
+          : '';
         return {
           subject: 'project',
           projectKey: project.projectKey,
-          cwd: checkout.path,
-          branch: checkout.defaultBranch,
+          cwd: resolvedCwd,
+          branch: checkout?.defaultBranch ?? null,
           prompt: null,
           slugSource: project.projectKey,
         };
@@ -278,18 +289,26 @@ function launchGuiDesktop(
   appName: string,
 ): LaunchResult {
   const promptFile = context.prompt !== null ? writePromptFile(context, effects) : null;
-  openApp(effects, appName, context.subject === 'project' ? [context.cwd] : []);
+  openApp(effects, appName, context.subject === 'project' && context.cwd ? [context.cwd] : []);
 
   let clipboardCopied = false;
   if (context.prompt !== null) {
     clipboardCopied = effects.exec('pbcopy', [], { input: context.prompt }).code === 0;
   }
 
+  const projectKey = context.projectKey || null;
+  const cwd = context.cwd || null;
+  const targetSuffix = projectKey
+    ? cwd
+      ? ` for ${projectKey} (${cwd})`
+      : ` for ${projectKey}`
+    : '';
+
   return {
     target,
     subject: context.subject,
-    projectKey: context.projectKey,
-    cwd: context.cwd,
+    projectKey,
+    cwd,
     branch: context.branch,
     prompt: context.prompt,
     command: null,
@@ -297,7 +316,7 @@ function launchGuiDesktop(
     clipboardCopied,
     message:
       context.prompt === null
-        ? `Opened ${appName} for ${context.projectKey} (${context.cwd})`
+        ? `Opened ${appName}${targetSuffix}`
         : clipboardCopied
           ? `Opened ${appName}; prompt copied to clipboard (saved at ${promptFile})`
           : `Opened ${appName}; prompt saved at ${promptFile}`,

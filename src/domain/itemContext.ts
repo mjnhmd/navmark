@@ -115,6 +115,49 @@ export function buildItemPromptText(
   };
 }
 
+export function buildLaunchItemPromptText(
+  db: Db,
+  itemId: string,
+  options: { requireCheckout?: boolean } = {},
+): { text: string; projectKey: string | null; cwd: string | null; branch: string | null } {
+  if (options.requireCheckout !== false) {
+    return buildItemPromptText(db, itemId);
+  }
+  const detail = graphItemDetail(db, itemId);
+  if (!detail.projects.length) {
+    const latest = latestOf(detail.branches);
+    return {
+      text: renderItemContext({
+        detail,
+        projectKey: MISSING_PROJECT_KEY,
+        cwd: MISSING_PROJECT_CWD,
+        branchLink: latest,
+        foreignBranches: [],
+      }),
+      projectKey: null,
+      cwd: null,
+      branch: latest?.branchName ?? null,
+    };
+  }
+  const { project, branchLink, foreignBranches } = pickProjectAndBranch(detail);
+  const checkout = pickCheckout(db, project.projectId, branchLink?.checkoutId ?? undefined);
+  const localCwd = checkout && !checkout.deviceId ? checkout.path : null;
+  return {
+    text: renderItemContext({
+      detail,
+      projectKey: project.projectKey,
+      cwd: checkout?.path ?? MISSING_CHECKOUT_CWD,
+      branchLink,
+      foreignBranches,
+      deviceId: checkout?.deviceId,
+      activeRulesBlock: rulesBlockForItem(db, project.projectKey, detail),
+    }),
+    projectKey: project.projectKey,
+    cwd: localCwd,
+    branch: branchLink?.branchName ?? null,
+  };
+}
+
 export function itemWorkdir(db: Db, detail: ItemDetail): ItemWorkdir | null {
   if (!detail.projects.length) return null;
   const { project, branchLink } = pickProjectAndBranch(detail);
