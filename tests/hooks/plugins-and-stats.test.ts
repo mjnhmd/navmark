@@ -1151,5 +1151,62 @@ describe('Native Plugins, Gemini Normalization, Coexistence & Stats (WP-P2.1 & W
     const hooksAfter = JSON.parse(readFileSync(hooksPath, 'utf8')) as Record<string, unknown>;
     expect(hooksAfter['agy-family']).toBeTruthy();
     expect(hooksAfter.navmark).toBeUndefined();
+
+    // 10. Detects Codex harness automatically via transcript_path / thread_id / Codex tools / NAVMARK_HARNESS
+    // without requiring ~/.codex/hooks.json command changes (preserves Codex /hooks trusted_hash!)
+    const prevCodexHome = process.env.CODEX_HOME;
+    const prevCodexSandbox = process.env.CODEX_SANDBOX;
+    const prevNavHarness = process.env.NAVMARK_HARNESS;
+    delete process.env.CODEX_HOME;
+    delete process.env.CODEX_SANDBOX;
+    delete process.env.NAVMARK_HARNESS;
+    try {
+      const codexByTranscript = processHookEvent(
+        JSON.stringify({
+          session_id: '01a29c7e-236e-7b51-9248-8bda18a6fddc',
+          cwd: repoReal,
+          transcript_path:
+            '/Users/dev/.codex/sessions/2026/12/22/rollout-2026-12-22T14-44-00-01a29c7e.jsonl',
+        }),
+        { eventOverride: 'SessionStart', navmarkHome: navHome },
+      );
+      expect(codexByTranscript.event?.harness).toBe('codex');
+
+      const codexByTool = processHookEvent(
+        JSON.stringify({
+          session_id: 'codex-tool-sess',
+          cwd: repoReal,
+          tool_name: 'exec_command',
+          tool_input: { command: 'npm test' },
+          tool_response: { exit_code: 0, stdout: '1 passed' },
+        }),
+        { eventOverride: 'PostToolUse', navmarkHome: navHome },
+      );
+      expect(codexByTool.event?.harness).toBe('codex');
+
+      const claudeByTranscript = processHookEvent(
+        JSON.stringify({
+          session_id: 'cb90ef3b-6ba4-4a76-9c07-b1a175985e0b',
+          cwd: repoReal,
+          transcript_path: '/Users/dev/.claude/projects/-Users-dev-repo/cb90ef3b.jsonl',
+        }),
+        { eventOverride: 'SessionStart', navmarkHome: navHome },
+      );
+      expect(claudeByTranscript.event?.harness).toBe('claude-code');
+
+      process.env.NAVMARK_HARNESS = 'codex';
+      const codexByEnv = processHookEvent(
+        JSON.stringify({ session_id: 'codex-env-sess', cwd: repoReal }),
+        { eventOverride: 'SessionStart', navmarkHome: navHome },
+      );
+      expect(codexByEnv.event?.harness).toBe('codex');
+    } finally {
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prevCodexHome;
+      if (prevCodexSandbox === undefined) delete process.env.CODEX_SANDBOX;
+      else process.env.CODEX_SANDBOX = prevCodexSandbox;
+      if (prevNavHarness === undefined) delete process.env.NAVMARK_HARNESS;
+      else process.env.NAVMARK_HARNESS = prevNavHarness;
+    }
   });
 });

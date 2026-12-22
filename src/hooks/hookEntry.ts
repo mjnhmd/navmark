@@ -196,6 +196,9 @@ const ANTIGRAVITY_ONLY_TOOLS = new Set([
   'find_by_name',
   'list_dir',
 ]);
+const CODEX_ONLY_TOOLS = new Set(['apply_patch', 'exec_command']);
+const CODEX_TRANSCRIPT_RE = /(?:^|[\\/])\.codex[\\/]|(?:^|[\\/])rollout-\d{4}-\d{2}-\d{2}T/i;
+const VALID_ENV_HARNESSES = new Set(['claude-code', 'codex', 'gemini-cli', 'antigravity']);
 
 function isContextModeExecuteTool(toolName: string): boolean {
   return (
@@ -759,6 +762,14 @@ export function processHookEvent(
     (typeof rawToolCall?.name === 'string' && rawToolCall.name.trim()) ||
     '';
 
+  const transcriptPath = extractTranscriptPath(payload);
+
+  const envHarnessRaw = process.env.NAVMARK_HARNESS?.trim();
+  const envHarness =
+    envHarnessRaw && VALID_ENV_HARNESSES.has(envHarnessRaw)
+      ? (envHarnessRaw as SpooledHookEvent['harness'])
+      : undefined;
+
   const isAntigravityHint =
     fromAntigravityEvent ||
     ANTIGRAVITY_ONLY_EVENTS.has(rawEventName) ||
@@ -773,15 +784,29 @@ export function processHookEvent(
       GEMINI_ONLY_TOOLS.has(rawToolNameForDetect) ||
       Boolean(process.env.GEMINI_CLI || process.env.GEMINI_EXTENSION_PATH));
 
+  const isCodexHint =
+    !isAntigravityHint &&
+    !isGeminiHint &&
+    (Boolean(
+      process.env.CODEX_SANDBOX ||
+        process.env.CODEX_HOME ||
+        process.env.CODEX_THREAD_ID ||
+        process.env.CODEX_CLI,
+    ) ||
+      (typeof payload.thread_id === 'string' && payload.thread_id.trim().length > 0) ||
+      CODEX_ONLY_TOOLS.has(rawToolNameForDetect) ||
+      (transcriptPath !== null && CODEX_TRANSCRIPT_RE.test(transcriptPath)));
+
   const harness: SpooledHookEvent['harness'] =
     options.harnessOverride ??
+    envHarness ??
     (hookEventName.startsWith('Git')
       ? 'git'
       : isAntigravityHint
         ? 'antigravity'
         : isGeminiHint
           ? 'gemini-cli'
-          : process.env.CODEX_SANDBOX || process.env.CODEX_HOME
+          : isCodexHint
             ? 'codex'
             : 'claude-code');
 
@@ -841,8 +866,6 @@ export function processHookEvent(
     (typeof payload.conversationId === 'string' && payload.conversationId.trim()) ||
     (typeof payload.thread_id === 'string' && payload.thread_id.trim()) ||
     `passive-${harness}-${createHash('sha256').update(`${ws.checkoutRoot}:${ws.branch ?? 'HEAD'}`).digest('hex').slice(0, 12)}`;
-
-  const transcriptPath = extractTranscriptPath(payload);
 
   const resolveCacheItemHint = (): {
     branchItem: FastProjectActiveItemSummary | null;
