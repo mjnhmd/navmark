@@ -8519,6 +8519,18 @@ html, body { font-size: var(--font-body); }
   min-width: 0;
   flex: 1 1 220px;
 }
+.eval-chip-btn.is-escalate {
+  border-color: var(--danger-bd);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-weight: 600;
+}
+.eval-chip-btn.is-escalated {
+  border-color: var(--accent-bd);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
 .eval-finding-item.is-confirmed {
   border-color: var(--ok-bd);
 }

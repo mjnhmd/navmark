@@ -6,8 +6,16 @@
 
 import type { Db } from '../db/index.js';
 import { runCodeSurvivalPatrol } from '../domain/codeSurvival.js';
+import {
+  drainPendingEvalEscalations,
+  ensureEvalAutoEscalateCutover,
+} from '../domain/evalEscalation.js';
 import { ensureInboxAutoDispatchCutoverMs } from '../domain/inbox.js';
-import { defaultEvalConfig, readInstallation } from '../domain/installation.js';
+import {
+  DEFAULT_EVAL_AUTO_ESCALATE_DAILY_LIMIT,
+  defaultEvalConfig,
+  readInstallation,
+} from '../domain/installation.js';
 import {
   claimScheduledRun,
   defaultMaintenanceRunner,
@@ -18,6 +26,7 @@ import { pruneExpiredRunContexts } from '../domain/runContext.js';
 import { drainPendingBlindEvaluations } from '../domain/sessionEval.js';
 import {
   createPluginContext,
+  dispatchAgentSession,
   distillExperienceWithPlugins,
   drainHookSpoolSafe,
   evolveBoardWithPlugins,
@@ -187,6 +196,43 @@ export function startMaintenanceScheduler(
             securityPolicy: surface?.securityPolicy,
             shouldStop: () => stopped,
           });
+          if (
+            !stopped &&
+            evalCfg.autoEscalateMustFix !== false &&
+            (evalCfg.autoEscalateDailyLimit ?? DEFAULT_EVAL_AUTO_ESCALATE_DAILY_LIMIT) > 0
+          ) {
+            ensureEvalAutoEscalateCutover(db);
+            const todayPrefix = new Date().toISOString().slice(0, 10);
+            const autoCountRow = db
+              .prepare<{ cnt: number }>(
+                "SELECT COUNT(*) AS cnt FROM agent_session WHERE origin = 'navmark_auto' AND session_role = 'main' AND created_at >= ?",
+              )
+              .get(`${todayPrefix}T00:00:00.000Z`);
+            if (Number(autoCountRow?.cnt ?? 0) < 8) {
+              await drainPendingEvalEscalations(db, {
+                shouldStop: () => stopped,
+                dispatchSession: async (escInput) => {
+                  const launched = await dispatchAgentSession(db, {
+                    itemId: escInput.itemId,
+                    projectKey: escInput.projectKey,
+                    cwd: escInput.cwd,
+                    baseBranch: escInput.baseBranch,
+                    title: escInput.title,
+                    prompt: escInput.prompt,
+                    triageReason: escInput.triageReason,
+                    triageConfidence: escInput.triageConfidence,
+                    origin: escInput.origin,
+                    runId: escInput.runId ?? null,
+                  });
+                  return {
+                    sessionId: launched.session.sessionId,
+                    runtimeId: launched.runtimeId,
+                    downgradedReadOnly: launched.downgradedReadOnly,
+                  };
+                },
+              });
+            }
+          }
         }
       }
 

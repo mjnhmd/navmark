@@ -16,6 +16,7 @@ import {
 import { runCodeSurvivalPatrol } from '../../domain/codeSurvival.js';
 import { suggestedQuickTagsForModule } from '../../domain/correctionLoop.js';
 import { NotFoundError, ValidationError } from '../../domain/errors.js';
+import { escalateEvalFindingsToBug } from '../../domain/evalEscalation.js';
 import { computeEvalLeaderboard } from '../../domain/evalLeaderboard.js';
 import { nowIso } from '../../domain/ids.js';
 import { readInstallation } from '../../domain/installation.js';
@@ -419,6 +420,63 @@ export function createSessionRoutes(db: Db): Hono {
       localized: res.localized,
       evalDetail: res.detail,
       canMarkOutcome: Boolean(getSessionHarvest(db, id)),
+    });
+  });
+
+  api.post('/sessions/:id/eval/escalate', async (c) => {
+    if (!isOwnMachineRequest(c)) return localOnly(c);
+    const id = decodeURIComponent(c.req.param('id'));
+    const body = await readBody(c).catch(() => ({} as Body));
+    const reviewId =
+      typeof body.reviewId === 'number' && Number.isInteger(body.reviewId) && body.reviewId > 0
+        ? body.reviewId
+        : undefined;
+    const findingId =
+      typeof body.findingId === 'string' && body.findingId.trim()
+        ? body.findingId.trim()
+        : undefined;
+    const findingRefs =
+      reviewId !== undefined && findingId ? [{ reviewId, findingId }] : undefined;
+    const locale: LocaleCode =
+      body.locale === 'zh-CN' || body.locale === 'en'
+        ? body.locale
+        : (readInstallation().config?.locale ?? 'zh-CN');
+    const focusApp = body.focusApp === true;
+
+    const result = await escalateEvalFindingsToBug(db, {
+      sessionId: id,
+      mode: 'manual',
+      ...(findingRefs ? { findingRefs } : {}),
+      focusApp,
+      locale,
+      dispatchSession: async (escInput) => {
+        const launched = await dispatchAgentSession(db, {
+          itemId: escInput.itemId,
+          projectKey: escInput.projectKey,
+          cwd: escInput.cwd,
+          baseBranch: escInput.baseBranch,
+          title: escInput.title,
+          prompt: escInput.prompt,
+          triageReason: escInput.triageReason,
+          triageConfidence: escInput.triageConfidence,
+          origin: escInput.origin,
+          focusApp: escInput.focusApp,
+          runId: escInput.runId ?? null,
+        });
+        return {
+          sessionId: launched.session.sessionId,
+          runtimeId: launched.runtimeId,
+          downgradedReadOnly: launched.downgradedReadOnly,
+        };
+      },
+    });
+    return c.json({
+      escalated: result.escalated,
+      alreadyEscalated: result.alreadyEscalated,
+      item: result.item,
+      dispatchedSessionId: result.dispatchedSessionId,
+      runtimeId: result.runtimeId,
+      evalDetail: result.evalDetail,
     });
   });
 

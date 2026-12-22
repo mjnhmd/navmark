@@ -965,14 +965,39 @@ export function getSessionEvalDetail(db: Db, sessionId: string): SessionEvalDeta
     !Array.isArray(evalRec.difficultyBasis.judgeSummaries)
       ? (evalRec.difficultyBasis.judgeSummaries as Record<string, unknown>)
       : null;
+  const escalationsMap =
+    evalRec.difficultyBasis &&
+    typeof evalRec.difficultyBasis === 'object' &&
+    evalRec.difficultyBasis.escalations &&
+    typeof evalRec.difficultyBasis.escalations === 'object' &&
+    !Array.isArray(evalRec.difficultyBasis.escalations)
+      ? (evalRec.difficultyBasis.escalations as Record<string, unknown>)
+      : null;
   const reviews = rawReviews.map((rev) => {
     const storedSummary =
       judgeSummaries && typeof judgeSummaries[rev.judgeId] === 'string'
         ? (judgeSummaries[rev.judgeId] as string).trim()
         : '';
+    const enrichedFindings = rev.findings.map((finding) => {
+      const escEntry = escalationsMap?.[`${rev.id}:${finding.findingId}`];
+      if (escEntry && typeof escEntry === 'object' && !Array.isArray(escEntry)) {
+        const rec = escEntry as Record<string, unknown>;
+        const escItemId = typeof rec.itemId === 'string' ? rec.itemId : null;
+        const escSessionId = typeof rec.sessionId === 'string' ? rec.sessionId : null;
+        if (escItemId) {
+          return {
+            ...finding,
+            escalatedItemId: escItemId,
+            ...(escSessionId ? { escalatedSessionId: escSessionId } : {}),
+          };
+        }
+      }
+      return finding;
+    });
     return {
       ...rev,
       ...(storedSummary ? { summary: storedSummary } : {}),
+      findings: enrichedFindings,
       dimensions: computeEffectiveReviewDimensions(evalRec, rev, memories, humanOutcome),
     };
   });

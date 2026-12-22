@@ -1389,6 +1389,10 @@ export interface EvalReviewFindingItem {
   trigger: string;
   consequence: string;
   userVerdict?: 'confirmed' | 'false_positive' | null;
+  /** Linked Bug item ID if this finding was promoted (auto or manual) to a real Bug. */
+  escalatedItemId?: string | null;
+  /** Dispatched agent session ID created to verify and fix this finding. */
+  escalatedSessionId?: string | null;
 }
 
 export type EvalDimensionKey = 'understanding' | 'tool_use' | 'reasoning' | 'problem_solving';
@@ -1572,6 +1576,10 @@ export interface InstallationEvalConfig {
   dailyTokenLimit: number;
   cliCrossJudge: boolean;
   judges: EvalJudgeConfig[];
+  /** Auto-promote high-confidence `must_fix` findings from cross-family coding reviews to real Bug items & dispatch a verification/fix session. */
+  autoEscalateMustFix?: boolean;
+  /** Daily limit for auto-escalated eval Bugs (0 disables automatic escalation). */
+  autoEscalateDailyLimit?: number;
 }
 
 export interface EvalLeaderboardRoutineRow {

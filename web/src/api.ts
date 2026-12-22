@@ -2830,6 +2830,29 @@ export function localizeSessionEvalApi(
   });
 }
 
+export function escalateEvalFindingApi(
+  sessionId: string,
+  opts: {
+    reviewId?: number;
+    findingId?: string;
+    focusApp?: boolean;
+    locale?: LocaleCode;
+  } = {},
+): Promise<{
+  escalated: boolean;
+  alreadyEscalated: boolean;
+  item: Item | null;
+  dispatchedSessionId: string | null;
+  runtimeId: string | null;
+  evalDetail: SessionEvalDetail | null;
+}> {
+  return request(`/api/sessions/${encodeURIComponent(sessionId)}/eval/escalate`, {
+    method: 'POST',
+    body: opts,
+    timeoutMs: 60_000,
+  });
+}
+
 export function runSessionEvalApi(
   sessionId: string,
   opts: { runJudges?: boolean; forceJudges?: boolean; locale?: LocaleCode } = {},

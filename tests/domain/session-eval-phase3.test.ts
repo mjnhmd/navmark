@@ -10,6 +10,14 @@ import {
   inspectSessionCodeSurvival,
   runCodeSurvivalPatrol,
 } from '../../src/domain/codeSurvival.js';
+import {
+  drainPendingEvalEscalations,
+  ensureEvalAutoEscalateCutover,
+  escalateEvalFindingsToBug,
+  isEvalEscalationDescendant,
+  selectAutoEscalationFindings,
+  type EvalEscalationDispatcher,
+} from '../../src/domain/evalEscalation.js';
 import { computeEvalLeaderboard } from '../../src/domain/evalLeaderboard.js';
 import { computeEvolutionScorecard } from '../../src/domain/evolutionScorecard.js';
 import { createItem } from '../../src/domain/items.js';
@@ -1714,6 +1722,298 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
       });
       expect(secondLoc.localized).toBe(false);
       expect(secondTransportCalled).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('auto-escalates high-confidence cross-family must_fix findings to P1 Bugs, enforces depth=1 anti-recursion, cutover watermark, daily cap=2, and supports manual HTTP escalate', async () => {
+    const { repoDir, db } = setupEnv();
+    try {
+      const projectKey = 'github.com/local/eval-p3';
+      const nowMs = Date.now();
+      const isoAt = (offsetMs: number) => new Date(nowMs + offsetMs).toISOString();
+      const cutover = ensureEvalAutoEscalateCutover(db, new Date(nowMs - 60_000));
+      expect(cutover).toBe(isoAt(-60_000));
+
+      const parentReq = createItem(db, {
+        kind: 'requirement',
+        title: '动态拉取 NERTC AppKey',
+        projects: [projectKey],
+        actor: 'human',
+      }).item;
+
+      const seedReviewedCodingSession = (params: {
+        sid: string;
+        itemId?: string | null;
+        reviewCreatedAt: string;
+        filePath: string;
+        lineStart: number;
+        title: string;
+        confidence?: 'high' | 'medium' | 'low';
+        sameFamily?: boolean;
+      }) => {
+        upsertAgentSession(db, {
+          sessionId: params.sid,
+          runtimePlugin: 'kettu',
+          projectKey,
+          cwd: repoDir,
+          branch: 'feature/nertc-key',
+          itemId: params.itemId ?? null,
+          title: `Session ${params.sid}`,
+          model: 'gemini-4-neon',
+          status: 'idle',
+          settled: true,
+        });
+        const ev = db
+          .prepare(
+            `INSERT INTO session_eval (
+               session_id, eval_epoch, item_id, project_key, harness, model_id, model_family,
+               task_kind, end_reason, difficulty_tier, diff_files_count, lines_added, lines_removed,
+               evaluated_at
+             ) VALUES (?, ?, ?, ?, 'kettu', 'gemini-4-neon', 'google', 'coding', 'idle_lease', 'L3', 2, 30, 5, ?)`,
+          )
+          .run(
+            params.sid,
+            `ep-${params.sid}`,
+            params.itemId ?? null,
+            projectKey,
+            params.reviewCreatedAt,
+          );
+        const rev = db
+          .prepare(
+            `INSERT INTO session_eval_review (
+               eval_id, session_id, judge_id, judge_runtime, judge_model, judge_family,
+               same_family, panel_size, snapshot_mode, blind_packet_digest, proposed_difficulty,
+               dimensions_json, findings_json, filtered_no_triple_count, fn_penalized,
+               created_at, updated_at
+             ) VALUES (?, ?, 'judge-claude', 'api:openai-compatible', 'claude-sonnet-5-5', 'anthropic',
+               ?, 2, 'live_workspace', 'dig-1', 'L3', ?, ?, 0, 0, ?, ?)`,
+          )
+          .run(
+            Number(ev.lastInsertRowid),
+            params.sid,
+            params.sameFamily ? 1 : 0,
+            JSON.stringify([
+              {
+                dimension: 'problem_solving',
+                baseAnchorScore: 3,
+                penalizedByFindingIds: ['F1'],
+                confidence: params.confidence ?? 'high',
+                evidenceRefs: [{ kind: 'file', ref: params.filePath, line: params.lineStart }],
+                rationale: '存在高危漏传问题',
+              },
+            ]),
+            JSON.stringify([
+              {
+                findingId: 'F1',
+                severity: 'must_fix',
+                title: params.title,
+                filePath: params.filePath,
+                lineStart: params.lineStart,
+                trigger: '老师进入教室初始化辅助引擎时',
+                consequence: '辅助引擎初始化失败，导致无法正常进房',
+              },
+            ]),
+            params.reviewCreatedAt,
+            params.reviewCreatedAt,
+          );
+        return { evalId: Number(ev.lastInsertRowid), reviewId: Number(rev.lastInsertRowid) };
+      };
+
+      // 1. Pre-cutover legacy review MUST NOT be auto-escalated (prevents historical backlog burst)
+      seedReviewedCodingSession({
+        sid: 'sess-before-cutover',
+        reviewCreatedAt: isoAt(-120_000),
+        filePath: 'src/legacy.ts',
+        lineStart: 1,
+        title: '历史遗留高危问题',
+      });
+
+      // 2. Oldest post-cutover high-confidence must_fix (#3 in recency) -> blocked by daily cap = 2
+      seedReviewedCodingSession({
+        sid: 'sess-esc-3',
+        reviewCreatedAt: isoAt(-30_000),
+        filePath: 'src/third.ts',
+        lineStart: 1,
+        title: '第三条超出每日上限的高危问题',
+      });
+
+      // 3. Second newest post-cutover must_fix -> auto-escalated (2/2)
+      seedReviewedCodingSession({
+        sid: 'sess-esc-2',
+        reviewCreatedAt: isoAt(-20_000),
+        filePath: 'src/trivial.ts',
+        lineStart: 1,
+        title: '录制连续失败后静默吞错不提示',
+      });
+
+      // 4. Newest post-cutover must_fix (linked to parentReq) -> auto-escalated first (1/2)
+      seedReviewedCodingSession({
+        sid: 'sess-esc-1',
+        itemId: parentReq.id,
+        reviewCreatedAt: isoAt(-10_000),
+        filePath: 'src/base.ts',
+        lineStart: 10,
+        title: '老师进教室时子引擎漏传密钥',
+      });
+
+      const dispatchedCalls: Array<{ itemId: string; prompt: string; origin: string }> = [];
+      let dispatchSeq = 0;
+      const mockDispatcher: EvalEscalationDispatcher = async (input) => {
+        dispatchSeq += 1;
+        const spawnedSid = `kettu-fix-${dispatchSeq}`;
+        upsertAgentSession(db, {
+          sessionId: spawnedSid,
+          runtimePlugin: 'kettu',
+          origin: input.origin,
+          projectKey: input.projectKey,
+          cwd: input.cwd,
+          branch: input.baseBranch,
+          itemId: input.itemId,
+          title: input.title,
+          status: 'running',
+          settled: false,
+        });
+        dispatchedCalls.push({ itemId: input.itemId, prompt: input.prompt, origin: input.origin });
+        return { sessionId: spawnedSid, runtimeId: 'kettu' };
+      };
+
+      const drain1 = await drainPendingEvalEscalations(db, {
+        evalConfigOverride: {
+          enabled: true,
+          autoEscalateMustFix: true,
+          autoEscalateDailyLimit: 2,
+        },
+        now: new Date(nowMs),
+        dispatchSession: mockDispatcher,
+      });
+
+      expect(drain1.escalatedCount).toBe(2);
+      expect(dispatchedCalls).toHaveLength(2);
+      expect(dispatchedCalls[0]?.origin).toBe('navmark_auto');
+      expect(dispatchedCalls[0]?.prompt).toContain('独立源码审核');
+      expect(dispatchedCalls[0]?.prompt).toContain('严禁 `git push`');
+
+      // Verify pre-cutover AND 3rd session (beyond daily cap=2) were NOT auto-escalated
+      const legacyDetail = getSessionEvalDetail(db, 'sess-before-cutover');
+      expect(legacyDetail?.reviews[0]?.findings[0]?.escalatedItemId).toBeUndefined();
+      expect(
+        getSessionEvalDetail(db, 'sess-esc-3')?.reviews[0]?.findings[0]?.escalatedItemId,
+      ).toBeUndefined();
+
+      // Verify escalated session detail exposes linked Bug ID and created blocking item_relation
+      const esc1Detail = getSessionEvalDetail(db, 'sess-esc-1');
+      const esc1BugId = esc1Detail?.reviews[0]?.findings[0]?.escalatedItemId;
+      expect(esc1BugId).toMatch(/^BUG-/);
+      const relRow = db
+        .prepare<{ kind: string; blocking: number }>(
+          'SELECT kind, blocking FROM item_relation WHERE source_item_id = ? AND target_item_id = ?',
+        )
+        .get(esc1BugId!, parentReq.id);
+      expect(relRow).toEqual({ kind: 'affects', blocking: 1 });
+
+      // Idempotency: re-running drain on the same day produces 0 duplicate escalations
+      const drain2 = await drainPendingEvalEscalations(db, {
+        evalConfigOverride: {
+          enabled: true,
+          autoEscalateMustFix: true,
+          autoEscalateDailyLimit: 2,
+        },
+        now: new Date(nowMs + 1000),
+        dispatchSession: mockDispatcher,
+      });
+      expect(drain2.escalatedCount).toBe(0);
+
+      // Anti-recursion (Depth = 1): when the spawned fix session `kettu-fix-1` is later reviewed
+      // and gets another must_fix, it MUST NEVER auto-escalate again!
+      expect(isEvalEscalationDescendant(db, 'kettu-fix-1', esc1BugId!)).toBe(true);
+      const childEv = db
+        .prepare(
+          `INSERT INTO session_eval (
+             session_id, eval_epoch, item_id, project_key, harness, model_id, model_family,
+             task_kind, end_reason, difficulty_tier, diff_files_count, lines_added, lines_removed,
+             evaluated_at
+           ) VALUES ('kettu-fix-1', 'ep-child-1', ?, ?, 'kettu', 'gemini-4-neon', 'google', 'coding', 'idle_lease', 'L3', 1, 10, 2, ?)`,
+        )
+        .run(esc1BugId!, projectKey, isoAt(2000));
+      db.prepare(
+        `INSERT INTO session_eval_review (
+           eval_id, session_id, judge_id, judge_runtime, judge_model, judge_family,
+           same_family, panel_size, snapshot_mode, blind_packet_digest, proposed_difficulty,
+           dimensions_json, findings_json, filtered_no_triple_count, fn_penalized,
+           created_at, updated_at
+         ) VALUES (?, 'kettu-fix-1', 'judge-claude', 'api:openai-compatible', 'claude-sonnet-5-5', 'anthropic',
+           0, 1, 'live_workspace', 'dig-child', 'L3', ?, ?, 0, 0, ?, ?)`,
+      ).run(
+        Number(childEv.lastInsertRowid),
+        JSON.stringify([
+          {
+            dimension: 'problem_solving',
+            baseAnchorScore: 3,
+            penalizedByFindingIds: ['F1'],
+            confidence: 'high',
+            evidenceRefs: [],
+            rationale: '修复后仍有边界问题',
+          },
+        ]),
+        JSON.stringify([
+          {
+            findingId: 'F1',
+            severity: 'must_fix',
+            title: '子修复会话二次发现的问题',
+            filePath: 'src/base.ts',
+            lineStart: 12,
+            trigger: '边界输入',
+            consequence: '可能异常',
+          },
+        ]),
+        isoAt(2000),
+        isoAt(2000),
+      );
+      const childDetail = getSessionEvalDetail(db, 'kettu-fix-1')!;
+      const childSel = selectAutoEscalationFindings(db, childDetail, { ignoreCutover: true });
+      expect(childSel.eligible).toBe(false);
+      expect(childSel.reason).toBe('recursion_depth_guard');
+
+      // Manual escalation bypasses cutover & daily cap so users can escalate legacy findings on demand
+      const legacyReviewId = legacyDetail!.reviews[0]!.id;
+      const manualRes = await escalateEvalFindingsToBug(db, {
+        sessionId: 'sess-before-cutover',
+        mode: 'manual',
+        findingRefs: [{ reviewId: legacyReviewId, findingId: 'F1' }],
+        dispatchSession: mockDispatcher,
+      });
+      expect(manualRes.escalated).toBe(true);
+      expect(manualRes.item?.kind).toBe('bug');
+      expect(manualRes.evalDetail?.reviews[0]?.findings[0]?.escalatedItemId).toBe(
+        manualRes.item?.id,
+      );
+
+      // Re-clicking manual escalate on the same finding returns alreadyEscalated=true without creating a second Bug
+      const manualDup = await escalateEvalFindingsToBug(db, {
+        sessionId: 'sess-before-cutover',
+        mode: 'manual',
+        findingRefs: [{ reviewId: legacyReviewId, findingId: 'F1' }],
+        dispatchSession: mockDispatcher,
+      });
+      expect(manualDup.escalated).toBe(false);
+      expect(manualDup.alreadyEscalated).toBe(true);
+      expect(manualDup.item?.id).toBe(manualRes.item?.id);
+
+      // System eval settings HTTP endpoint persists autoEscalateMustFix & autoEscalateDailyLimit
+      const app = createApp(db);
+      const putRes = await app.request('/api/system/eval', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ autoEscalateMustFix: true, autoEscalateDailyLimit: 2 }),
+      });
+      expect(putRes.status).toBe(200);
+      const putBody = (await putRes.json()) as {
+        eval: { autoEscalateMustFix?: boolean; autoEscalateDailyLimit?: number };
+      };
+      expect(putBody.eval.autoEscalateMustFix).toBe(true);
+      expect(putBody.eval.autoEscalateDailyLimit).toBe(2);
     } finally {
       db.close();
     }

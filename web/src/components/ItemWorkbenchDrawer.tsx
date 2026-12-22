@@ -1641,6 +1641,7 @@ export function ItemWorkbenchDrawer({
                         if (item) void loadDetail(item.id, true);
                         onChanged?.();
                       }}
+                      onNavigate={onNavigate}
                       onNotice={onNotice}
                     />
                   )}

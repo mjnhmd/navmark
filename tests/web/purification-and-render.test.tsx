@@ -882,6 +882,7 @@ describe('web/ Workbench 2.0 purification, schema-driven components & bilingual 
                     lineStart: 873,
                     trigger: '超过 2.5 秒后接口才返回成功结果',
                     consequence: '后续录制仍沿用旧默认 Key',
+                    escalatedItemId: 'BUG-099',
                   },
                   {
                     findingId: 'F2',
@@ -973,6 +974,8 @@ describe('web/ Workbench 2.0 purification, schema-driven components & bilingual 
     expect(cardHtml).toContain('1.5★');
     expect(cardHtml).toContain('eval-score-strip');
     expect(cardHtml).toContain('缺少原始任务说明和本地验证记录');
+    expect(cardHtml).toContain('转 Bug 修复');
+    expect(cardHtml).toContain('已转 BUG-099 →');
     expect(cardHtml).toContain('点「瞎挑刺」自动恢复被扣星级');
     expect(cardHtml).toContain('查看触发条件与代码位置');
     expect(cardHtml).not.toContain('eval-dim-grid-4');

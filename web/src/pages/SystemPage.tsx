@@ -169,6 +169,8 @@ export function SystemPage({
   const [evalIdleMinutes, setEvalIdleMinutes] = useState(20);
   const [evalMinDifficulty, setEvalMinDifficulty] = useState<EvalDifficultyTier>('L2');
   const [evalDailyTokenLimit, setEvalDailyTokenLimit] = useState(1_500_000);
+  const [evalAutoEscalateMustFix, setEvalAutoEscalateMustFix] = useState(true);
+  const [evalAutoEscalateDailyLimit, setEvalAutoEscalateDailyLimit] = useState(2);
   const [savingEval, setSavingEval] = useState(false);
 
   // Tab 4: Plugins, AI Plugin Builder & Schedule state
@@ -255,6 +257,8 @@ export function SystemPage({
         setEvalIdleMinutes(res.eval.idleMinutes);
         setEvalMinDifficulty(res.eval.minDifficultyForJudges);
         setEvalDailyTokenLimit(res.eval.dailyTokenLimit);
+        setEvalAutoEscalateMustFix(res.eval.autoEscalateMustFix !== false);
+        setEvalAutoEscalateDailyLimit(res.eval.autoEscalateDailyLimit ?? 2);
       })
       .catch(() => {});
   }, [load]);
@@ -689,6 +693,11 @@ export function SystemPage({
         idleMinutes: Math.max(1, Math.min(240, Math.round(evalIdleMinutes || 20))),
         minDifficultyForJudges: evalMinDifficulty,
         dailyTokenLimit: Math.max(0, Math.round(evalDailyTokenLimit || 0)),
+        autoEscalateMustFix: evalAutoEscalateMustFix,
+        autoEscalateDailyLimit: Math.max(
+          0,
+          Math.min(20, Math.round(evalAutoEscalateDailyLimit ?? 2)),
+        ),
         ...override,
       };
       const res = await saveSystemEvalApi(payload);
@@ -697,6 +706,8 @@ export function SystemPage({
       setEvalIdleMinutes(res.eval.idleMinutes);
       setEvalMinDifficulty(res.eval.minDifficultyForJudges);
       setEvalDailyTokenLimit(res.eval.dailyTokenLimit);
+      setEvalAutoEscalateMustFix(res.eval.autoEscalateMustFix !== false);
+      setEvalAutoEscalateDailyLimit(res.eval.autoEscalateDailyLimit ?? 2);
       setEvalInfo((prev) =>
         prev
           ? { ...prev, eval: res.eval, tokenBudget: res.tokenBudget }
@@ -1998,6 +2009,45 @@ export function SystemPage({
                     value={evalDailyTokenLimit}
                     onChange={(e) => setEvalDailyTokenLimit(Number(e.target.value))}
                   />
+                </div>
+
+                <div className="sys-ai-row-2">
+                  <div className="field">
+                    <label className="checkbox-line" htmlFor="eval-auto-escalate">
+                      <input
+                        id="eval-auto-escalate"
+                        type="checkbox"
+                        checked={evalAutoEscalateMustFix}
+                        onChange={(e) => setEvalAutoEscalateMustFix(e.target.checked)}
+                      />
+                      <span>
+                        {pick(
+                          'Auto-promote high-confidence Must-Fix defects into Bug & dispatch session',
+                          '高危缺陷（必须修复）自动转为 Bug 并派单核实修复',
+                        )}
+                      </span>
+                    </label>
+                    <small className="muted">
+                      {pick(
+                        'Launches a verification-first session (confirms source before editing, depth=1 anti-loop, never git push).',
+                        '跨家族评委高置信发现必须修复缺陷时，自动建高优 Bug 并调起会话先核实源码再修复验证（深度 1 防套娃，绝不 push）。',
+                      )}
+                    </small>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="eval-auto-escalate-limit">
+                      {pick('Daily Auto-Escalation Cap', '高危缺陷每日自动派单上限')}
+                    </label>
+                    <input
+                      id="eval-auto-escalate-limit"
+                      type="number"
+                      min={0}
+                      max={20}
+                      className="input mono"
+                      value={evalAutoEscalateDailyLimit}
+                      onChange={(e) => setEvalAutoEscalateDailyLimit(Number(e.target.value))}
+                    />
+                  </div>
                 </div>
 
                 <div className="sys-action-bar">

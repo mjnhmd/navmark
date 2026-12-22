@@ -38,6 +38,7 @@ import {
 export const INSTALLATION_VERSION = 1;
 export const DEFAULT_EVAL_DAILY_TOKEN_LIMIT = 1_500_000;
 export const DEFAULT_EVAL_IDLE_MINUTES = 20;
+export const DEFAULT_EVAL_AUTO_ESCALATE_DAILY_LIMIT = 2;
 
 export const DEFAULT_CANDIDATE_ROOTS = [
   '~/code',
@@ -198,6 +199,8 @@ export function defaultEvalConfig(): InstallationEvalConfig {
     dailyTokenLimit: DEFAULT_EVAL_DAILY_TOKEN_LIMIT,
     cliCrossJudge: false,
     judges: [],
+    autoEscalateMustFix: true,
+    autoEscalateDailyLimit: DEFAULT_EVAL_AUTO_ESCALATE_DAILY_LIMIT,
   };
 }
 
@@ -228,6 +231,17 @@ export function normalizeEvalConfig(
       ? obj.dailyTokenLimit
       : base.dailyTokenLimit;
   const cliCrossJudge = obj.cliCrossJudge === true;
+  const autoEscalateMustFix =
+    typeof obj.autoEscalateMustFix === 'boolean'
+      ? obj.autoEscalateMustFix
+      : (base.autoEscalateMustFix ?? true);
+  const autoEscalateDailyLimit =
+    typeof obj.autoEscalateDailyLimit === 'number' &&
+    Number.isSafeInteger(obj.autoEscalateDailyLimit) &&
+    obj.autoEscalateDailyLimit >= 0 &&
+    obj.autoEscalateDailyLimit <= 20
+      ? obj.autoEscalateDailyLimit
+      : (base.autoEscalateDailyLimit ?? DEFAULT_EVAL_AUTO_ESCALATE_DAILY_LIMIT);
 
   const judges: EvalJudgeConfig[] = [];
   if (Array.isArray(obj.judges)) {
@@ -291,6 +305,8 @@ export function normalizeEvalConfig(
     dailyTokenLimit,
     cliCrossJudge,
     judges,
+    autoEscalateMustFix,
+    autoEscalateDailyLimit,
   };
 }
 

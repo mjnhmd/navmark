@@ -928,6 +928,7 @@ export function EvaluationPanel({
                                 }));
                                 void refreshLatestRef.current();
                               }}
+                              onNavigate={onNavigate}
                               onNotice={onNotice}
                             />
                           ) : (

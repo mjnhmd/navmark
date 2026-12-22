@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   describeError,
+  escalateEvalFindingApi,
   getSessionEvalApi,
   localizeSessionEvalApi,
   runSessionEvalApi,
@@ -460,6 +461,7 @@ export interface SessionEvalCardProps {
   compact?: boolean;
   onDetailUpdated: (next: SessionEvalDetail) => void;
   onOutcomeUpdated?: (outcome: HumanOutcome) => void;
+  onNavigate?: (to: string) => void;
   onNotice?: (message: string) => void;
 }
 
@@ -472,6 +474,7 @@ export function SessionEvalCard({
   compact = false,
   onDetailUpdated,
   onOutcomeUpdated,
+  onNavigate,
   onNotice,
 }: SessionEvalCardProps) {
   const { locale, t, pick } = useI18n();
@@ -622,6 +625,45 @@ export function SessionEvalCard({
               '暂无法自动转为中文（请检查系统设置中的大脑 AI 配置）。',
             ),
       );
+    } catch (err) {
+      onNotice?.(describeError(err).text);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleEscalateFinding = async (reviewId: number, findingId: string) => {
+    const key = `escalate:${reviewId}:${findingId}`;
+    setBusyKey(key);
+    try {
+      const res = await escalateEvalFindingApi(sessionId, {
+        reviewId,
+        findingId,
+        locale,
+      });
+      if (res.evalDetail) {
+        onDetailUpdated(res.evalDetail);
+      }
+      if (res.alreadyEscalated && res.item) {
+        onNotice?.(
+          pick(
+            `Already linked to ${res.item.id}.`,
+            `该问题已关联 ${res.item.id}，可在工作台查看进展。`,
+          ),
+        );
+      } else if (res.item) {
+        onNotice?.(
+          res.dispatchedSessionId
+            ? pick(
+                `Created ${res.item.id} and launched an agent session to verify & fix.`,
+                `已转为 ${res.item.id} 并调起会话核实与修复。`,
+              )
+            : pick(
+                `Created ${res.item.id} in Workbench.`,
+                `已转为 ${res.item.id} 加入工作台。`,
+              ),
+        );
+      }
     } catch (err) {
       onNotice?.(describeError(err).text);
     } finally {
@@ -915,8 +957,8 @@ export function SessionEvalCard({
               {sortedFindings.length > 0 && localLaunchEnabled ? (
                 <span className="muted eval-findings-hint">
                   {pick(
-                    'Marking "False Positive" restores deducted stars automatically.',
-                    '点「瞎挑刺」自动恢复被扣星级',
+                    'Promote real issues to Bug to auto-verify & fix; "False Positive" restores stars.',
+                    '高危问题支持转 Bug 调起会话核实修复；点「瞎挑刺」自动恢复被扣星级',
                   )}
                 </span>
               ) : null}
@@ -1021,6 +1063,39 @@ export function SessionEvalCard({
 
                       {localLaunchEnabled ? (
                         <div className="eval-finding-actions">
+                          {finding.escalatedItemId ? (
+                            <button
+                              type="button"
+                              className="eval-chip-btn is-escalated"
+                              onClick={() =>
+                                onNavigate?.(`/items/${encodeURIComponent(finding.escalatedItemId!)}`)
+                              }
+                            >
+                              {pick(
+                                `Linked ${finding.escalatedItemId} →`,
+                                `已转 ${finding.escalatedItemId} →`,
+                              )}
+                            </button>
+                          ) : !isFp && evalRec.projectKey ? (
+                            <button
+                              type="button"
+                              className={`eval-chip-btn${
+                                finding.severity === 'must_fix' ? ' is-escalate' : ''
+                              }`}
+                              disabled={Boolean(busyKey)}
+                              title={pick(
+                                'Create a real Bug item and launch an agent session to verify source code and fix if confirmed',
+                                '转为真实 Bug 并调起会话先核实源码，确认无误后自动修复验证（绝不自动 push）',
+                              )}
+                              onClick={() =>
+                                void handleEscalateFinding(rev.id, finding.findingId)
+                              }
+                            >
+                              {busyKey === `escalate:${rev.id}:${finding.findingId}`
+                                ? pick('Promoting…', '转单中…')
+                                : pick('Turn into Bug', '转 Bug 修复')}
+                            </button>
+                          ) : null}
                           <button
                             type="button"
                             className={`eval-chip-btn${isConfirmed ? ' is-ok' : ''}`}
