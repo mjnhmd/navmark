@@ -5,9 +5,7 @@ import {
   getSessionEvalApi,
   getSystemEvalApi,
   listEvalSessionSummariesApi,
-  updateSessionHumanOutcomeApi,
   type EvalDifficultyTier,
-  type EvalDimensionKey,
   type EvalJudgeConfig,
   type EvalLeaderboardSummary,
   type EvalSessionSummary,
@@ -15,7 +13,6 @@ import {
   type EvalSessionSummaryFilter,
   type EvalSessionSummaryResponse,
   type ExperienceResponse,
-  type HumanOutcome,
   type Rule,
   type SessionEvalDetail,
 } from '../api';
@@ -25,18 +22,15 @@ import { EvalMemoryPanel } from './EvalMemoryPanel';
 import { EvalModelComparison, type EvalDrilldownTarget } from './EvalModelComparison';
 import {
   computeOverallEvalScore,
-  difficultyGroupLabel,
+  describeSessionCheckupVerdict,
   formatModelDisplayName,
   formatSessionDisplayTitle,
-  humanOutcomeLabel,
   SessionEvalCard,
-  shortDimLabel,
 } from './SessionEvalCard';
 
 type EvalSubView = 'recent' | 'models' | 'memory';
 
 const PAGE_SIZE = 10;
-const DIMS: EvalDimensionKey[] = ['understanding', 'tool_use', 'reasoning', 'problem_solving'];
 
 function repoShortName(projectKey: string | null): string {
   if (!projectKey) return '';
@@ -115,7 +109,7 @@ export function EvaluationPanel({
   const { locale, t, pick } = useI18n();
 
   const [subView, setSubView] = useState<EvalSubView>('recent');
-  const [filter, setFilter] = useState<EvalSessionSummaryFilter>('reviewed');
+  const [filter, setFilter] = useState<EvalSessionSummaryFilter>('issues');
   const [modelFilter, setModelFilter] = useState<string>('');
   const [difficultyGroup, setDifficultyGroup] =
     useState<EvalSessionSummaryDifficultyGroup>('all');
@@ -137,10 +131,12 @@ export function EvaluationPanel({
       { loading?: boolean; localizing?: boolean; error?: string; data?: SessionEvalDetail | null }
     >
   >({});
-  const [quickBusySession, setQuickBusySession] = useState<string | null>(null);
 
   const [configuredJudges, setConfiguredJudges] = useState<EvalJudgeConfig[]>([]);
   const [evalEnabled, setEvalEnabled] = useState<boolean>(true);
+  const [autoEscalateEnabled, setAutoEscalateEnabled] = useState<boolean>(true);
+  const [autoEscalateLimit, setAutoEscalateLimit] = useState<number>(2);
+
   const didInitialAutoExpand = useRef(false);
   const didAutoFallbackEmpty = useRef(false);
   const summaryReqGuardRef = useRef(createSummaryRequestGuard());
@@ -148,12 +144,10 @@ export function EvaluationPanel({
   const expandedSessionIdRef = useRef<string | null>(null);
   const activeWindowDaysRef = useRef<7 | 30>(windowDays);
   const prevRefreshSignalRef = useRef<number | undefined>(refreshSignal);
-  const detailsMapRef = useRef(detailsMap);
 
   loadedCountRef.current = Math.max(PAGE_SIZE, items.length);
   expandedSessionIdRef.current = expandedSessionId;
   activeWindowDaysRef.current = windowDays;
-  detailsMapRef.current = detailsMap;
 
   const loadSessionDetail = useCallback(
     async (sessionId: string, force = false, pollAttempt = 0) => {
@@ -228,14 +222,13 @@ export function EvaluationPanel({
         setSummaryRes(res);
         setListError(null);
 
-        // Cold-start friendliness: if initial default "reviewed" tab has 0 reviewed sessions
-        // but there ARE evaluated sessions, automatically fall back once to "all" so user sees work immediately.
+        // Cold-start friendliness: if default "issues" view is clean (0 issues),
+        // fall back cleanly to "reviewed", or "all" if no reviews yet.
         if (
           !opts.append &&
           !didAutoFallbackEmpty.current &&
-          activeFilter === 'reviewed' &&
+          activeFilter === 'issues' &&
           res.evals.length === 0 &&
-          res.counts.evaluated > 0 &&
           !modelFilter &&
           !judgeFilter &&
           !projectFilter &&
@@ -243,8 +236,14 @@ export function EvaluationPanel({
           difficultyGroup === 'all'
         ) {
           didAutoFallbackEmpty.current = true;
-          setFilter('all');
-          return;
+          if (res.counts.reviewed > 0) {
+            setFilter('reviewed');
+            return;
+          }
+          if (res.counts.evaluated > 0) {
+            setFilter('all');
+            return;
+          }
         }
 
         if (opts.append) {
@@ -254,7 +253,7 @@ export function EvaluationPanel({
           });
         } else {
           setItems(res.evals);
-          if (!didInitialAutoExpand.current && res.evals.length > 0) {
+          if (!didInitialAutoExpand.current && res.evals.length > 0 && activeFilter === 'issues') {
             didInitialAutoExpand.current = true;
             const firstId = res.evals[0]!.sessionId;
             setExpandedSessionId(firstId);
@@ -315,6 +314,10 @@ export function EvaluationPanel({
         if (cancelled) return;
         setConfiguredJudges(res.eval.judges ?? []);
         setEvalEnabled(res.eval.enabled !== false);
+        setAutoEscalateEnabled(res.eval.autoEscalateMustFix !== false);
+        setAutoEscalateLimit(
+          typeof res.eval.autoEscalateDailyLimit === 'number' ? res.eval.autoEscalateDailyLimit : 2,
+        );
       })
       .catch(() => {
         // optional local metadata
@@ -348,29 +351,6 @@ export function EvaluationPanel({
     void loadSessionDetail(sessionId);
   };
 
-  const handleQuickOutcome = async (sessionId: string, outcome: HumanOutcome) => {
-    setQuickBusySession(sessionId);
-    try {
-      await updateSessionHumanOutcomeApi(sessionId, outcome);
-      onNotice?.(
-        pick(
-          `Updated acceptance to "${humanOutcomeLabel(outcome, pick)}".`,
-          `已将验收状态更新为「${humanOutcomeLabel(outcome, pick)}」。`,
-        ),
-      );
-      const shouldReloadDetail =
-        expandedSessionIdRef.current === sessionId || Boolean(detailsMapRef.current[sessionId]?.data);
-      await Promise.all([
-        shouldReloadDetail ? loadSessionDetail(sessionId, true) : Promise.resolve(),
-        refreshLatestRef.current(),
-      ]);
-    } catch (err) {
-      onNotice?.(describeError(err).text);
-    } finally {
-      setQuickBusySession(null);
-    }
-  };
-
   const handleDrilldown = (target: EvalDrilldownTarget) => {
     const next = resolveEvalDrilldownState(target);
     setSubView('recent');
@@ -401,12 +381,23 @@ export function EvaluationPanel({
     sessionsWithPendingFindings: 0,
   };
 
+  const health = summaryRes?.health ?? {
+    sessionsWithIssues: counts.sessionsWithPendingFindings,
+    activeFindings: counts.pendingFindings,
+    mustFixFindings: 0,
+    escalatedSessions: 0,
+    escalatedBugs: 0,
+  };
+
+  const isLegacyFilter = filter === 'pending_findings' || filter === 'pending_outcome';
+
   const hasSecondaryFilter = Boolean(
     modelFilter ||
       judgeFilter ||
       projectFilter ||
       difficultyTierFilter ||
-      difficultyGroup !== 'all',
+      difficultyGroup !== 'all' ||
+      isLegacyFilter,
   );
 
   const availableModels = useMemo(() => {
@@ -433,10 +424,53 @@ export function EvaluationPanel({
 
   return (
     <div className="evo-panel-stack eval-hub">
-      {/* 1. Eval Hero 3-Cell Summary */}
-      <section className="eval-hero-grid" aria-label={pick('Evaluation Overview', '评测概览')}>
+      {/* 1. Plain Purpose Banner — explains what this page does in 1 line */}
+      <section className="eval-purpose-bar" aria-label={pick('AI Code Checkup', 'AI 代码体检说明')}>
+        <div className="eval-purpose-copy">
+          <strong>{pick('AI Code Checkup', 'AI 代码体检中心')}</strong>
+          <p className="muted">
+            {pick(
+              'Cross-family models silently inspect your AI coding sessions in the background. High-confidence blockers auto-promote to Bugs for verification & fixing; clean sessions stay out of your way.',
+              '后台自动用跨家族模型体检你的 AI 编码会话；发现高危隐患自动转 Bug 核实修复，其余静默归档，无需逐条人工打卡。',
+            )}
+          </p>
+        </div>
+
+        <div className="eval-purpose-status">
+          {!evalEnabled ? (
+            <span className="eval-status-dot is-off">
+              {pick('Auto checkup paused', '自动体检已暂停')}
+            </span>
+          ) : autoEscalateEnabled && autoEscalateLimit > 0 ? (
+            <span className="eval-status-dot is-on">
+              {pick(
+                `Auto-Bug ON (up to ${autoEscalateLimit}/day)`,
+                `高危自动转 Bug 已开启（每日上限 ${autoEscalateLimit} 单）`,
+              )}
+            </span>
+          ) : (
+            <span className="eval-status-dot is-muted">
+              {pick('Auto-Bug OFF (manual promote only)', '高危自动转 Bug 已关闭')}
+            </span>
+          )}
+          {localLaunchEnabled ? (
+            <button
+              type="button"
+              className="eval-link-btn"
+              onClick={() => onNavigate('/system')}
+            >
+              {pick('Adjust rules →', '调整规则 →')}
+            </button>
+          ) : null}
+        </div>
+      </section>
+
+      {/* 2. 3-Card Patrol Summary (What the system did for you, NOT homework for you) */}
+      <section className="eval-hero-grid" aria-label={pick('Checkup Overview', '体检战报')}>
         <article className="eval-hero-cell">
-          <span className="eval-hero-label">{pick('Evaluated Sessions', '已评测')}</span>
+          <span className="eval-hero-label">
+            {pick(`Sessions Checked (${windowDays}d)`, `近 ${windowDays} 天自动巡检`)}
+          </span>
           <strong className="mono eval-hero-value">
             {counts.evaluated}
             <span className="eval-hero-unit">{pick(' sessions', ' 场')}</span>
@@ -444,78 +478,99 @@ export function EvaluationPanel({
           <div className="eval-hero-foot">
             <span className="muted">
               {pick(
-                `${counts.reviewed} reviewed by judges`,
-                `其中 ${counts.reviewed} 场已完成评审`,
+                `${counts.reviewed} deeply inspected by cross-family judges`,
+                `其中 ${counts.reviewed} 场已完成跨家族深度体检`,
               )}
             </span>
           </div>
         </article>
 
-        <article className="eval-hero-cell">
-          <span className="eval-hero-label">{pick('Awaiting Acceptance', '待验收')}</span>
+        <article className={`eval-hero-cell${health.escalatedBugs > 0 ? ' is-accent' : ''}`}>
+          <span className="eval-hero-label">
+            {pick('Auto / Promoted to Bug', '已转 Bug 跟踪修复')}
+          </span>
           <strong className="mono eval-hero-value">
-            {counts.pendingOutcome}
-            <span className="eval-hero-unit">{pick(' sessions', ' 场')}</span>
+            {health.escalatedBugs}
+            <span className="eval-hero-unit">{pick(' bugs', ' 单')}</span>
           </strong>
           <div className="eval-hero-foot">
-            {counts.pendingOutcome > 0 ? (
+            {health.escalatedSessions > 0 ? (
               <button
                 type="button"
                 className="eval-link-btn"
                 onClick={() => {
                   setSubView('recent');
-                  setFilter('pending_outcome');
+                  setFilter('escalated');
                   clearSecondaryFilters();
                 }}
               >
-                {pick('Review & accept →', '去验收 →')}
+                {pick(
+                  `View ${health.escalatedSessions} session(s) →`,
+                  `查看 ${health.escalatedSessions} 场已转单会话 →`,
+                )}
               </button>
             ) : (
-              <span className="muted">{pick('All caught up', '已全部完成验收')}</span>
+              <span className="muted">
+                {pick('No blocking bugs promoted yet', '暂无需派单的阻塞隐患')}
+              </span>
             )}
           </div>
         </article>
 
-        <article className="eval-hero-cell">
+        <article className={`eval-hero-cell${health.mustFixFindings > 0 ? ' is-danger' : ''}`}>
           <span className="eval-hero-label">
-            {pick('Judge Opinions to Review', '待判断的评委意见')}
+            {pick('Active Issues Spotted', '检出有效隐患')}
           </span>
           <strong className="mono eval-hero-value">
-            {counts.pendingFindings}
+            {health.activeFindings}
             <span className="eval-hero-unit">{pick(' items', ' 条')}</span>
           </strong>
           <div className="eval-hero-foot">
-            {counts.pendingFindings > 0 ? (
+            {health.mustFixFindings > 0 ? (
+              <button
+                type="button"
+                className="eval-link-btn is-danger"
+                onClick={() => {
+                  setSubView('recent');
+                  setFilter('issues');
+                  clearSecondaryFilters();
+                }}
+              >
+                {pick(
+                  `${health.mustFixFindings} critical · Inspect →`,
+                  `含 ${health.mustFixFindings} 条高危 · 立即查看 →`,
+                )}
+              </button>
+            ) : health.sessionsWithIssues > 0 ? (
               <button
                 type="button"
                 className="eval-link-btn"
                 onClick={() => {
                   setSubView('recent');
-                  setFilter('pending_findings');
+                  setFilter('issues');
                   clearSecondaryFilters();
                 }}
               >
-                {pick('Review issues →', '查看问题 →')}
+                {pick(
+                  `Across ${health.sessionsWithIssues} session(s) →`,
+                  `涉及 ${health.sessionsWithIssues} 场会话 · 查看 →`,
+                )}
               </button>
             ) : (
-              <button
-                type="button"
-                className="eval-link-btn"
-                onClick={() => setSubView('models')}
-              >
-                {pick('View model comparison →', '查看模型对比 →')}
-              </button>
+              <span className="muted">
+                {pick('All checked code looks clean', '近期体检未发现有效隐患')}
+              </span>
             )}
           </div>
         </article>
       </section>
 
-      {/* 2. Sub-View Segmented Control + Configured Judges Info */}
+      {/* 3. Sub-View Segmented Control + Active Judge Pool */}
       <div className="eval-subnav-bar">
         <div
           className="segmented-control"
           role="tablist"
-          aria-label={pick('Evaluation views', '评测子视图')}
+          aria-label={pick('Checkup views', '体检子视图')}
         >
           <button
             type="button"
@@ -524,8 +579,12 @@ export function EvaluationPanel({
             className={subView === 'recent' ? 'segment-active' : ''}
             onClick={() => setSubView('recent')}
           >
-            {pick('Recent Reviews', '最近评审')}{' '}
-            <span className="mono">({counts.reviewed})</span>
+            {pick('Code Checkup', '代码体检')}{' '}
+            <span className="mono">
+              ({health.sessionsWithIssues > 0
+                ? pick(`${health.sessionsWithIssues} flagged`, `${health.sessionsWithIssues} 场有隐患`)
+                : counts.reviewed})
+            </span>
           </button>
           <button
             type="button"
@@ -548,56 +607,48 @@ export function EvaluationPanel({
         </div>
 
         <div className="eval-judge-pool-note">
-          {!evalEnabled ? (
-            <span className="muted">
-              {pick('Auto review is disabled', '自动评审已关闭')}
-            </span>
-          ) : configuredJudges.length > 0 ? (
+          {configuredJudges.length > 0 ? (
             <span
               className="muted"
               title={pick(
-                'Each session rotates up to 2 cross-family judges automatically.',
-                '每场自动避开选手同家族，轮转抽取最多 2 位跨家族评委参评。',
+                'Each session automatically rotates up to 2 cross-family judges.',
+                '每场自动避开写代码的同系列模型，轮转抽取最多 2 位跨家族模型独立体检。',
               )}
             >
-              {pick('Configured judges', '已配置评委')}：
+              {pick('Checkup models', '体检评委')}：
               <span className="mono">{configuredJudges.map((j) => j.model).join(' · ')}</span>
-              {configuredJudges.length > 2
-                ? pick(' (2 rotated per session)', '（每场轮转 2 位）')
-                : ''}
             </span>
-          ) : null}
-          {localLaunchEnabled ? (
-            <button
-              type="button"
-              className="eval-link-btn"
-              onClick={() => onNavigate('/system')}
-            >
-              {pick('Settings', '评委设置')}
-            </button>
           ) : null}
         </div>
       </div>
 
-      {/* ==================== SUB-VIEW 1: Recent Blind Reviews ==================== */}
+      {/* ==================== SUB-VIEW 1: Code Checkup List ==================== */}
       {subView === 'recent' ? (
-        <section className="evo-card eval-recent-card" aria-label={pick('Recent Reviews', '最近评审')}>
+        <section className="evo-card eval-recent-card" aria-label={pick('Code Checkup', '代码体检记录')}>
           <div className="eval-filter-bar">
-            <div className="experience-project-bar" role="group" aria-label={pick('Session filter', '会话筛选')}>
+            <div className="experience-project-bar" role="group" aria-label={pick('Filter checkups', '体检筛选')}>
               {(
                 [
-                  { id: 'reviewed' as const, label: pick('Reviewed', '已评审'), n: counts.reviewed },
                   {
-                    id: 'pending_findings' as const,
-                    label: pick('Needs Judgment', '待判断'),
-                    n: counts.sessionsWithPendingFindings,
+                    id: 'issues' as const,
+                    label: pick('Issues Found', '有隐患'),
+                    n: health.sessionsWithIssues,
                   },
                   {
-                    id: 'pending_outcome' as const,
-                    label: pick('Awaiting Acceptance', '待验收'),
-                    n: counts.pendingOutcome,
+                    id: 'escalated' as const,
+                    label: pick('Promoted to Bug', '已转 Bug'),
+                    n: health.escalatedSessions,
                   },
-                  { id: 'all' as const, label: pick('All Evaluated', '全部评测'), n: counts.evaluated },
+                  {
+                    id: 'reviewed' as const,
+                    label: pick('All Checked', '全部已体检'),
+                    n: counts.reviewed,
+                  },
+                  {
+                    id: 'all' as const,
+                    label: pick('All Sessions', '全部会话'),
+                    n: counts.evaluated,
+                  },
                 ] as const
               ).map((pill) => (
                 <button
@@ -616,7 +667,7 @@ export function EvaluationPanel({
 
             <details className="eval-filter-popover">
               <summary className="btn btn-quiet">
-                {pick('Filter', '筛选')}
+                {pick('More filters', '更多筛选')}
                 {hasSecondaryFilter ? ' ●' : ''}
               </summary>
               <div className="eval-filter-menu">
@@ -635,7 +686,7 @@ export function EvaluationPanel({
                   </select>
                 </label>
                 <label>
-                  <span>{pick('Difficulty', '任务难度')}</span>
+                  <span>{pick('Task Scope', '任务复杂度')}</span>
                   <select
                     value={difficultyGroup}
                     onChange={(e) => {
@@ -643,7 +694,7 @@ export function EvaluationPanel({
                       setDifficultyTierFilter('');
                     }}
                   >
-                    <option value="all">{pick('All levels', '全部难度')}</option>
+                    <option value="all">{pick('All levels', '全部复杂度')}</option>
                     <option value="routine">{pick('Routine (L1–L2)', '日常任务')}</option>
                     <option value="hard">{pick('Complex (L3–L4)', '高难任务')}</option>
                   </select>
@@ -666,7 +717,10 @@ export function EvaluationPanel({
                   <button
                     type="button"
                     className="btn btn-quiet"
-                    onClick={clearSecondaryFilters}
+                    onClick={() => {
+                      clearSecondaryFilters();
+                      if (isLegacyFilter) setFilter('issues');
+                    }}
                   >
                     {pick('Reset filters', '清空筛选')}
                   </button>
@@ -677,6 +731,24 @@ export function EvaluationPanel({
 
           {hasSecondaryFilter ? (
             <div className="eval-active-chips">
+              {filter === 'pending_outcome' ? (
+                <button
+                  type="button"
+                  className="eval-chip-btn is-active"
+                  onClick={() => setFilter('all')}
+                >
+                  {pick('Status: Observing', '状态：观察中')} ✕
+                </button>
+              ) : null}
+              {filter === 'pending_findings' ? (
+                <button
+                  type="button"
+                  className="eval-chip-btn is-active"
+                  onClick={() => setFilter('issues')}
+                >
+                  {pick('Status: Unreviewed issues', '状态：未处理意见')} ✕
+                </button>
+              ) : null}
               {modelFilter ? (
                 <button
                   type="button"
@@ -695,7 +767,7 @@ export function EvaluationPanel({
                     setDifficultyGroup('all');
                   }}
                 >
-                  {pick('Tier', '难度')}: {difficultyTierFilter} ✕
+                  {pick('Tier', '复杂度')}: {difficultyTierFilter} ✕
                 </button>
               ) : difficultyGroup !== 'all' ? (
                 <button
@@ -718,7 +790,7 @@ export function EvaluationPanel({
                     setJudgeCrossFamilyOnly(false);
                   }}
                 >
-                  {pick('Judge', '评委')}: {judgeFilter} ✕
+                  {pick('Judge', '体检模型')}: {judgeFilter} ✕
                 </button>
               ) : null}
               {projectFilter ? (
@@ -736,7 +808,7 @@ export function EvaluationPanel({
           {listError ? (
             <div className="eval-error-state">
               <span>
-                {pick('Failed to load evaluation list:', '加载评测列表失败：')} {listError}
+                {pick('Failed to load checkup list:', '加载体检记录失败：')} {listError}
               </span>
               <button
                 type="button"
@@ -753,61 +825,71 @@ export function EvaluationPanel({
           ) : items.length === 0 ? (
             <div className="eval-empty-inline">
               <p className="muted">
-                {filter === 'reviewed'
+                {filter === 'issues'
                   ? pick(
-                      'No reviewed sessions in this window yet.',
-                      '当前窗口内暂无已完成的评审记录。',
+                      'No active code issues spotted in this window — everything checked passed cleanly.',
+                      '当前窗口内没有检出未处理的代码隐患，已体检的会话均正常通过。',
                     )
-                  : filter === 'pending_findings'
+                  : filter === 'escalated'
                     ? pick(
-                        'All judge opinions have been reviewed.',
-                        '当前没有待判断的评委意见。',
+                        'No checkup issues have been promoted to Bugs in this window yet.',
+                        '当前窗口内暂无转为真实 Bug 的体检隐患。',
                       )
-                    : filter === 'pending_outcome'
-                      ? pick('All sessions have been accepted or triaged.', '当前没有待验收的会话。')
-                      : pick('No evaluated sessions match the current filters.', '当前筛选条件下暂无评测会话。')}
+                    : filter === 'reviewed'
+                      ? pick(
+                          'No deeply checked sessions in this window yet.',
+                          '当前窗口内暂无已完成深度体检的记录。',
+                        )
+                      : pick(
+                          'No sessions match the current filters.',
+                          '当前筛选条件下暂无会话记录。',
+                        )}
               </p>
               {filter !== 'all' && counts.evaluated > 0 ? (
                 <button
                   type="button"
                   className="btn btn-quiet"
                   onClick={() => {
-                    setFilter('all');
+                    setFilter(filter === 'issues' && counts.reviewed > 0 ? 'reviewed' : 'all');
                     clearSecondaryFilters();
                   }}
                 >
-                  {pick(`View all ${counts.evaluated} evaluated sessions`, `查看全部 ${counts.evaluated} 场评测`)}
+                  {filter === 'issues' && counts.reviewed > 0
+                    ? pick(`View all ${counts.reviewed} checked sessions`, `查看全部 ${counts.reviewed} 场已体检记录`)
+                    : pick(`View all ${counts.evaluated} sessions`, `查看全部 ${counts.evaluated} 场会话`)}
                 </button>
               ) : null}
             </div>
           ) : (
             <>
-              <div className="eval-session-list">
-                <div className="eval-session-list-head">
-                  <span>{pick('Task & Execution Model', '任务 / 执行模型')}</span>
-                  <span className="eval-col-score-head">{pick('Score', '综合评分')}</span>
-                  <span>{pick('Judge Opinions', '评委意见')}</span>
-                  <span>{pick('Acceptance', '验收')}</span>
-                </div>
-
+              <div className="eval-checkup-list">
                 {items.map((row) => {
                   const isExpanded = expandedSessionId === row.sessionId;
                   const detailState = detailsMap[row.sessionId];
                   const effectiveModel = formatModelDisplayName(row.modelId, row.harness, pick);
                   const displayTitle = formatSessionDisplayTitle(row.title, pick);
-                  const isPendingOutcome = (row.humanOutcome ?? 'pending') === 'pending';
                   const overall = computeOverallEvalScore(row.dimensions);
-                  const dimTooltip = DIMS.map((d) => {
-                    const s = row.dimensions[d].score;
-                    return `${shortDimLabel(d, pick)} ${s !== null ? `${s}★` : '—'}`;
-                  }).join(' · ');
+                  const activeFindingCount = row.activeFindingCount ?? row.findingCount;
+                  const mustFixCount = row.mustFixCount ?? 0;
+                  const shouldFixCount = row.shouldFixCount ?? 0;
+                  const escalatedIds = row.escalatedItemIds ?? [];
+                  const verdict = describeSessionCheckupVerdict(
+                    {
+                      reviewCount: row.reviewCount,
+                      activeFindingCount,
+                      mustFixCount,
+                      shouldFixCount,
+                      overallAvg: overall.avg,
+                    },
+                    pick,
+                  );
 
                   return (
                     <div
                       key={row.sessionId}
-                      className={`eval-session-row-wrap${isExpanded ? ' is-expanded' : ''}`}
+                      className={`eval-session-row-wrap is-tone-${verdict.tone}${isExpanded ? ' is-expanded' : ''}`}
                     >
-                      <div className="eval-session-row">
+                      <div className="eval-checkup-row">
                         <button
                           type="button"
                           className="eval-session-main-btn"
@@ -818,82 +900,41 @@ export function EvaluationPanel({
                             <span className="eval-row-caret muted">{isExpanded ? '▾' : '▸'}</span>
                             <strong className="eval-session-title">{displayTitle}</strong>
                           </div>
+                          {!isExpanded && row.primarySummary ? (
+                            <p className="eval-row-summary">{row.primarySummary}</p>
+                          ) : null}
                           <div className="eval-session-subline">
-                            <span className="mono">{effectiveModel}</span>
-                            <span className="badge">
-                              {difficultyGroupLabel(row.difficultyTier, pick)}
-                            </span>
                             {row.projectKey ? (
-                              <span className="muted">{repoShortName(row.projectKey)}</span>
+                              <span className="eval-row-repo">{repoShortName(row.projectKey)}</span>
                             ) : null}
+                            <span className="mono muted">{effectiveModel}</span>
                             <span className="muted" title={row.evaluatedAt}>
                               {formatTime(row.evaluatedAt)}
                             </span>
                           </div>
                         </button>
 
-                        <div
-                          className="eval-col-score mono"
-                          title={dimTooltip}
-                          onClick={() => handleToggleExpand(row.sessionId)}
-                        >
-                          <span className={`eval-mini-star is-${overall.tone}`}>
-                            {overall.avg !== null ? overall.label : pick('Unreviewed', '未评审')}
-                          </span>
-                        </div>
-
-                        <div className="eval-col-opinions">
-                          {row.reviewCount === 0 ? (
-                            <span className="muted">{pick('Not reviewed', '尚未评审')}</span>
-                          ) : row.pendingFindingCount > 0 ? (
+                        <div className="eval-checkup-status">
+                          {escalatedIds.map((itemId) => (
                             <button
+                              key={itemId}
                               type="button"
-                              className="eval-link-btn"
-                              onClick={() => handleToggleExpand(row.sessionId)}
+                              className="eval-bug-pill"
+                              onClick={() => onNavigate(`/items/${encodeURIComponent(itemId)}`)}
                             >
-                              {pick(
-                                `${row.pendingFindingCount} to judge`,
-                                `${row.pendingFindingCount} 条待判断`,
-                              )}
+                              {pick(`Bug ${itemId} →`, `已转 ${itemId} →`)}
                             </button>
-                          ) : row.findingCount > 0 ? (
-                            <span className="muted">
-                              {pick(`${row.findingCount} judged`, `${row.findingCount} 条已处理`)}
-                            </span>
-                          ) : (
-                            <span className="muted">{pick('No issues', '未发现问题')}</span>
-                          )}
-                        </div>
-
-                        <div className="eval-col-outcome">
-                          {localLaunchEnabled && row.canMarkOutcome && isPendingOutcome && !isExpanded ? (
-                            <div className="eval-inline-outcome">
-                              <button
-                                type="button"
-                                className="eval-chip-btn"
-                                disabled={quickBusySession === row.sessionId}
-                                onClick={() => void handleQuickOutcome(row.sessionId, 'accepted')}
-                              >
-                                {pick('Pass', '通过')}
-                              </button>
-                              <button
-                                type="button"
-                                className="eval-chip-btn"
-                                disabled={quickBusySession === row.sessionId}
-                                onClick={() => void handleQuickOutcome(row.sessionId, 'reworked')}
-                              >
-                                {pick('Rework', '返工')}
-                              </button>
-                            </div>
-                          ) : (
-                            <span
-                              className={`eval-outcome-pill is-${row.humanOutcome ?? 'pending'}`}
-                            >
-                              {row.canMarkOutcome
-                                ? humanOutcomeLabel(row.humanOutcome, pick)
-                                : pick('No record', '暂缺验收记录')}
-                            </span>
-                          )}
+                          ))}
+                          <button
+                            type="button"
+                            className={`eval-verdict-pill is-${verdict.tone}`}
+                            onClick={() => handleToggleExpand(row.sessionId)}
+                          >
+                            {verdict.label}
+                            {verdict.sublabel ? (
+                              <span className="eval-verdict-sub"> · {verdict.sublabel}</span>
+                            ) : null}
+                          </button>
                         </div>
                       </div>
 
@@ -901,7 +942,7 @@ export function EvaluationPanel({
                         <div className="eval-session-expand-body">
                           {detailState?.loading && !detailState?.data ? (
                             <p className="muted" style={{ margin: 0 }}>
-                              {pick('Loading review details…', '正在加载评审详情…')}
+                              {pick('Loading checkup details…', '正在加载体检详情…')}
                             </p>
                           ) : detailState?.error && !detailState?.data ? (
                             <div className="eval-error-state">
@@ -921,6 +962,7 @@ export function EvaluationPanel({
                               canMarkOutcome={row.canMarkOutcome}
                               localLaunchEnabled={localLaunchEnabled}
                               localizing={Boolean(detailState.localizing)}
+                              hideVerdictBadge
                               onDetailUpdated={(next) => {
                                 setDetailsMap((prev) => ({
                                   ...prev,
@@ -933,7 +975,7 @@ export function EvaluationPanel({
                             />
                           ) : (
                             <p className="muted" style={{ margin: 0 }}>
-                              {pick('Evaluation detail unavailable.', '暂无详细评测记录。')}
+                              {pick('Checkup detail unavailable.', '暂无详细体检记录。')}
                             </p>
                           )}
                         </div>

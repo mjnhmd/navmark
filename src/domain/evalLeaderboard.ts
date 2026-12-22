@@ -207,16 +207,24 @@ export function computeEvalLeaderboard(
       };
       routineByModel.set(modelId, acc);
     }
+    const autoFailed =
+      r.reverted === 1 || r.rework_commits_count > 0 || r.review_verdict === 'block';
+    const autoVerified =
+      r.verification_tier === 'host_attested' ||
+      r.verification_tier === 'hook_attested' ||
+      (typeof r.survival_rate_7d === 'number' && r.survival_rate_7d >= 0.5);
     if (r.human_outcome === 'pending') {
-      acc.pendingCount += 1;
+      if (autoFailed) {
+        acc.confirmedCount += 1;
+      } else if (autoVerified) {
+        acc.confirmedCount += 1;
+        acc.firstPassCount += 1;
+      } else {
+        acc.pendingCount += 1;
+      }
     } else {
       acc.confirmedCount += 1;
-      if (
-        r.human_outcome === 'accepted' &&
-        r.reverted === 0 &&
-        r.rework_commits_count === 0 &&
-        r.review_verdict !== 'block'
-      ) {
+      if (r.human_outcome === 'accepted' && !autoFailed) {
         acc.firstPassCount += 1;
       }
     }
@@ -301,11 +309,13 @@ export function computeEvalLeaderboard(
     const verified =
       r.verification_tier === 'host_attested' ||
       r.verification_tier === 'hook_attested' ||
-      r.verification_tier === 'human';
+      r.verification_tier === 'human' ||
+      (typeof r.survival_rate_7d === 'number' && r.survival_rate_7d >= 0.5);
     const abandoned = r.human_outcome === 'abandoned';
     const explicitFailed =
       !abandoned &&
       (r.reverted === 1 ||
+        r.rework_commits_count > 0 ||
         r.review_verdict === 'block' ||
         r.human_outcome === 'rolled_back' ||
         r.human_outcome === 'reworked');

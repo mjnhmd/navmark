@@ -1612,6 +1612,8 @@ export interface EvalLeaderboardHardRow {
 }
 
 export type EvalSessionSummaryFilter =
+  | 'issues'
+  | 'escalated'
   | 'reviewed'
   | 'pending_findings'
   | 'pending_outcome'
@@ -1638,6 +1640,11 @@ export interface EvalSessionSummary {
   reviewCount: number;
   findingCount: number;
   pendingFindingCount: number;
+  activeFindingCount?: number;
+  mustFixCount?: number;
+  shouldFixCount?: number;
+  escalatedItemIds?: string[];
+  primarySummary?: string | null;
   survivalRate7d: number | null;
   reverted: boolean;
   dimensions: Record<
@@ -1647,6 +1654,14 @@ export interface EvalSessionSummary {
       status: 'scored' | 'na' | 'no_judge';
     }
   >;
+}
+
+export interface EvalSessionHealthSummary {
+  sessionsWithIssues: number;
+  activeFindings: number;
+  mustFixFindings: number;
+  escalatedSessions: number;
+  escalatedBugs: number;
 }
 
 export interface EvalSessionSummaryResponse {
@@ -1660,6 +1675,7 @@ export interface EvalSessionSummaryResponse {
     pendingFindings: number;
     sessionsWithPendingFindings: number;
   };
+  health?: EvalSessionHealthSummary;
 }
 
 export interface EvalJudgeRunSummary {

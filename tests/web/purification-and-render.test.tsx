@@ -512,8 +512,10 @@ describe('web/ Workbench 2.0 purification, schema-driven components & bilingual 
     expect(html).toContain('2 场中暂有 0 场达标');
     expect(html).toContain('2 场待验证');
     expect(html).toContain('还差 2 场');
-    expect(html).toContain('确认有效');
-    expect(html).toContain('瞎挑刺');
+    expect(html).toContain('交给 AI 核实并修复');
+    expect(html).toContain('这是误报');
+    expect(html).toContain('观察中');
+    expect(html).not.toContain('去验收 →');
     expect(html).not.toContain('findings_json');
     expect(html).not.toContain('静滤');
     expect(html).not.toContain('N&lt;5');
@@ -971,19 +973,24 @@ describe('web/ Workbench 2.0 purification, schema-driven components & bilingual 
       ),
     );
     expect(cardHtml).toContain('动态拉取 AppKey 思路正确，但子引擎漏传 app_key 可能导致老师进房失败。');
+    expect(cardHtml).toContain('高危隐患 · 1 条');
     expect(cardHtml).toContain('1.5★');
     expect(cardHtml).toContain('eval-score-strip');
     expect(cardHtml).toContain('缺少原始任务说明和本地验证记录');
-    expect(cardHtml).toContain('转 Bug 修复');
-    expect(cardHtml).toContain('已转 BUG-099 →');
-    expect(cardHtml).toContain('点「瞎挑刺」自动恢复被扣星级');
+    expect(cardHtml).toContain('交给 AI 核实并修复');
+    expect(cardHtml).toContain('查看 BUG-099 进度 →');
+    expect(cardHtml).toContain('这是误报');
     expect(cardHtml).toContain('查看触发条件与代码位置');
+    expect(cardHtml).toContain('可选手动纠偏');
     expect(cardHtml).not.toContain('eval-dim-grid-4');
     expect(cardHtml).not.toContain('>点击查看评委理由<');
     expect(cardHtml).not.toContain('重新盲审');
-    // Must-fix finding appears before should-fix finding
+    // Findings appear BEFORE secondary score strip, and must-fix appears before should-fix
     expect(cardHtml.indexOf('老师端初始化子引擎时漏传 AppKey')).toBeLessThan(
       cardHtml.indexOf('超时后延迟返回的凭据被直接忽略'),
+    );
+    expect(cardHtml.indexOf('eval-findings-block')).toBeLessThan(
+      cardHtml.indexOf('eval-score-strip'),
     );
 
     applyLocaleToDocument('en');

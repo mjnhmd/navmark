@@ -1110,6 +1110,7 @@ export function listEvalSessionSummaries(
     model_id: string | null;
     model_family: EvalModelFamily;
     difficulty_tier: EvalDifficultyTier | null;
+    difficulty_basis_json: string | null;
     task_kind: EvalTaskKind;
     verification_tier: EvalVerificationTier;
     survival_rate_7d: number | null;
@@ -1132,6 +1133,7 @@ export function listEvalSessionSummaries(
               se.model_id,
               se.model_family,
               se.difficulty_tier,
+              se.difficulty_basis_json,
               se.task_kind,
               se.verification_tier,
               se.survival_rate_7d,
@@ -1151,9 +1153,58 @@ export function listEvalSessionSummaries(
     )
     .all(...baseParams);
 
+  const basisByEvalId = new Map<
+    number,
+    {
+      judgeSummaries: Record<string, string>;
+      escalations: Record<string, string>;
+    }
+  >();
+  for (const row of rows) {
+    const basis =
+      (row.difficulty_basis_json ? tryParseJsonObject(row.difficulty_basis_json) : null) ?? {};
+    const rawSummaries =
+      basis.judgeSummaries &&
+      typeof basis.judgeSummaries === 'object' &&
+      !Array.isArray(basis.judgeSummaries)
+        ? (basis.judgeSummaries as Record<string, unknown>)
+        : null;
+    const rawEscalations =
+      basis.escalations &&
+      typeof basis.escalations === 'object' &&
+      !Array.isArray(basis.escalations)
+        ? (basis.escalations as Record<string, unknown>)
+        : null;
+    const judgeSummaries: Record<string, string> = {};
+    if (rawSummaries) {
+      for (const [k, v] of Object.entries(rawSummaries)) {
+        if (typeof v === 'string' && v.trim()) judgeSummaries[k] = v.trim();
+      }
+    }
+    const escalations: Record<string, string> = {};
+    if (rawEscalations) {
+      for (const [k, v] of Object.entries(rawEscalations)) {
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          const itemId = (v as Record<string, unknown>).itemId;
+          if (typeof itemId === 'string' && itemId.trim()) {
+            escalations[k] = itemId.trim();
+          }
+        }
+      }
+    }
+    basisByEvalId.set(row.id, { judgeSummaries, escalations });
+  }
+
   const reviewRows = db
-    .prepare<{ eval_id: number; judge_model: string; same_family: number; findings_json: string }>(
-      `SELECT r.eval_id, r.judge_model, r.same_family, r.findings_json
+    .prepare<{
+      id: number;
+      eval_id: number;
+      judge_id: string;
+      judge_model: string;
+      same_family: number;
+      findings_json: string;
+    }>(
+      `SELECT r.id, r.eval_id, r.judge_id, r.judge_model, r.same_family, r.findings_json
          FROM session_eval_review r
          JOIN latest_session_eval se ON se.id = r.eval_id
         WHERE ${whereSql}
@@ -1166,9 +1217,22 @@ export function listEvalSessionSummaries(
     crossFamilyReviewCount: number;
     findingCount: number;
     pendingFindingCount: number;
+    activeFindingCount: number;
+    mustFixCount: number;
+    shouldFixCount: number;
+    escalatedItemIds: string[];
     crossFamilyFindingCount: number;
     crossFamilyPendingFindingCount: number;
+    crossFamilyActiveFindingCount: number;
+    crossFamilyMustFixCount: number;
+    crossFamilyShouldFixCount: number;
+    crossFamilyEscalatedItemIds: string[];
   }
+
+  const pushUnique = (list: string[], id: string | null | undefined) => {
+    const clean = id?.trim();
+    if (clean && !list.includes(clean)) list.push(clean);
+  };
 
   const reviewMeta = new Map<
     number,
@@ -1177,6 +1241,10 @@ export function listEvalSessionSummaries(
       reviewCount: number;
       findingCount: number;
       pendingFindingCount: number;
+      activeFindingCount: number;
+      mustFixCount: number;
+      shouldFixCount: number;
+      escalatedItemIds: string[];
       byJudge: Map<string, JudgeReviewBucket>;
     }
   >();
@@ -1188,6 +1256,10 @@ export function listEvalSessionSummaries(
         reviewCount: 0,
         findingCount: 0,
         pendingFindingCount: 0,
+        activeFindingCount: 0,
+        mustFixCount: 0,
+        shouldFixCount: 0,
+        escalatedItemIds: [],
         byJudge: new Map(),
       };
       reviewMeta.set(r.eval_id, meta);
@@ -1197,12 +1269,28 @@ export function listEvalSessionSummaries(
       meta.judgeModels.push(r.judge_model);
     }
     const findings = parseJsonArray<EvalReviewFindingItem>(r.findings_json);
+    const evalBasis = basisByEvalId.get(r.eval_id);
     let pendingInReview = 0;
+    let activeInReview = 0;
+    let mustFixInReview = 0;
+    let shouldFixInReview = 0;
+    const escalatedInReview: string[] = [];
     for (const f of findings) {
       if (!f.userVerdict) pendingInReview += 1;
+      if (f.userVerdict !== 'false_positive') {
+        activeInReview += 1;
+        if (f.severity === 'must_fix') mustFixInReview += 1;
+        else if (f.severity === 'should_fix') shouldFixInReview += 1;
+      }
+      const resolvedEscId = evalBasis?.escalations[`${r.id}:${f.findingId}`] ?? f.escalatedItemId;
+      pushUnique(escalatedInReview, resolvedEscId);
+      pushUnique(meta.escalatedItemIds, resolvedEscId);
     }
     meta.findingCount += findings.length;
     meta.pendingFindingCount += pendingInReview;
+    meta.activeFindingCount += activeInReview;
+    meta.mustFixCount += mustFixInReview;
+    meta.shouldFixCount += shouldFixInReview;
 
     if (r.judge_model) {
       let jBucket = meta.byJudge.get(r.judge_model);
@@ -1212,18 +1300,34 @@ export function listEvalSessionSummaries(
           crossFamilyReviewCount: 0,
           findingCount: 0,
           pendingFindingCount: 0,
+          activeFindingCount: 0,
+          mustFixCount: 0,
+          shouldFixCount: 0,
+          escalatedItemIds: [],
           crossFamilyFindingCount: 0,
           crossFamilyPendingFindingCount: 0,
+          crossFamilyActiveFindingCount: 0,
+          crossFamilyMustFixCount: 0,
+          crossFamilyShouldFixCount: 0,
+          crossFamilyEscalatedItemIds: [],
         };
         meta.byJudge.set(r.judge_model, jBucket);
       }
       jBucket.reviewCount += 1;
       jBucket.findingCount += findings.length;
       jBucket.pendingFindingCount += pendingInReview;
+      jBucket.activeFindingCount += activeInReview;
+      jBucket.mustFixCount += mustFixInReview;
+      jBucket.shouldFixCount += shouldFixInReview;
+      for (const eid of escalatedInReview) pushUnique(jBucket.escalatedItemIds, eid);
       if (Number(r.same_family ?? 0) === 0) {
         jBucket.crossFamilyReviewCount += 1;
         jBucket.crossFamilyFindingCount += findings.length;
         jBucket.crossFamilyPendingFindingCount += pendingInReview;
+        jBucket.crossFamilyActiveFindingCount += activeInReview;
+        jBucket.crossFamilyMustFixCount += mustFixInReview;
+        jBucket.crossFamilyShouldFixCount += shouldFixInReview;
+        for (const eid of escalatedInReview) pushUnique(jBucket.crossFamilyEscalatedItemIds, eid);
       }
     }
   }
@@ -1232,6 +1336,11 @@ export function listEvalSessionSummaries(
   let pendingOutcome = 0;
   let pendingFindings = 0;
   let sessionsWithPendingFindings = 0;
+  let sessionsWithIssues = 0;
+  let activeFindings = 0;
+  let mustFixFindings = 0;
+  let escalatedSessions = 0;
+  const escalatedBugSet = new Set<string>();
 
   for (const row of rows) {
     const meta = reviewMeta.get(row.id);
@@ -1239,6 +1348,15 @@ export function listEvalSessionSummaries(
     if (meta && meta.pendingFindingCount > 0) {
       pendingFindings += meta.pendingFindingCount;
       sessionsWithPendingFindings += 1;
+    }
+    if (meta && (meta.activeFindingCount > 0 || meta.escalatedItemIds.length > 0)) {
+      sessionsWithIssues += 1;
+      activeFindings += meta.activeFindingCount;
+      mustFixFindings += meta.mustFixCount;
+    }
+    if (meta && meta.escalatedItemIds.length > 0) {
+      escalatedSessions += 1;
+      for (const eid of meta.escalatedItemIds) escalatedBugSet.add(eid);
     }
     if (row.has_harvest === 1 && (row.human_outcome ?? 'pending') === 'pending') {
       pendingOutcome += 1;
@@ -1251,6 +1369,29 @@ export function listEvalSessionSummaries(
     if (judgeFilter) {
       if (!jBucket) return false;
       if (crossFamilyOnly && jBucket.crossFamilyReviewCount === 0) return false;
+    }
+    if (filter === 'issues') {
+      if (judgeFilter) {
+        const activeCnt = crossFamilyOnly
+          ? jBucket!.crossFamilyActiveFindingCount
+          : jBucket!.activeFindingCount;
+        const escCnt = crossFamilyOnly
+          ? jBucket!.crossFamilyEscalatedItemIds.length
+          : jBucket!.escalatedItemIds.length;
+        if (activeCnt === 0 && escCnt === 0) return false;
+      } else if (!meta || (meta.activeFindingCount === 0 && meta.escalatedItemIds.length === 0)) {
+        return false;
+      }
+    }
+    if (filter === 'escalated') {
+      if (judgeFilter) {
+        const escCnt = crossFamilyOnly
+          ? jBucket!.crossFamilyEscalatedItemIds.length
+          : jBucket!.escalatedItemIds.length;
+        if (escCnt === 0) return false;
+      } else if (!meta || meta.escalatedItemIds.length === 0) {
+        return false;
+      }
     }
     if (filter === 'reviewed') {
       if (judgeFilter) {
@@ -1308,6 +1449,10 @@ export function listEvalSessionSummaries(
       reviewCount: 0,
       findingCount: 0,
       pendingFindingCount: 0,
+      activeFindingCount: 0,
+      mustFixCount: 0,
+      shouldFixCount: 0,
+      escalatedItemIds: [],
       byJudge: new Map<string, JudgeReviewBucket>(),
     };
     const jBucket = judgeFilter ? meta.byJudge.get(judgeFilter) : undefined;
@@ -1326,6 +1471,31 @@ export function listEvalSessionSummaries(
         ? jBucket.crossFamilyPendingFindingCount
         : jBucket.pendingFindingCount
       : meta.pendingFindingCount;
+    const reportedActiveFindingCount = jBucket
+      ? crossFamilyOnly
+        ? jBucket.crossFamilyActiveFindingCount
+        : jBucket.activeFindingCount
+      : meta.activeFindingCount;
+    const reportedMustFixCount = jBucket
+      ? crossFamilyOnly
+        ? jBucket.crossFamilyMustFixCount
+        : jBucket.mustFixCount
+      : meta.mustFixCount;
+    const reportedShouldFixCount = jBucket
+      ? crossFamilyOnly
+        ? jBucket.crossFamilyShouldFixCount
+        : jBucket.shouldFixCount
+      : meta.shouldFixCount;
+    const reportedEscalatedItemIds = jBucket
+      ? crossFamilyOnly
+        ? jBucket.crossFamilyEscalatedItemIds
+        : jBucket.escalatedItemIds
+      : meta.escalatedItemIds;
+    const evalBasis = basisByEvalId.get(row.id);
+    const primarySummary =
+      rawReviews
+        .map((rev) => evalBasis?.judgeSummaries[rev.judgeId] ?? rev.summary?.trim() ?? '')
+        .find((s) => s.length > 0) ?? null;
 
     const rawTitle =
       row.item_title?.trim() ||
@@ -1354,6 +1524,11 @@ export function listEvalSessionSummaries(
       reviewCount: reportedReviewCount,
       findingCount: reportedFindingCount,
       pendingFindingCount: reportedPendingFindingCount,
+      activeFindingCount: reportedActiveFindingCount,
+      mustFixCount: reportedMustFixCount,
+      shouldFixCount: reportedShouldFixCount,
+      escalatedItemIds: reportedEscalatedItemIds,
+      primarySummary,
       survivalRate7d: typeof row.survival_rate_7d === 'number' ? row.survival_rate_7d : null,
       reverted: Number(row.reverted ?? 0) === 1,
       dimensions: {
@@ -1375,6 +1550,13 @@ export function listEvalSessionSummaries(
       pendingOutcome,
       pendingFindings,
       sessionsWithPendingFindings,
+    },
+    health: {
+      sessionsWithIssues,
+      activeFindings,
+      mustFixFindings,
+      escalatedSessions,
+      escalatedBugs: escalatedBugSet.size,
     },
   };
 }

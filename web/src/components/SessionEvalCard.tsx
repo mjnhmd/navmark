@@ -21,45 +21,45 @@ export function describeJudgeRunNotice(
   pick: (en: string, zh: string) => string,
 ): string {
   if (!judgeRun) {
-    return pick('Session evaluation updated.', '本场评测已更新。');
+    return pick('Code checkup updated.', '本场体检结果已更新。');
   }
   switch (judgeRun.status) {
     case 'completed': {
       const models = judgeRun.judgeModels.join(', ');
       return models
-        ? pick(`Review completed (${models}).`, `评审已完成（${models}）。`)
-        : pick('Review completed.', '评审已完成。');
+        ? pick(`Checkup completed (${models}).`, `体检已完成（${models}）。`)
+        : pick('Checkup completed.', '体检已完成。');
     }
     case 'partial':
       return pick(
-        `Review partially completed (${judgeRun.succeeded} succeeded, ${judgeRun.failed + judgeRun.skipped} failed/skipped).`,
-        `部分评委完成了评审（成功 ${judgeRun.succeeded} 位，失败或跳过 ${judgeRun.failed + judgeRun.skipped} 位）。`,
+        `Checkup partially completed (${judgeRun.succeeded} succeeded, ${judgeRun.failed + judgeRun.skipped} failed/skipped).`,
+        `部分评审模型完成了体检（成功 ${judgeRun.succeeded} 位，失败或跳过 ${judgeRun.failed + judgeRun.skipped} 位）。`,
       );
     case 'disabled':
       return pick(
-        'Model review is disabled in System Settings; only baseline checks were updated.',
-        '自动评审已在系统设置中关闭，本次仅更新了基础检查记录。',
+        'Auto checkup is disabled in System Settings; only baseline records were updated.',
+        '自动体检已在系统设置中关闭，本次仅更新了基础检查记录。',
       );
     case 'no_judges':
       return pick(
         'No available judge configured; only baseline checks were kept.',
-        '当前没有可用的评委配置，本次未执行评审（可在系统设置中添加评委）。',
+        '当前没有可用的评委配置，本次未执行体检（可在系统设置中添加评委）。',
       );
     case 'budget_exceeded':
       return pick(
-        'Review skipped: daily evaluation token budget has been reached.',
-        '评审未执行：今日评测 Token 额度已达上限。',
+        'Checkup skipped: daily evaluation token budget has been reached.',
+        '体检未执行：今日评测 Token 额度已达上限。',
       );
     case 'failed':
       return pick(
         `Judge execution failed${judgeRun.reason ? ` (${judgeRun.reason})` : ''}; previous card was kept.`,
-        `评委调用失败，未能产出新评审结果${judgeRun.reason ? `（${judgeRun.reason}）` : ''}。`,
+        `评审模型调用失败，未能产出新体检结果${judgeRun.reason ? `（${judgeRun.reason}）` : ''}。`,
       );
     case 'skipped':
     default:
       return pick(
-        'Review was skipped for this session; baseline evaluation record is shown.',
-        '本场未执行新的模型评审，当前展示已有检查记录。',
+        'Checkup was skipped for this session; baseline record is shown.',
+        '本场未执行新的深度体检，当前展示已有记录。',
       );
   }
 }
@@ -140,6 +140,54 @@ export function computeOverallEvalScore(
   const label = Number.isInteger(rounded) ? `${rounded}★` : `${rounded.toFixed(1)}★`;
   const tone = rounded >= 4.2 ? 'hi' : rounded <= 2.0 ? 'lo' : 'normal';
   return { avg: rounded, label, tone, scoredCount: scores.length };
+}
+
+export interface CheckupVerdictBadge {
+  tone: 'danger' | 'warn' | 'ok' | 'muted';
+  label: string;
+  sublabel?: string;
+}
+
+export function describeSessionCheckupVerdict(
+  input: {
+    reviewCount: number;
+    activeFindingCount: number;
+    mustFixCount: number;
+    shouldFixCount: number;
+    overallAvg: number | null;
+  },
+  pick: (en: string, zh: string) => string,
+): CheckupVerdictBadge {
+  if (input.reviewCount === 0) {
+    return {
+      tone: 'muted',
+      label: pick('Not checked', '未体检'),
+    };
+  }
+  if (input.mustFixCount > 0) {
+    const others = Math.max(0, input.activeFindingCount - input.mustFixCount);
+    return {
+      tone: 'danger',
+      label: pick(`${input.mustFixCount} Critical`, `高危隐患 · ${input.mustFixCount} 条`),
+      ...(others > 0 ? { sublabel: pick(`+${others} more`, `+ ${others} 条建议`) } : {}),
+    };
+  }
+  if (input.activeFindingCount > 0) {
+    return {
+      tone: 'warn',
+      label: pick(`${input.activeFindingCount} Advisory`, `建议复核 · ${input.activeFindingCount} 条`),
+    };
+  }
+  if (input.overallAvg !== null && input.overallAvg <= 2.0) {
+    return {
+      tone: 'warn',
+      label: pick('Low score note', '有扣分说明'),
+    };
+  }
+  return {
+    tone: 'ok',
+    label: pick('Passed', '体检通过'),
+  };
 }
 
 export function formatModelDisplayName(
@@ -256,16 +304,16 @@ export function buildPlainTakeaway(
     if (evalRec.diffFilesCount > 0) {
       return {
         primaryText: pick(
-          `Baseline check recorded ${evalRec.diffFilesCount} changed file(s) (+${evalRec.linesAdded}/−${evalRec.linesRemoved}). Run a review for detailed feedback.`,
-          `已完成基础检查（涉及 ${evalRec.diffFilesCount} 个文件，+${evalRec.linesAdded}/−${evalRec.linesRemoved} 行）。点击右上角「发起评审」可由评审模型给出详细结论。`,
+          `Recorded ${evalRec.diffFilesCount} changed file(s) (+${evalRec.linesAdded}/−${evalRec.linesRemoved}). Click "Run Checkup" to inspect with cross-family judges.`,
+          `已记录本次代码改动（${evalRec.diffFilesCount} 个文件，+${evalRec.linesAdded}/−${evalRec.linesRemoved} 行），暂未运行深度体检。`,
         ),
         judgeSummaries: [],
       };
     }
     return {
       primaryText: pick(
-        'Baseline checks completed; no model review has been run yet.',
-        '已完成基础检查，尚未运行模型评审。',
+        'Session recorded; no deep code checkup has been run yet.',
+        '本场为常规记录，暂未触发深度代码体检。',
       ),
       judgeSummaries: [],
     };
@@ -283,29 +331,29 @@ export function buildPlainTakeaway(
   if (activeFindings.length === 0) {
     parts.push(
       pick(
-        'Judges found no active blocking issues in this session.',
-        '评审未发现需要修复的有效问题。',
+        'Checkup passed — no actionable defects were found in this session.',
+        '本次体检未发现需要修复的代码隐患。',
       ),
     );
   } else if (mustFixCount > 0) {
     parts.push(
       pick(
-        `Found ${activeFindings.length} issue(s), including ${mustFixCount} must-fix blocker(s) — check the top item first.`,
-        `共发现 ${activeFindings.length} 个问题，其中 ${mustFixCount} 个必须修复，建议优先看第一条。`,
+        `Detected ${activeFindings.length} issue(s), including ${mustFixCount} critical blocker(s).`,
+        `共检出 ${activeFindings.length} 个隐患，其中 ${mustFixCount} 个为高危必须修复，建议优先处理第一条。`,
       ),
     );
   } else if (shouldFixCount > 0) {
     parts.push(
       pick(
-        `Found ${shouldFixCount} recommended fix(es) to double-check before accepting.`,
-        `共发现 ${shouldFixCount} 个建议修复问题，验收前建议核对一下。`,
+        `Detected ${shouldFixCount} recommended fix(es) worth a quick look.`,
+        `共检出 ${shouldFixCount} 个建议修复项，可按需交给 AI 核实处理。`,
       ),
     );
   } else {
     parts.push(
       pick(
-        `Only ${activeFindings.length} minor suggestion(s) raised; no blocking defects found.`,
-        `仅有 ${activeFindings.length} 条小建议，未发现阻塞性缺陷。`,
+        `Only ${activeFindings.length} minor suggestion(s) noted; no blocking defects found.`,
+        `仅有 ${activeFindings.length} 条轻微建议，未发现阻塞性隐患。`,
       ),
     );
   }
@@ -315,8 +363,8 @@ export function buildPlainTakeaway(
   } else if (!hasTrustedVerify && evalRec.taskKind === 'coding') {
     parts.push(
       pick(
-        'No build or test verification was captured (score capped at 3★).',
-        '未检测到编译或测试验证（解决项最高 3 星）。',
+        'No build or test verification log was captured.',
+        '未捕获到编译或测试验证记录。',
       ),
     );
   }
@@ -343,15 +391,15 @@ export function verificationTierLabel(
   switch (tier) {
     case 'host_attested':
     case 'hook_attested':
-      return pick('Verified by trusted checks', '已通过可信验证');
+      return pick('Verified by trusted checks', '已通过编译/测试验证');
     case 'human':
-      return pick('Accepted by human review', '已人工验收');
+      return pick('Confirmed by human review', '已人工确认');
     case 'stale':
-      return pick('Edited after last verification', '验证后又有改动');
+      return pick('Edited after last verification', '验证后又有新改动');
     case 'unattested':
     case 'none':
     default:
-      return pick('Missing trusted verification', '缺少可信验证');
+      return pick('No build/test verification captured', '未捕获编译/测试验证');
   }
 }
 
@@ -361,16 +409,16 @@ export function humanOutcomeLabel(
 ): string {
   switch (outcome) {
     case 'accepted':
-      return pick('Accepted', '已通过');
+      return pick('Direct Pass', '直接采用（通过）');
     case 'reworked':
-      return pick('Reworked', '已返工');
+      return pick('Reworked', '后来返工了');
     case 'rolled_back':
       return pick('Rolled Back', '已回滚');
     case 'abandoned':
       return pick('Abandoned', '已放弃');
     case 'pending':
     default:
-      return pick('Awaiting Acceptance', '待验收');
+      return pick('Auto-tracked', '系统自动判断中');
   }
 }
 
@@ -378,9 +426,9 @@ function severityLabel(
   sev: EvalReviewFindingItem['severity'],
   pick: (en: string, zh: string) => string,
 ): string {
-  if (sev === 'must_fix') return pick('Must Fix', '必须修复');
-  if (sev === 'should_fix') return pick('Should Fix', '建议修复');
-  return pick('Suggestion', '小建议');
+  if (sev === 'must_fix') return pick('Critical · Must Fix', '高危 · 必须修复');
+  if (sev === 'should_fix') return pick('Recommended Fix', '建议修复');
+  return pick('Minor Suggestion', '小建议');
 }
 
 function memoryVerdictLabel(
@@ -401,7 +449,7 @@ function memoryVerdictLabel(
     case 'confounded':
       return pick('Mixed Signals', '评委意见不一');
     default:
-      return pick('Pending Review', '待判定');
+      return pick('Pending', '待判定');
   }
 }
 
@@ -423,7 +471,7 @@ function localizeDimNote(note: string, pick: (en: string, zh: string) => string)
   if (tierMatch?.[1]) {
     return pick(
       `${verificationTierLabel(tierMatch[1], pick)} (capped at 3★)`,
-      `${verificationTierLabel(tierMatch[1], pick)}（上限 3 星）`,
+      `${verificationTierLabel(tierMatch[1], pick)}（解决项上限 3 星）`,
     );
   }
   return note;
@@ -441,7 +489,7 @@ function describeSurvivalStatus(
     );
   }
   if (evalRec.taskKind === 'investigation') {
-    return pick('Investigation only (no code retention metric)', '问题排查任务，无代码保留统计');
+    return pick('Investigation only (no code retention metric)', '排查类会话，无代码保留统计');
   }
   if (evalRec.survivalMethod === 'unmerged_pending') {
     return pick('Waiting to merge into main branch', '等待合并到主分支');
@@ -449,7 +497,12 @@ function describeSurvivalStatus(
   if (evalRec.survivalCheckedAt) {
     return pick('Checked (no attributable 7d retention sample)', '已巡检（本次暂无可归因的 7 天代码样本）');
   }
-  return pick('Observing (checked 7 days after merge)', '观察中（合并满 7 天后检查）');
+  return pick('Observing (checked 7 days after merge)', '观察中（合并满 7 天后自动巡检）');
+}
+
+function isRawTranscriptExcerpt(text: string): boolean {
+  const trimmed = text.trim();
+  return /^The user:/i.test(trimmed) || trimmed.includes('[tool:');
 }
 
 export interface SessionEvalCardProps {
@@ -459,6 +512,7 @@ export interface SessionEvalCardProps {
   localLaunchEnabled: boolean;
   localizing?: boolean;
   compact?: boolean;
+  hideVerdictBadge?: boolean;
   onDetailUpdated: (next: SessionEvalDetail) => void;
   onOutcomeUpdated?: (outcome: HumanOutcome) => void;
   onNavigate?: (to: string) => void;
@@ -472,6 +526,7 @@ export function SessionEvalCard({
   localLaunchEnabled,
   localizing = false,
   compact = false,
+  hideVerdictBadge = false,
   onDetailUpdated,
   onOutcomeUpdated,
   onNavigate,
@@ -480,7 +535,6 @@ export function SessionEvalCard({
   const { locale, t, pick } = useI18n();
   const [selectedDim, setSelectedDim] = useState<EvalDimensionKey | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [showMoreOutcomes, setShowMoreOutcomes] = useState(false);
 
   const evalRec = detail.eval;
   const reviews = detail.reviews;
@@ -497,7 +551,20 @@ export function SessionEvalCard({
     }),
   );
   const sortedFindings = sortReviewFindings(rawFindings);
+  const activeFindings = sortedFindings.filter((e) => e.finding.userVerdict !== 'false_positive');
+  const mustFixCount = activeFindings.filter((e) => e.finding.severity === 'must_fix').length;
+  const shouldFixCount = activeFindings.filter((e) => e.finding.severity === 'should_fix').length;
   const overall = computeOverallEvalScore(detail.aggregatedDimensions);
+  const verdictBadge = describeSessionCheckupVerdict(
+    {
+      reviewCount: reviews.length,
+      activeFindingCount: activeFindings.length,
+      mustFixCount,
+      shouldFixCount,
+      overallAvg: overall.avg,
+    },
+    pick,
+  );
   const takeaway = buildPlainTakeaway(detail, sortedFindings, pick);
 
   const uniqueNotes = [
@@ -522,6 +589,11 @@ export function SessionEvalCard({
         !/[\u4e00-\u9fff]/.test(`${finding.trigger} ${finding.consequence}`),
     );
 
+  const cleanTaskSummary =
+    detail.sessionContext?.taskSummary && !isRawTranscriptExcerpt(detail.sessionContext.taskSummary)
+      ? detail.sessionContext.taskSummary.trim()
+      : null;
+
   const handleVerdict = async (
     reviewId: number,
     findingId: string,
@@ -538,7 +610,7 @@ export function SessionEvalCard({
       onDetailUpdated(res.evalDetail);
 
       if (verdict === 'confirmed') {
-        onNotice?.(pick('Marked judge finding as valid.', '已确认该评委意见有效。'));
+        onNotice?.(pick('Restored this issue from false positive.', '已撤销误报标记，重新计入体检隐患。'));
       } else {
         const recovered = DIMENSION_ORDER.filter((d) => {
           const before = prevScores[d];
@@ -555,15 +627,15 @@ export function SessionEvalCard({
             .join('，');
           onNotice?.(
             pick(
-              `Marked as false positive; score restored (${changes}).`,
-              `已判为误报，评分已恢复（${changes}）。`,
+              `Marked as false positive; model score restored (${changes}).`,
+              `已标为误报并划掉，模型评分已恢复（${changes}）。`,
             ),
           );
         } else {
           onNotice?.(
             pick(
-              'Marked as false positive; current score is still constrained by other findings or verification rules.',
-              '已判为误报，当前评分仍受其他问题或验证条件影响。',
+              'Marked as false positive and ignored.',
+              '已标为误报并忽略。',
             ),
           );
         }
@@ -581,11 +653,10 @@ export function SessionEvalCard({
       const nextDetail = await submitSessionOutcomeAndRefresh(sessionId, outcome, detail);
       onDetailUpdated(nextDetail);
       onOutcomeUpdated?.(outcome);
-      setShowMoreOutcomes(false);
       onNotice?.(
         pick(
-          `Updated acceptance status to "${humanOutcomeLabel(outcome, pick)}".`,
-          `已将验收状态更新为「${humanOutcomeLabel(outcome, pick)}」。`,
+          `Updated model-stat outcome to "${humanOutcomeLabel(outcome, pick)}".`,
+          `已将模型统计结果更新为「${humanOutcomeLabel(outcome, pick)}」。`,
         ),
       );
     } catch (err) {
@@ -619,7 +690,7 @@ export function SessionEvalCard({
       onDetailUpdated(res.evalDetail);
       onNotice?.(
         res.localized
-          ? pick('Translated review into plain language.', '已将本场评审转为中文大白话。')
+          ? pick('Translated checkup into plain language.', '已将本场体检结果转为中文大白话。')
           : pick(
               'Unable to translate automatically (check Brain AI settings in System).',
               '暂无法自动转为中文（请检查系统设置中的大脑 AI 配置）。',
@@ -648,7 +719,7 @@ export function SessionEvalCard({
         onNotice?.(
           pick(
             `Already linked to ${res.item.id}.`,
-            `该问题已关联 ${res.item.id}，可在工作台查看进展。`,
+            `该隐患已关联 ${res.item.id}，可在工作台查看修复进度。`,
           ),
         );
       } else if (res.item) {
@@ -656,11 +727,11 @@ export function SessionEvalCard({
           res.dispatchedSessionId
             ? pick(
                 `Created ${res.item.id} and launched an agent session to verify & fix.`,
-                `已转为 ${res.item.id} 并调起会话核实与修复。`,
+                `已建单 ${res.item.id} 并调起 AI 会话核实源码与修复（不会自动 push）。`,
               )
             : pick(
                 `Created ${res.item.id} in Workbench.`,
-                `已转为 ${res.item.id} 加入工作台。`,
+                `已建单 ${res.item.id} 加入工作台。`,
               ),
         );
       }
@@ -673,80 +744,34 @@ export function SessionEvalCard({
 
   return (
     <div className={`eval-session-detail${compact ? ' is-compact' : ''}`}>
-      {/* 1. Plain-Language Takeaway + Context */}
-      <div className="eval-takeaway-box">
+      {/* 1. Plain-Language Checkup Takeaway (zero acceptance clutter) */}
+      <div className={`eval-takeaway-box is-tone-${verdictBadge.tone}`}>
         <div className="eval-takeaway-head">
           <div className="eval-takeaway-main">
-            <span className={`eval-overall-badge mono is-${overall.tone}`}>
-              {overall.avg !== null ? overall.label : pick('Unreviewed', '未评审')}
-            </span>
+            {!hideVerdictBadge ? (
+              <span className={`eval-verdict-pill is-${verdictBadge.tone}`}>
+                {verdictBadge.label}
+              </span>
+            ) : (
+              <span className="eval-takeaway-kicker">{pick('Summary', '体检结论')}</span>
+            )}
             <p className="eval-takeaway-text">{takeaway.primaryText}</p>
           </div>
 
           <div className="eval-detail-controls">
-            {localLaunchEnabled && canMarkOutcome ? (
-              <div className="eval-outcome-group" role="group" aria-label={pick('Acceptance', '人工验收')}>
-                <span className="muted">{pick('Acceptance', '验收')}</span>
-                <button
-                  type="button"
-                  className={`eval-chip-btn${detail.humanOutcome === 'accepted' ? ' is-ok' : ''}`}
-                  disabled={Boolean(busyKey)}
-                  onClick={() => void handleOutcome('accepted')}
-                >
-                  {pick('Pass', '通过')}
-                </button>
-                <button
-                  type="button"
-                  className={`eval-chip-btn${detail.humanOutcome === 'reworked' ? ' is-warn' : ''}`}
-                  disabled={Boolean(busyKey)}
-                  onClick={() => void handleOutcome('reworked')}
-                >
-                  {pick('Rework', '返工')}
-                </button>
-                <button
-                  type="button"
-                  className="eval-chip-btn"
-                  disabled={Boolean(busyKey)}
-                  aria-expanded={showMoreOutcomes}
-                  onClick={() => setShowMoreOutcomes((v) => !v)}
-                >
-                  {pick('More ▾', '更多 ▾')}
-                </button>
-                {showMoreOutcomes ? (
-                  <div className="eval-outcome-more">
-                    <button
-                      type="button"
-                      className={`eval-chip-btn${detail.humanOutcome === 'rolled_back' ? ' is-warn' : ''}`}
-                      disabled={Boolean(busyKey)}
-                      onClick={() => void handleOutcome('rolled_back')}
-                    >
-                      {pick('Rolled Back', '已回滚')}
-                    </button>
-                    <button
-                      type="button"
-                      className={`eval-chip-btn${detail.humanOutcome === 'abandoned' ? ' is-warn' : ''}`}
-                      disabled={Boolean(busyKey)}
-                      onClick={() => void handleOutcome('abandoned')}
-                    >
-                      {pick('Abandoned', '已放弃')}
-                    </button>
-                    {detail.humanOutcome !== 'pending' ? (
-                      <button
-                        type="button"
-                        className="eval-chip-btn"
-                        disabled={Boolean(busyKey)}
-                        onClick={() => void handleOutcome('pending')}
-                      >
-                        {pick('Reset to Pending', '恢复待验收')}
-                      </button>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-            ) : localLaunchEnabled && !canMarkOutcome ? (
-              <span className="muted" style={{ fontSize: 12 }}>
-                {pick('No acceptance record', '暂缺验收记录')}
+            {localizing || busyKey === 'localize' ? (
+              <span className="eval-localizing-pill">
+                {pick('Translating…', '正在转为中文…')}
               </span>
+            ) : hasLegacyEnglishFindings && localLaunchEnabled ? (
+              <button
+                type="button"
+                className="btn btn-quiet"
+                disabled={Boolean(busyKey)}
+                onClick={() => void handleLocalize()}
+              >
+                转为中文
+              </button>
             ) : null}
 
             {localLaunchEnabled ? (
@@ -755,16 +780,16 @@ export function SessionEvalCard({
                 className="btn btn-quiet"
                 disabled={Boolean(busyKey)}
                 title={pick(
-                  'Runs configured judges in current language and uses daily eval token budget',
-                  '调用评审模型按当前语言重新评估本次改动，会消耗评测 Token 额度',
+                  'Re-run cross-family checkup for this session',
+                  '调用跨家族评审模型重新体检本次改动（消耗少量评测额度）',
                 )}
                 onClick={() => void handleRunEval()}
               >
                 {busyKey === 'run'
-                  ? pick('Reviewing…', '评审中…')
+                  ? pick('Checking…', '体检中…')
                   : reviews.length > 0
-                    ? pick('Re-review', '重新评审')
-                    : pick('Run Review', '发起评审')}
+                    ? pick('Re-check', '重新体检')
+                    : pick('Run Checkup', '立即体检')}
               </button>
             ) : null}
           </div>
@@ -781,26 +806,221 @@ export function SessionEvalCard({
           </ul>
         ) : null}
 
-        {detail.sessionContext?.taskSummary ? (
+        {cleanTaskSummary ? (
           <div className="eval-context-line muted">
-            <span>{pick('Task', '本次任务')}：</span>
-            <span>{detail.sessionContext.taskSummary}</span>
+            <span>{pick('Task', '原始任务')}：</span>
+            <span>{cleanTaskSummary}</span>
           </div>
         ) : null}
 
         {isUncontextualizedMcpBulk ? (
           <div className="eval-mcp-context-note">
             {pick(
-              `Note: This record was passively captured via MCP (${evalRec.diffFilesCount} files) without a task description or local build/test log, so scores may be artificially low.`,
+              `Note: Passively captured via MCP (${evalRec.diffFilesCount} files) without task context or local build logs, so conclusions are for reference only.`,
               `提示：本条为 MCP 自动捕获的较大改动（${evalRec.diffFilesCount} 个文件），缺少原始任务说明和本地验证记录，因此评分偏低、仅供参考。`,
             )}
           </div>
         ) : null}
       </div>
 
-      {/* 2. Compact Single-Row Score Strip (replaces bulky 4-card grid) */}
-      <div className="eval-score-strip" aria-label={pick('Dimension scores', '分项评分')}>
+      {/* 2. Primary Focus: Detected Issues (1 clear action + 1 lightweight dismiss) */}
+      {reviews.length > 0 ? (
+        <div className="eval-findings-block">
+          <div className="eval-findings-head">
+            <h4>
+              {pick('Detected Issues', '检出的具体隐患')}
+              <span className="mono muted" style={{ marginLeft: 6 }}>
+                ({activeFindings.length}
+                {sortedFindings.length > activeFindings.length
+                  ? pick(
+                      ` active / ${sortedFindings.length} total`,
+                      ` 有效 · 已忽略 ${sortedFindings.length - activeFindings.length}`,
+                    )
+                  : ''}
+                )
+              </span>
+            </h4>
+            {activeFindings.length > 0 && localLaunchEnabled ? (
+              <span className="muted eval-findings-hint">
+                {pick(
+                  'Click "Verify & Fix with AI" to open a Bug and fix in an isolated session (never auto-pushes).',
+                  '点「交给 AI 核实并修复」会先查源码再修复（绝不自动 push）；觉得不对直接点「这是误报」',
+                )}
+              </span>
+            ) : null}
+          </div>
+          {sortedFindings.length === 0 ? (
+            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12.5 }}>
+              {pick(
+                'No actionable code issues were found in this checkup.',
+                '本次体检未发现需要处理的代码隐患。',
+              )}
+            </p>
+          ) : (
+            <ul className="eval-findings-list">
+              {sortedFindings.map(({ rev, finding, impactedDims, relatedEvidence }) => {
+                const isFp = finding.userVerdict === 'false_positive';
+                const explicitTitle = formatFindingHeadline(finding);
+                const locText = `${finding.filePath}:${finding.lineStart}${
+                  finding.lineEnd && finding.lineEnd !== finding.lineStart
+                    ? `–${finding.lineEnd}`
+                    : ''
+                }`;
+
+                return (
+                  <li
+                    key={`${rev.id}:${finding.findingId}`}
+                    className={`eval-finding-item eval-finding-compact is-sev-${finding.severity}${
+                      isFp ? ' is-dismissed' : ''
+                    }${finding.escalatedItemId ? ' is-escalated-card' : ''}`}
+                  >
+                    <div className="eval-finding-top">
+                      <span className={`wb-finding-sev wb-finding-${finding.severity}`}>
+                        {severityLabel(finding.severity, pick)}
+                      </span>
+                      {explicitTitle ? (
+                        <strong className="eval-finding-inline-title">{explicitTitle}</strong>
+                      ) : null}
+                      {isFp ? (
+                        <span className="eval-verdict-tag is-false_trigger">
+                          {pick('Dismissed', '已标误报')}
+                        </span>
+                      ) : null}
+                      <span className="eval-finding-meta-right muted">
+                        <span className="mono">{rev.judgeModel}</span>
+                        {impactedDims.length > 0
+                          ? ` · ${pick('Affects', '影响')} ${impactedDims
+                              .map((d) => shortDimLabel(d, pick))
+                              .join('/')}`
+                          : ''}
+                      </span>
+                    </div>
+
+                    <p className="eval-finding-consequence">
+                      {pick('Impact: ', '后果：')}
+                      {finding.consequence}
+                    </p>
+
+                    <div className="eval-finding-foot">
+                      <details className="eval-inline-details eval-tech-details">
+                        <summary>
+                          {pick('Trigger & code location', '查看触发条件与代码位置')}
+                        </summary>
+                        <div className="eval-finding-tech-panel">
+                          <div className="eval-finding-tech-row">
+                            <span className="eval-finding-tech-label">
+                              {pick('Trigger', '触发条件')}
+                            </span>
+                            <span>{finding.trigger}</span>
+                          </div>
+                          <div className="eval-finding-tech-row">
+                            <span className="eval-finding-tech-label">
+                              {pick('Location', '代码位置')}
+                            </span>
+                            <code className="mono eval-finding-loc">{locText}</code>
+                          </div>
+                          {relatedEvidence.length > 0 ? (
+                            <div className="eval-finding-tech-row">
+                              <span className="eval-finding-tech-label">
+                                {pick('Evidence', '关联证据')}
+                              </span>
+                              <div className="eval-evidence-chips">
+                                {relatedEvidence.map((ref, idx) => (
+                                  <code key={idx} className="mono eval-evidence-chip">
+                                    {ref.kind === 'file'
+                                      ? `${ref.ref}${ref.line ? `:${ref.line}` : ''}`
+                                      : `${ref.kind}: ${ref.ref}`}
+                                  </code>
+                                ))}
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
+                      </details>
+
+                      {localLaunchEnabled ? (
+                        <div className="eval-finding-actions">
+                          {finding.escalatedItemId ? (
+                            <button
+                              type="button"
+                              className="eval-action-primary is-linked"
+                              onClick={() =>
+                                onNavigate?.(
+                                  `/items/${encodeURIComponent(finding.escalatedItemId!)}`,
+                                )
+                              }
+                            >
+                              {pick(
+                                `Track ${finding.escalatedItemId} →`,
+                                `查看 ${finding.escalatedItemId} 进度 →`,
+                              )}
+                            </button>
+                          ) : !isFp && evalRec.projectKey ? (
+                            <button
+                              type="button"
+                              className={`eval-action-primary${
+                                finding.severity === 'must_fix' ? ' is-critical' : ''
+                              }`}
+                              disabled={Boolean(busyKey)}
+                              title={pick(
+                                'Create a real Bug item and launch an isolated session to verify source code and fix (never auto-pushes)',
+                                '转为真实 Bug 并启动独立会话先核实源码，确认无误后自动修复验证（绝不自动 push）',
+                              )}
+                              onClick={() =>
+                                void handleEscalateFinding(rev.id, finding.findingId)
+                              }
+                            >
+                              {busyKey === `escalate:${rev.id}:${finding.findingId}`
+                                ? pick('Creating Bug…', '派单中…')
+                                : pick('Verify & Fix with AI', '交给 AI 核实并修复')}
+                            </button>
+                          ) : null}
+
+                          {isFp ? (
+                            <button
+                              type="button"
+                              className="eval-action-ghost"
+                              disabled={Boolean(busyKey)}
+                              onClick={() =>
+                                void handleVerdict(rev.id, finding.findingId, 'confirmed')
+                              }
+                            >
+                              {pick('Undo dismiss', '撤销误报')}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="eval-action-ghost"
+                              disabled={Boolean(busyKey)}
+                              title={pick(
+                                'Dismiss this issue as a false positive and restore any deducted model stars',
+                                '忽略这条意见并自动恢复被扣除的模型评分',
+                              )}
+                              onClick={() =>
+                                void handleVerdict(rev.id, finding.findingId, 'false_positive')
+                              }
+                            >
+                              {pick('False Positive', '这是误报')}
+                            </button>
+                          )}
+                        </div>
+                      ) : null}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      ) : null}
+
+      {/* 3. Secondary Diagnostic Info: Compact Score Strip + Judge Rationale */}
+      <div className="eval-score-strip" aria-label={pick('Model score breakdown', '模型分项表现')}>
         <div className="eval-dim-pills">
+          <span className="eval-score-strip-label muted">
+            {pick('Model score', '模型表现')}
+            {overall.avg !== null ? ` · ${overall.label}` : ''}
+          </span>
           {DIMENSION_ORDER.map((dimKey) => {
             const agg = detail.aggregatedDimensions[dimKey];
             const isSelected = selectedDim === dimKey;
@@ -813,14 +1033,20 @@ export function SessionEvalCard({
                     : pick('N/S', '未评')
                   : '—';
             const toneClass =
-              agg.score === 5 ? ' is-hi' : agg.score === 1 ? ' is-lo' : agg.score === null ? ' is-muted' : '';
+              agg.score === 5
+                ? ' is-hi'
+                : agg.score === 1
+                  ? ' is-lo'
+                  : agg.score === null
+                    ? ' is-muted'
+                    : '';
 
             return (
               <button
                 key={dimKey}
                 type="button"
                 className={`eval-dim-pill${toneClass}${isSelected ? ' is-selected' : ''}`}
-                title={`${t(`eval.dim.${dimKey}`)} · ${pick('Click to view judge rationale', '点击查看评委理由')}`}
+                title={`${t(`eval.dim.${dimKey}`)} · ${pick('Click to view judge rationale', '点击查看评审依据')}`}
                 aria-expanded={isSelected}
                 onClick={() => setSelectedDim(isSelected ? null : dimKey)}
               >
@@ -839,7 +1065,7 @@ export function SessionEvalCard({
           ))}
           {reviews.length > 0 ? (
             <span className="muted eval-judges-inline">
-              {pick('Judges', '评审模型')}：{judgeNames.join(' · ')}
+              {pick('Checked by', '体检模型')}：{judgeNames.join(' · ')}
               {reviews.every((r) => r.sameFamily)
                 ? pick(' (same-family half weight)', '（同系列半权重）')
                 : ''}
@@ -861,7 +1087,7 @@ export function SessionEvalCard({
                   )
                 : detail.aggregatedDimensions[selectedDim].status === 'na'
                   ? pick('Not Required', '本项无需评分')
-                  : pick('Not Reviewed', '尚未评审')}
+                  : pick('Not Checked', '尚未评分')}
             </strong>
             <button
               type="button"
@@ -875,7 +1101,7 @@ export function SessionEvalCard({
             <p className="muted" style={{ margin: '6px 0 0', fontSize: 12.5 }}>
               {pick(
                 'No judge has scored this session yet.',
-                '本场尚未有评委打分，可点击上方「发起评审」。',
+                '本场尚未运行深度体检，可点击上方「立即体检」。',
               )}
             </p>
           ) : (
@@ -929,203 +1155,7 @@ export function SessionEvalCard({
         </div>
       ) : null}
 
-      {/* 3. Review Findings (sorted by severity: Must Fix -> Should Fix -> Suggestion) */}
-      {reviews.length > 0 ? (
-        <div className="eval-findings-block">
-          <div className="eval-findings-head">
-            <h4>
-              {pick('Issues Raised by Judges', '评委发现的问题')}
-              <span className="mono muted" style={{ marginLeft: 6 }}>
-                ({sortedFindings.length})
-              </span>
-            </h4>
-            <div className="eval-findings-head-right">
-              {localizing || busyKey === 'localize' ? (
-                <span className="eval-localizing-pill">
-                  {pick('Translating into plain language…', '正在自动转为中文大白话…')}
-                </span>
-              ) : hasLegacyEnglishFindings && localLaunchEnabled ? (
-                <button
-                  type="button"
-                  className="eval-chip-btn"
-                  disabled={Boolean(busyKey)}
-                  onClick={() => void handleLocalize()}
-                >
-                  转为中文大白话
-                </button>
-              ) : null}
-              {sortedFindings.length > 0 && localLaunchEnabled ? (
-                <span className="muted eval-findings-hint">
-                  {pick(
-                    'Promote real issues to Bug to auto-verify & fix; "False Positive" restores stars.',
-                    '高危问题支持转 Bug 调起会话核实修复；点「瞎挑刺」自动恢复被扣星级',
-                  )}
-                </span>
-              ) : null}
-            </div>
-          </div>
-          {sortedFindings.length === 0 ? (
-            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12.5 }}>
-              {pick(
-                'No actionable issues were raised in this review.',
-                '本场未发现需要处理的问题。',
-              )}
-            </p>
-          ) : (
-            <ul className="eval-findings-list">
-              {sortedFindings.map(({ rev, finding, impactedDims, relatedEvidence }) => {
-                const isConfirmed = finding.userVerdict === 'confirmed';
-                const isFp = finding.userVerdict === 'false_positive';
-                const explicitTitle = finding.title?.trim() || '';
-                const locText = `${finding.filePath}:${finding.lineStart}${
-                  finding.lineEnd && finding.lineEnd !== finding.lineStart
-                    ? `–${finding.lineEnd}`
-                    : ''
-                }`;
-
-                return (
-                  <li
-                    key={`${rev.id}:${finding.findingId}`}
-                    className={`eval-finding-item eval-finding-compact${isFp ? ' is-dismissed' : ''}${
-                      isConfirmed ? ' is-confirmed' : ''
-                    }`}
-                  >
-                    <div className="eval-finding-top">
-                      <span className={`wb-finding-sev wb-finding-${finding.severity}`}>
-                        {severityLabel(finding.severity, pick)}
-                      </span>
-                      {explicitTitle ? (
-                        <strong className="eval-finding-inline-title">{explicitTitle}</strong>
-                      ) : null}
-                      {isConfirmed ? (
-                        <span className="eval-verdict-tag is-helped">
-                          {pick('Confirmed', '你已确认')}
-                        </span>
-                      ) : isFp ? (
-                        <span className="eval-verdict-tag is-false_trigger">
-                          {pick('False Positive', '已判误报')}
-                        </span>
-                      ) : null}
-                      <span className="eval-finding-meta-right muted">
-                        {impactedDims.length > 0
-                          ? `${pick('Affects', '影响')} ${impactedDims.map((d) => shortDimLabel(d, pick)).join('/')}`
-                          : ''}
-                        {impactedDims.length > 0 ? ' · ' : ''}
-                        <span className="mono">{rev.judgeModel}</span>
-                      </span>
-                    </div>
-
-                    <p className="eval-finding-consequence">
-                      {explicitTitle
-                        ? `${pick('Impact: ', '后果：')}${finding.consequence}`
-                        : finding.consequence}
-                    </p>
-
-                    <div className="eval-finding-foot">
-                      <details className="eval-inline-details eval-tech-details">
-                        <summary>
-                          {pick(
-                            'Trigger & code location',
-                            '查看触发条件与代码位置',
-                          )}
-                        </summary>
-                        <div className="eval-finding-tech-panel">
-                          <div className="eval-finding-tech-row">
-                            <span className="eval-finding-tech-label">
-                              {pick('Trigger', '触发条件')}
-                            </span>
-                            <span>{finding.trigger}</span>
-                          </div>
-                          <div className="eval-finding-tech-row">
-                            <span className="eval-finding-tech-label">
-                              {pick('Location', '代码位置')}
-                            </span>
-                            <code className="mono eval-finding-loc">{locText}</code>
-                          </div>
-                          {relatedEvidence.length > 0 ? (
-                            <div className="eval-finding-tech-row">
-                              <span className="eval-finding-tech-label">
-                                {pick('Evidence', '关联证据')}
-                              </span>
-                              <div className="eval-evidence-chips">
-                                {relatedEvidence.map((ref, idx) => (
-                                  <code key={idx} className="mono eval-evidence-chip">
-                                    {ref.kind === 'file'
-                                      ? `${ref.ref}${ref.line ? `:${ref.line}` : ''}`
-                                      : `${ref.kind}: ${ref.ref}`}
-                                  </code>
-                                ))}
-                              </div>
-                            </div>
-                          ) : null}
-                        </div>
-                      </details>
-
-                      {localLaunchEnabled ? (
-                        <div className="eval-finding-actions">
-                          {finding.escalatedItemId ? (
-                            <button
-                              type="button"
-                              className="eval-chip-btn is-escalated"
-                              onClick={() =>
-                                onNavigate?.(`/items/${encodeURIComponent(finding.escalatedItemId!)}`)
-                              }
-                            >
-                              {pick(
-                                `Linked ${finding.escalatedItemId} →`,
-                                `已转 ${finding.escalatedItemId} →`,
-                              )}
-                            </button>
-                          ) : !isFp && evalRec.projectKey ? (
-                            <button
-                              type="button"
-                              className={`eval-chip-btn${
-                                finding.severity === 'must_fix' ? ' is-escalate' : ''
-                              }`}
-                              disabled={Boolean(busyKey)}
-                              title={pick(
-                                'Create a real Bug item and launch an agent session to verify source code and fix if confirmed',
-                                '转为真实 Bug 并调起会话先核实源码，确认无误后自动修复验证（绝不自动 push）',
-                              )}
-                              onClick={() =>
-                                void handleEscalateFinding(rev.id, finding.findingId)
-                              }
-                            >
-                              {busyKey === `escalate:${rev.id}:${finding.findingId}`
-                                ? pick('Promoting…', '转单中…')
-                                : pick('Turn into Bug', '转 Bug 修复')}
-                            </button>
-                          ) : null}
-                          <button
-                            type="button"
-                            className={`eval-chip-btn${isConfirmed ? ' is-ok' : ''}`}
-                            disabled={Boolean(busyKey)}
-                            onClick={() => void handleVerdict(rev.id, finding.findingId, 'confirmed')}
-                          >
-                            ✓ {pick('Confirm Valid', '确认有效')}
-                          </button>
-                          <button
-                            type="button"
-                            className={`eval-chip-btn${isFp ? ' is-warn' : ''}`}
-                            disabled={Boolean(busyKey)}
-                            onClick={() =>
-                              void handleVerdict(rev.id, finding.findingId, 'false_positive')
-                            }
-                          >
-                            ✕ {pick('False Positive', '瞎挑刺')}
-                          </button>
-                        </div>
-                      ) : null}
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </div>
-      ) : null}
-
-      {/* 4. Collapsible Memories & Change/Verification Details */}
+      {/* 4. Collapsible Secondary Details: Memories, Verification, & Optional Model-Stat Override */}
       <div className="eval-secondary-row">
         {detail.memories.length > 0 ? (
           <details className="eval-inline-details">
@@ -1154,6 +1184,7 @@ export function SessionEvalCard({
         <details className="eval-inline-details">
           <summary>{pick('Session verification & change details', '查看验证与改动详情')}</summary>
           <div className="eval-l0-strip">
+            <span>{difficultyGroupLabel(evalRec.difficultyTier, pick)}</span>
             <span>{verificationTierLabel(evalRec.verificationTier, pick)}</span>
             <span className="mono">
               {pick('Changes', '代码改动')} +{evalRec.linesAdded}/−{evalRec.linesRemoved}（
@@ -1172,6 +1203,69 @@ export function SessionEvalCard({
             <span>{describeSurvivalStatus(evalRec, pick)}</span>
           </div>
         </details>
+
+        {localLaunchEnabled && canMarkOutcome ? (
+          <details className="eval-inline-details eval-outcome-override-fold">
+            <summary>
+              {pick(
+                `Model-ranking outcome: ${humanOutcomeLabel(detail.humanOutcome, pick)} (optional override)`,
+                `用于「模型对比」统计的结果标记：${humanOutcomeLabel(detail.humanOutcome, pick)}（可选手动纠偏）`,
+              )}
+            </summary>
+            <div className="eval-outcome-override-panel">
+              <p className="muted" style={{ margin: '0 0 8px', fontSize: 12 }}>
+                {pick(
+                  'NavMark automatically tracks pass/rework from build checks, reverts, and 7-day code retention. Only override here if you want to correct model leaderboard stats.',
+                  '系统会根据编译测试验证、后续是否回滚以及 7 天代码保留自动结算模型对比数据，平时无需手动填写；仅在需要纠偏模型统计时点选：',
+                )}
+              </p>
+              <div className="eval-outcome-group" role="group" aria-label={pick('Override outcome', '手动纠偏统计结果')}>
+                <button
+                  type="button"
+                  className={`eval-chip-btn${detail.humanOutcome === 'accepted' ? ' is-ok' : ''}`}
+                  disabled={Boolean(busyKey)}
+                  onClick={() => void handleOutcome('accepted')}
+                >
+                  {pick('Direct Pass', '直接采用（通过）')}
+                </button>
+                <button
+                  type="button"
+                  className={`eval-chip-btn${detail.humanOutcome === 'reworked' ? ' is-warn' : ''}`}
+                  disabled={Boolean(busyKey)}
+                  onClick={() => void handleOutcome('reworked')}
+                >
+                  {pick('Reworked Later', '后来返工了')}
+                </button>
+                <button
+                  type="button"
+                  className={`eval-chip-btn${detail.humanOutcome === 'rolled_back' ? ' is-warn' : ''}`}
+                  disabled={Boolean(busyKey)}
+                  onClick={() => void handleOutcome('rolled_back')}
+                >
+                  {pick('Rolled Back', '已回滚')}
+                </button>
+                <button
+                  type="button"
+                  className={`eval-chip-btn${detail.humanOutcome === 'abandoned' ? ' is-warn' : ''}`}
+                  disabled={Boolean(busyKey)}
+                  onClick={() => void handleOutcome('abandoned')}
+                >
+                  {pick('Abandoned', '已放弃')}
+                </button>
+                {detail.humanOutcome !== 'pending' ? (
+                  <button
+                    type="button"
+                    className="eval-chip-btn"
+                    disabled={Boolean(busyKey)}
+                    onClick={() => void handleOutcome('pending')}
+                  >
+                    {pick('Back to Auto', '恢复系统自动判断')}
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </details>
+        ) : null}
       </div>
     </div>
   );

@@ -133,8 +133,8 @@ export function EvalModelComparison({
             <h2>{pick('Routine Tasks (Simple & Standard Changes)', '日常任务（简单修改与常规开发）')}</h2>
             <p className="muted">
               {pick(
-                'Measures first-pass delivery without rework. Only accepted or rejected sessions count in the rate; unreviewed sessions are listed separately.',
-                '重点看常规开发能不能一次过、少返工。只统计已验收的结果，待验收场次单独列出方便补确认。',
+                'Measures first-pass delivery without rework. Automatically settles from build/test verification, reverts, rework commits, and 7-day code retention — no manual approval needed.',
+                '重点看常规开发能不能一次过、少返工。系统根据编译测试验证、是否回滚/返工和 7 天代码保留自动结算，无需手工验收。',
               )}
             </p>
           </div>
@@ -157,7 +157,14 @@ export function EvalModelComparison({
                 <tr>
                   <th>{pick('Model', '执行模型')}</th>
                   <th>{pick('First Pass', '一次通过')}</th>
-                  <th>{pick('Awaiting Acceptance', '待验收')}</th>
+                  <th
+                    title={pick(
+                      'Waiting for verified build/test checks or 7-day code retention patrol to settle automatically.',
+                      '等待编译测试验证或合并满 7 天代码保留巡检后自动结算，无需手工验收。',
+                    )}
+                  >
+                    {pick('Observing', '观察中')}
+                  </th>
                   <th
                     title={pick(
                       'Difference between this model’s average cross-family blind score and the routine group average (available once group reaches 10 sessions).',
@@ -194,7 +201,7 @@ export function EvalModelComparison({
                               )}
                         </button>
                       ) : (
-                        <span className="muted">{pick('No confirmed results yet', '尚无已确认结果')}</span>
+                        <span className="muted">{pick('Settling automatically', '等待自动结算')}</span>
                       )}
                     </td>
                     <td className="mono">
@@ -210,7 +217,7 @@ export function EvalModelComparison({
                             })
                           }
                         >
-                          {pick(`${row.pendingCount} · Review →`, `${row.pendingCount} 场 · 去验收 →`)}
+                          {pick(`${row.pendingCount} sessions`, `${row.pendingCount} 场`)}
                         </button>
                       ) : (
                         <span className="muted">0</span>
@@ -564,8 +571,8 @@ export function EvalModelComparison({
           <p>
             <strong>{pick('Routine vs Complex denominators', '日常与高难通过率口径区别')}</strong>：
             {pick(
-              'Routine first-pass rate divides strictly by confirmed sessions (excluding awaiting acceptance). Complex delivery rate divides by all complex sessions and shows awaiting-verification, not-met (reworked/rolled back/reverted/review-blocked), and abandoned counts separately so missing checks are never mistaken for failures.',
-              '日常一次通过率严格只用已验收场次作分母；高难达标率以全部高难场次作分母，并同步拆出「待验证」、「未达标」（含返工、已回滚、代码撤回或评审拦截）与「已放弃」场次，避免把尚未验证误当成失败。',
+              'Routine first-pass rate settles automatically from verified builds/tests, reverts, rework commits, and 7-day retention (with optional manual override). Complex delivery rate divides by all complex sessions and splits awaiting-verification, not-met (reworked/rolled back/reverted/review-blocked), and abandoned counts separately.',
+              '日常一次通过率会基于可信编译/测试验证、回滚、返工提交和 7 天代码保留自动结算（也支持手动纠偏），不再强依赖人工逐场验收；高难达标率以全部高难场次作分母，并同步拆出「待验证」、「未达标」（含返工、已回滚、代码撤回或评审拦截）与「已放弃」场次。',
             )}
           </p>
           <p>

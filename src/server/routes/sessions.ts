@@ -533,6 +533,8 @@ export function createSessionRoutes(db: Db): Hono {
       const windowDays = Math.min(Math.max(Number(c.req.query('windowDays') ?? 30) || 30, 1), 365);
       const rawFilter = c.req.query('filter');
       const filter =
+        rawFilter === 'issues' ||
+        rawFilter === 'escalated' ||
         rawFilter === 'reviewed' ||
         rawFilter === 'pending_findings' ||
         rawFilter === 'pending_outcome' ||

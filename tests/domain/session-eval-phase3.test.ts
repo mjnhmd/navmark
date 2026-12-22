@@ -1728,7 +1728,7 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
   });
 
   it('auto-escalates high-confidence cross-family must_fix findings to P1 Bugs, enforces depth=1 anti-recursion, cutover watermark, daily cap=2, and supports manual HTTP escalate', async () => {
-    const { repoDir, db } = setupEnv();
+    const { root, repoDir, db } = setupEnv();
     try {
       const projectKey = 'github.com/local/eval-p3';
       const nowMs = Date.now();
@@ -2014,6 +2014,87 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
       };
       expect(putBody.eval.autoEscalateMustFix).toBe(true);
       expect(putBody.eval.autoEscalateDailyLimit).toBe(2);
+
+      // New checkup summary filters (`issues` / `escalated`) + `health` overview
+      const issuesRes = await app.request('/api/eval/sessions?view=summary&windowDays=30&filter=issues');
+      expect(issuesRes.status).toBe(200);
+      const issuesBody = (await issuesRes.json()) as {
+        evals: Array<{
+          sessionId: string;
+          activeFindingCount?: number;
+          mustFixCount?: number;
+          escalatedItemIds?: string[];
+        }>;
+        health?: {
+          sessionsWithIssues: number;
+          activeFindings: number;
+          mustFixFindings: number;
+          escalatedSessions: number;
+          escalatedBugs: number;
+        };
+      };
+      expect(issuesBody.health).toBeDefined();
+      expect(issuesBody.health!.sessionsWithIssues).toBeGreaterThanOrEqual(3);
+      expect(issuesBody.health!.escalatedBugs).toBeGreaterThanOrEqual(3);
+      expect(issuesBody.health!.mustFixFindings).toBeGreaterThanOrEqual(3);
+
+      const escRes = await app.request('/api/eval/sessions?view=summary&windowDays=30&filter=escalated');
+      expect(escRes.status).toBe(200);
+      const escBody = (await escRes.json()) as {
+        evals: Array<{ sessionId: string; escalatedItemIds?: string[] }>;
+      };
+      expect(escBody.evals.length).toBeGreaterThanOrEqual(3);
+      expect(escBody.evals.every((e) => (e.escalatedItemIds?.length ?? 0) > 0)).toBe(true);
+
+      // Routine leaderboard auto-settles pending sessions from objective signals (verified / 7d survival / rework)
+      const autoDb = openDb(join(root, 'auto-settle.db'));
+      try {
+        const nowIsoStr = new Date().toISOString();
+        const seedAuto = (
+          sid: string,
+          opts: { verificationTier: string; survivalRate7d: number | null; reworkCommits: number },
+        ) => {
+          upsertAgentSession(autoDb, {
+            sessionId: sid,
+            runtimePlugin: 'kettu',
+            projectKey,
+            cwd: repoDir,
+            branch: 'main',
+            title: sid,
+            status: 'idle',
+            model: 'gemini-4-neon',
+            settled: true,
+          });
+          autoDb
+            .prepare(
+              `INSERT INTO session_harvest (
+                 session_id, project_key, harvest_source, human_outcome, rework_commits_count, created_at, updated_at
+               ) VALUES (?, ?, 'hook_events', 'pending', ?, ?, ?)`,
+            )
+            .run(sid, projectKey, opts.reworkCommits, nowIsoStr, nowIsoStr);
+          autoDb
+            .prepare(
+              `INSERT INTO session_eval (
+                 session_id, eval_epoch, project_key, harness, model_id, model_family,
+                 end_reason, difficulty_tier, verification_tier, survival_rate_7d, evaluated_at
+               ) VALUES (?, 'ep-1', ?, 'kettu', 'gemini-4-neon', 'google', 'idle_lease', 'L2', ?, ?, ?)`,
+            )
+            .run(sid, projectKey, opts.verificationTier, opts.survivalRate7d, nowIsoStr);
+        };
+        seedAuto('auto-verified', { verificationTier: 'hook_attested', survivalRate7d: null, reworkCommits: 0 });
+        seedAuto('auto-survived', { verificationTier: 'none', survivalRate7d: 0.9, reworkCommits: 0 });
+        seedAuto('auto-reworked', { verificationTier: 'hook_attested', survivalRate7d: null, reworkCommits: 2 });
+        seedAuto('auto-observing', { verificationTier: 'none', survivalRate7d: null, reworkCommits: 0 });
+
+        const lb = computeEvalLeaderboard(autoDb, { windowDays: 30 });
+        const row = lb.routineBoard.find((r) => r.modelId === 'gemini-4-neon');
+        expect(row).toBeDefined();
+        expect(row?.confirmedCount).toBe(3);
+        expect(row?.firstPassCount).toBe(2);
+        expect(row?.pendingCount).toBe(1);
+      } finally {
+        autoDb.close();
+      }
     } finally {
       db.close();
     }
