@@ -1549,6 +1549,8 @@ export interface EvalCandidateSnapshot {
   patchIds: string[];
   lineFingerprints: Record<string, Context3ShingleEntry[]>;
   linesAttributed: number;
+  /** Files excluded from `frozenDiffText` because they were already dirty before the session. */
+  preExistingDirtyFiles?: string[];
   verificationTier: EvalVerificationTier;
   staleAfterPass: boolean;
   signals: SessionEvalSignalCounters;

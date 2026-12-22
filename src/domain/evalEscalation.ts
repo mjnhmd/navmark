@@ -46,6 +46,7 @@ import {
 } from './installation.js';
 import { saveItemRelation } from './itemRelations.js';
 import { createItem, findItem } from './items.js';
+import { parseUnifiedDiffAddedLines } from './evalSnapshot.js';
 import { redactText } from './projectKey.js';
 import { getSessionEvalDetail } from './sessionEval.js';
 import { getSessionEvalById } from './sessionHarvest.js';
@@ -296,6 +297,16 @@ export function selectAutoEscalationFindings(
     ? null
     : (options.cutoverAt ?? ensureEvalAutoEscalateCutover(db));
 
+  // Only findings anchored in THIS session's own diff may be auto-escalated. A judge running in
+  // `live_workspace` can read the whole repo and cite pre-existing code; escalating that would file
+  // a P1 bug about code this session never touched.
+  const inDiffFiles = new Set(
+    [
+      ...Object.keys(evalRec.lineFingerprints ?? {}),
+      ...parseUnifiedDiffAddedLines(evalRec.frozenDiffText).hunksByFile.keys(),
+    ].map((p) => p.trim()),
+  );
+
   const crossMustFix: EvalEscalationFindingEntry[] = [];
   for (const rev of detail.reviews) {
     if (rev.sameFamily) continue;
@@ -304,6 +315,7 @@ export function selectAutoEscalationFindings(
       if (finding.severity !== 'must_fix') continue;
       if (finding.userVerdict === 'false_positive') continue;
       if (finding.escalatedItemId) continue;
+      if (inDiffFiles.size > 0 && !inDiffFiles.has(finding.filePath.trim())) continue;
       crossMustFix.push({
         reviewId: rev.id,
         judgeId: rev.judgeId,
@@ -320,17 +332,27 @@ export function selectAutoEscalationFindings(
     return { eligible: false, reason: 'no_cross_family_must_fix', entries: [] };
   }
 
-  const distinctJudgesWithMustFix = new Set(crossMustFix.map((e) => e.judgeId));
-  const hasConsensus = distinctJudgesWithMustFix.size >= 2;
-  const qualifying = hasConsensus
-    ? crossMustFix
-    : crossMustFix.filter((e) => e.highConfidence);
-
-  if (qualifying.length === 0) {
-    return { eligible: false, reason: 'below_high_confidence_threshold', entries: [] };
+  // Auto-escalation REQUIRES two independent cross-family judges to agree on the same defect
+  // location. The previous fallback accepted a single judge's `must_fix` whenever its
+  // `problem_solving` dimension confidence was `high` — a dimension-level signal that says
+  // nothing about the finding — which is how one judge's misread became an auto-dispatched P1
+  // bug that verified as a false positive.
+  const byLocation = new Map<string, EvalEscalationFindingEntry[]>();
+  for (const entry of crossMustFix) {
+    const key = `${entry.finding.filePath.trim()}:${Math.floor(entry.finding.lineStart / 20)}`;
+    const bucket = byLocation.get(key);
+    if (bucket) bucket.push(entry);
+    else byLocation.set(key, [entry]);
   }
 
-  return { eligible: true, entries: qualifying };
+  const corroborated = [...byLocation.values()].filter(
+    (bucket) => new Set(bucket.map((e) => e.judgeId)).size >= 2,
+  );
+  if (corroborated.length === 0) {
+    return { eligible: false, reason: 'needs_two_judge_consensus', entries: [] };
+  }
+
+  return { eligible: true, entries: corroborated.flat() };
 }
 
 export function countTodayAutoEscalations(db: Db, now = new Date()): number {

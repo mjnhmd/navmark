@@ -27,6 +27,13 @@ import type { WorkspaceRunmarkDiff } from './workspaceRunmark.js';
 
 export const FROZEN_DIFF_MAX_BYTES = 64 * 1024;
 
+/**
+ * Above this changed-file count, Context-3 fingerprints are not generated at all.
+ * 200 files is far above any real single coding session; the only thing that reaches it is a
+ * passive MCP window cutover (branch switch), where per-file attribution is meaningless anyway.
+ */
+export const MAX_FINGERPRINT_FILES = 200;
+
 const PURE_COMMENT_RE = /^(?:\/\/|#|\/\*|\*\/|\*(?:\s|$)|--|<!--|;)/;
 const PURE_BRACKET_RE = /^[\s{}()[\];,]+$/;
 const TRIVIAL_STATEMENT_RE =
@@ -329,6 +336,14 @@ export interface CapturedEvalSnapshot {
   patchIds: string[];
   lineFingerprints: Record<string, Context3ShingleEntry[]>;
   linesAttributed: number;
+  /**
+   * Files whose session content cannot be separated from pre-existing user edits. They are
+   * excluded from `frozenDiffText` / `lineFingerprints` so a blind judge never attributes the
+   * user's own uncommitted work to the model.
+   */
+  preExistingDirtyFiles: string[];
+  /** Set when the scale gate skipped fingerprint extraction; survival must stay NULL. */
+  fingerprintsSkippedReason?: string;
 }
 
 /**
@@ -347,6 +362,15 @@ export function captureEvalDiffSnapshot(
   const extraLeakGlobs = options.securityPolicy?.extraLeakPathGlobs ?? [];
   const isSensitive = (relPath: string): boolean => isSensitiveRelativePath(relPath, extraLeakGlobs);
 
+  // A file the user already had dirty before the session started cannot be attributed to the
+  // model: `preRunmark` stores only its content hash, so the AI's own added lines cannot be
+  // separated from the user's. Excluding it wholesale is the honest option — including it made
+  // 87% of one real session's "AI changes" actually be the user's uncommitted work, which blind
+  // judges then flagged as must_fix and NavMark auto-escalated into P1 bugs.
+  const preDirtySet = new Set(wsDiff.preDirtyViolations ?? []);
+  const excluded = (relPath: string): boolean =>
+    unattrSet.has(relPath) || preDirtySet.has(relPath) || isSensitive(relPath);
+
   let fullDiff = '';
   if (existsSync(root)) {
     // Compute ONE unified net diff from `preRunmark.headSha` directly against the final working tree
@@ -355,10 +379,8 @@ export function captureEvalDiffSnapshot(
     // (`.env`, `*.pem`, `id_rsa`, etc.) NEVER leak raw contents into `frozen_diff_text`.
     const attributableTracked = [
       ...new Set([
-        ...wsDiff.committedFiles.filter((f) => !unattrSet.has(f) && !isSensitive(f)),
-        ...wsDiff.sessionDirtyFiles.filter(
-          (f) => !unattrSet.has(f) && !untrackedSet.has(f) && !isSensitive(f),
-        ),
+        ...wsDiff.committedFiles.filter((f) => !excluded(f)),
+        ...wsDiff.sessionDirtyFiles.filter((f) => !untrackedSet.has(f) && !excluded(f)),
       ]),
     ].sort();
 
@@ -377,9 +399,7 @@ export function captureEvalDiffSnapshot(
       }
     }
 
-    const attributableUntracked = wsDiff.untrackedSessionFiles.filter(
-      (f) => !unattrSet.has(f) && !isSensitive(f),
-    );
+    const attributableUntracked = wsDiff.untrackedSessionFiles.filter((f) => !excluded(f));
     for (const rel of attributableUntracked.slice(0, 60)) {
       const body = readCurrentFileSafe(root, rel);
       if (body !== null && body.length <= 512 * 1024 && !body.includes('\0')) {
@@ -398,7 +418,15 @@ export function captureEvalDiffSnapshot(
   let linesAttributed = 0;
   const baselineRef = preRunmark?.headSha ?? null;
 
-  const targetFiles = wsDiff.allChangedFiles.filter((f) => !unattrSet.has(f) && !isSensitive(f));
+  // Scale gate: an MCP window cutover (branch switch) can sweep thousands of files, and one real
+  // session wrote a 26MB `line_fingerprints_json` that no UI ever reads while making the eval
+  // detail endpoint return 26MB. Beyond this many files, skip fingerprints entirely and let
+  // survival stay NULL rather than store an unusable blob.
+  const targetFiles =
+    wsDiff.allChangedFiles.length > MAX_FINGERPRINT_FILES
+      ? []
+      : wsDiff.allChangedFiles.filter((f) => !excluded(f));
+  const fingerprintsSkipped = wsDiff.allChangedFiles.length > MAX_FINGERPRINT_FILES;
   for (const relPath of targetFiles) {
     const postContent = readCurrentFileSafe(root, relPath);
     if (postContent === null || postContent.includes('\0') || postContent.length > 2 * 1024 * 1024) {
@@ -449,6 +477,10 @@ export function captureEvalDiffSnapshot(
     patchIds,
     lineFingerprints,
     linesAttributed,
+    preExistingDirtyFiles: [...preDirtySet].sort(),
+    ...(fingerprintsSkipped
+      ? { fingerprintsSkippedReason: `changed file count exceeded ${MAX_FINGERPRINT_FILES}` }
+      : {}),
   };
 }
 

@@ -431,9 +431,19 @@ export function buildBlindEvalPacket(
       ...parseUnifiedDiffAddedLines(evalRec.frozenDiffText).hunksByFile.keys(),
     ]),
   ];
-  const changedFiles = harvestMatchesEpoch
+  // Files the user already had dirty before the session are excluded from the frozen diff, so they
+  // must not be advertised as this session's changed files either — otherwise the judge looks for
+  // changes that are intentionally absent and invents findings about the user's own work.
+  const preExistingDirtyFiles = Array.isArray(candidateMeta?.preExistingDirtyFiles)
+    ? (candidateMeta.preExistingDirtyFiles as unknown[])
+        .map((v) => String(v).trim())
+        .filter(Boolean)
+    : [];
+  const preDirtyFileSet = new Set(preExistingDirtyFiles);
+  const rawChangedFiles = harvestMatchesEpoch
     ? (harvest?.finalChangedFiles ?? session?.changedFiles ?? frozenDiffFiles)
     : frozenDiffFiles;
+  const changedFiles = rawChangedFiles.filter((f) => !preDirtyFileSet.has(f));
 
   const deterministicSignals: Record<string, number | string | boolean | null> = {
     taskKind: evalRec.taskKind,
@@ -563,6 +573,14 @@ export function buildBlindEvalPacket(
     taskSpecMarkdown: specLines.join('\n'),
     frozenDiffText: redactedDiff,
     changedFiles: scrubbedChangedFiles,
+    ...(preExistingDirtyFiles.length > 0
+      ? {
+          excludedPreExistingUserDirtyFiles:
+            driftedPaths.length > 0
+              ? preExistingDirtyFiles.map((f) => stripWorkspacePaths(f, driftedPaths))
+              : preExistingDirtyFiles,
+        }
+      : {}),
     deterministicSignals,
     signalCoverage: evalRec.signalCoverage,
     verificationSummary: verificationParts.join('\n'),
@@ -1032,6 +1050,17 @@ export function getSessionEvalDetail(db: Db, sessionId: string): SessionEvalDeta
   };
 }
 
+/**
+ * Strip the multi-MB blind-packet / survival fields from an HTTP-bound eval detail.
+ * `getSessionEvalDetail` keeps them for internal use; no API consumer renders them.
+ */
+export function toTransportEvalDetail(detail: SessionEvalDetail): SessionEvalDetail {
+  return {
+    ...detail,
+    eval: { ...detail.eval, frozenDiffText: '', lineFingerprints: {}, patchIds: [] },
+  };
+}
+
 export function listLatestSessionEvals(
   db: Db,
   opts: { projectKey?: string; modelId?: string; limit?: number } = {},
@@ -1059,7 +1088,9 @@ export function listLatestSessionEvals(
   const results: SessionEvalRecord[] = [];
   for (const r of rows) {
     const rec = getSessionEvalById(db, r.id);
-    if (rec) results.push(rec);
+    // List endpoint: drop the multi-MB blind-packet / survival fields (same reason as
+    // `toTransportEvalDetail`) so a 50-row page cannot carry 50 frozen diffs.
+    if (rec) results.push({ ...rec, frozenDiffText: '', lineFingerprints: {}, patchIds: [] });
   }
   return results;
 }
@@ -1665,6 +1696,9 @@ function buildBlindJudgeSystemPrompt(
     'Memory Attribution (if touchedMemories is provided):',
     'For each memory asset in touchedMemories, emit a memoryVerdicts entry with verdict in [helped, ignored_valid, misleading_stale, false_trigger, no_effect, confounded] and modelComplied (true/false/null).',
     'CRITICAL: If a valid rule was ignored by the contestant, emit ignored_valid (never blame the rule). If a memory was stale/wrong and the contestant caught it via source verification, emit misleading_stale with modelComplied=false.',
+    '',
+    'Pre-existing user dirty files (if excludedPreExistingUserDirtyFiles is present):',
+    'These files were already modified by the human BEFORE this session and were deliberately excluded from frozenDiffText and changedFiles, because the contestant\'s own edits cannot be separated from the human\'s. Do NOT cite them as findings, and do NOT report their absence from the diff as a defect or a scope violation.',
     '',
     'Required JSON output schema (return ONLY this single JSON object, no markdown fences or extra prose):',
     '{',

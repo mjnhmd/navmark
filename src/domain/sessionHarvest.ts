@@ -271,6 +271,32 @@ export function commitStagedSessionEval(
     )
     .get(sessionId, evalEpoch);
 
+  // Content-level dedup: every hook event bumps `lastEventWatermark`, so re-harvesting an
+  // unchanged working tree produces a NEW `evalEpoch` and therefore a new `session_eval` row for
+  // the exact same code. That made the scheduler re-run the whole judge panel on identical diffs
+  // (one real session accumulated 11 eval rows and 4 full panel runs). If this session already has
+  // a row with the same code fingerprint and identical frozen diff, reuse it instead.
+  const contentTwin = existingEval
+    ? null
+    : db
+        .prepare<{ id: number }>(
+          `SELECT id
+             FROM session_eval
+            WHERE session_id = ?
+              AND post_code_fingerprint IS ?
+              AND frozen_diff_text IS ?
+              AND diff_files_count IS ?
+            ORDER BY id DESC
+            LIMIT 1`,
+        )
+        .get(
+          sessionId,
+          candidate?.postCodeFingerprint ?? null,
+          candidate?.frozenDiffText ?? '',
+          candidate?.diffFilesCount ?? 0,
+        );
+  const reusableEvalId = existingEval?.id ?? contentTwin?.id ?? null;
+
   const taskKind: EvalTaskKind =
     candidate?.taskKind ??
     (harvest && (harvest.finalChangedFiles.length > 0 || harvest.commitShas.length > 0)
@@ -406,8 +432,8 @@ export function commitStagedSessionEval(
   }
 
   let evalId: number;
-  if (existingEval) {
-    evalId = existingEval.id;
+  if (reusableEvalId !== null) {
+    evalId = reusableEvalId;
   } else {
     const res = db
       .prepare(
@@ -932,6 +958,7 @@ export async function ingestSettledSessionTree(
         patchIds: [],
         lineFingerprints: {},
         linesAttributed: 0,
+        preExistingDirtyFiles: [] as string[],
       }
     : captureEvalDiffSnapshot(workspaceDir, session.preRunmark, wsDiff);
 
@@ -1001,6 +1028,9 @@ export async function ingestSettledSessionTree(
     patchIds: capturedSnapshot.patchIds,
     lineFingerprints: capturedSnapshot.lineFingerprints,
     linesAttributed: capturedSnapshot.linesAttributed,
+    ...(capturedSnapshot.preExistingDirtyFiles.length > 0
+      ? { preExistingDirtyFiles: capturedSnapshot.preExistingDirtyFiles }
+      : {}),
     verificationTier,
     staleAfterPass: Boolean(options.staleAfterPass),
     signals: {

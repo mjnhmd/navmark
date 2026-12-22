@@ -21,6 +21,7 @@ import {
   probeCliCrossJudges,
   runSessionEvaluation,
   submitFindingFeedback,
+  toTransportEvalDetail,
 } from '../../domain/sessionEval.js';
 import { updateSessionHumanOutcome } from '../../domain/sessionHarvest.js';
 import { HUMAN_OUTCOMES, type HumanOutcome } from '../../domain/types.js';
@@ -110,7 +111,7 @@ export async function runEvalCommand(parsed: ParsedArgs, io: CliIo): Promise<num
       if (!detail) {
         throw new ValidationError(`No evaluation record for session '${sessionId}'. Run 'navmark eval run ${sessionId}' first.`);
       }
-      emitOutput(io, jsonMode, { evalDetail: detail }, () =>
+      emitOutput(io, jsonMode, { evalDetail: toTransportEvalDetail(detail) }, () =>
         [
           `Session ${detail.eval.sessionId} [${detail.eval.modelId ?? detail.eval.harness}] (${detail.eval.difficultyTier ?? 'N/A'})`,
           `Snapshot: ${detail.eval.snapshotMode} | Verify: ${detail.eval.verificationTier} | Outcome: ${detail.humanOutcome}`,
@@ -129,7 +130,7 @@ export async function runEvalCommand(parsed: ParsedArgs, io: CliIo): Promise<num
         runJudges: !hasFlag(parsed, 'no-judges'),
         forceJudges: true,
       });
-      emitOutput(io, jsonMode, { evalDetail: detail }, () =>
+      emitOutput(io, jsonMode, { evalDetail: toTransportEvalDetail(detail) }, () =>
         [
           `Evaluated session ${detail.eval.sessionId} (${detail.eval.difficultyTier ?? '-'}, ${detail.eval.snapshotMode})`,
           `Dimensions: understanding=${detail.aggregatedDimensions.understanding.score ?? detail.aggregatedDimensions.understanding.status}, tool_use=${detail.aggregatedDimensions.tool_use.score ?? detail.aggregatedDimensions.tool_use.status}, reasoning=${detail.aggregatedDimensions.reasoning.score ?? detail.aggregatedDimensions.reasoning.status}, problem_solving=${detail.aggregatedDimensions.problem_solving.score ?? detail.aggregatedDimensions.problem_solving.status}`,
@@ -175,7 +176,7 @@ export async function runEvalCommand(parsed: ParsedArgs, io: CliIo): Promise<num
         );
       }
       const detail = submitFindingFeedback(db, { reviewId, findingId, verdict });
-      emitOutput(io, jsonMode, { evalDetail: detail }, () =>
+      emitOutput(io, jsonMode, { evalDetail: toTransportEvalDetail(detail) }, () =>
         [
           `Recorded ${verdict} for finding ${findingId} on review #${reviewId}.`,
           `Effective problem_solving=${detail.aggregatedDimensions.problem_solving.score ?? detail.aggregatedDimensions.problem_solving.status}`,

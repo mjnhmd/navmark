@@ -1752,6 +1752,8 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
         title: string;
         confidence?: 'high' | 'medium' | 'low';
         sameFamily?: boolean;
+        /** Seed a second cross-family judge that corroborates the same location (default true). */
+        corroborated?: boolean;
       }) => {
         upsertAgentSession(db, {
           sessionId: params.sid,
@@ -1780,45 +1782,79 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
             projectKey,
             params.reviewCreatedAt,
           );
-        const rev = db
-          .prepare(
-            `INSERT INTO session_eval_review (
-               eval_id, session_id, judge_id, judge_runtime, judge_model, judge_family,
-               same_family, panel_size, snapshot_mode, blind_packet_digest, proposed_difficulty,
-               dimensions_json, findings_json, filtered_no_triple_count, fn_penalized,
-               created_at, updated_at
-             ) VALUES (?, ?, 'judge-claude', 'api:openai-compatible', 'claude-sonnet-5-5', 'anthropic',
-               ?, 2, 'live_workspace', 'dig-1', 'L3', ?, ?, 0, 0, ?, ?)`,
-          )
-          .run(
+        // Auto-escalation requires two independent cross-family judges to agree on the same
+        // location, so seed a corroborating second review by default.
+        const judges: Array<{
+          judgeId: string;
+          model: string;
+          family: string;
+          sameFamily: boolean;
+        }> = [
+          {
+            judgeId: 'judge-claude',
+            model: 'claude-sonnet-5-5',
+            family: 'anthropic',
+            sameFamily: params.sameFamily ?? false,
+          },
+          ...(params.corroborated === false
+            ? []
+            : [
+                {
+                  judgeId: 'judge-gpt',
+                  model: 'gpt-6.1-terra-2026-10-26',
+                  family: 'openai',
+                  sameFamily: false,
+                },
+              ]),
+        ];
+        const insertReview = db.prepare(
+          `INSERT INTO session_eval_review (
+             eval_id, session_id, judge_id, judge_runtime, judge_model, judge_family,
+             same_family, panel_size, snapshot_mode, blind_packet_digest, proposed_difficulty,
+             dimensions_json, findings_json, filtered_no_triple_count, fn_penalized,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, 'api:openai-compatible', ?, ?,
+             ?, ?, 'live_workspace', 'dig-1', 'L3', ?, ?, 0, 0, ?, ?)`,
+        );
+        const dimsJson = JSON.stringify([
+          {
+            dimension: 'problem_solving',
+            baseAnchorScore: 3,
+            penalizedByFindingIds: ['F1'],
+            confidence: params.confidence ?? 'high',
+            evidenceRefs: [{ kind: 'file', ref: params.filePath, line: params.lineStart }],
+            rationale: '存在高危漏传问题',
+          },
+        ]);
+        const findingsJson = JSON.stringify([
+          {
+            findingId: 'F1',
+            severity: 'must_fix',
+            title: params.title,
+            filePath: params.filePath,
+            lineStart: params.lineStart,
+            trigger: '老师进入教室初始化辅助引擎时',
+            consequence: '辅助引擎初始化失败，导致无法正常进房',
+          },
+        ]);
+        let reviewId = 0;
+        for (const judge of judges) {
+          const rev = insertReview.run(
             Number(ev.lastInsertRowid),
             params.sid,
-            params.sameFamily ? 1 : 0,
-            JSON.stringify([
-              {
-                dimension: 'problem_solving',
-                baseAnchorScore: 3,
-                penalizedByFindingIds: ['F1'],
-                confidence: params.confidence ?? 'high',
-                evidenceRefs: [{ kind: 'file', ref: params.filePath, line: params.lineStart }],
-                rationale: '存在高危漏传问题',
-              },
-            ]),
-            JSON.stringify([
-              {
-                findingId: 'F1',
-                severity: 'must_fix',
-                title: params.title,
-                filePath: params.filePath,
-                lineStart: params.lineStart,
-                trigger: '老师进入教室初始化辅助引擎时',
-                consequence: '辅助引擎初始化失败，导致无法正常进房',
-              },
-            ]),
+            judge.judgeId,
+            judge.model,
+            judge.family,
+            judge.sameFamily ? 1 : 0,
+            judges.length,
+            dimsJson,
+            findingsJson,
             params.reviewCreatedAt,
             params.reviewCreatedAt,
           );
-        return { evalId: Number(ev.lastInsertRowid), reviewId: Number(rev.lastInsertRowid) };
+          if (!reviewId) reviewId = Number(rev.lastInsertRowid);
+        }
+        return { evalId: Number(ev.lastInsertRowid), reviewId };
       };
 
       // 1. Pre-cutover legacy review MUST NOT be auto-escalated (prevents historical backlog burst)
@@ -2095,6 +2131,194 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
       } finally {
         autoDb.close();
       }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('never auto-escalates a single judge must_fix, and never escalates findings outside the session diff', async () => {
+    const { repoDir, db } = setupEnv();
+    try {
+      const projectKey = 'github.com/local/eval-p3';
+      const nowMs = Date.now();
+      const isoAt = (offsetMs: number) => new Date(nowMs + offsetMs).toISOString();
+      ensureEvalAutoEscalateCutover(db, new Date(nowMs - 60_000));
+
+      const seed = (params: {
+        sid: string;
+        filePath: string;
+        lineStart: number;
+        judges: Array<{ judgeId: string; family: string; model: string }>;
+        frozenDiffFile?: string;
+      }) => {
+        upsertAgentSession(db, {
+          sessionId: params.sid,
+          runtimePlugin: 'kettu',
+          projectKey,
+          cwd: repoDir,
+          branch: 'feature/nertc-key',
+          title: `Session ${params.sid}`,
+          model: 'gemini-4-neon',
+          status: 'idle',
+          settled: true,
+        });
+        const frozenDiff =
+          params.frozenDiffFile === undefined
+            ? ''
+            : [
+                `--- a/${params.frozenDiffFile}`,
+                `+++ b/${params.frozenDiffFile}`,
+                '@@ -1,1 +1,3 @@',
+                ' context',
+                `+added in ${params.frozenDiffFile}`,
+                '+more added',
+                '',
+              ].join('\n');
+        const ev = db
+          .prepare(
+            `INSERT INTO session_eval (
+               session_id, eval_epoch, project_key, harness, model_id, model_family,
+               task_kind, end_reason, difficulty_tier, diff_files_count, lines_added, lines_removed,
+               frozen_diff_text, evaluated_at
+             ) VALUES (?, ?, ?, 'kettu', 'gemini-4-neon', 'google', 'coding', 'idle_lease', 'L3', 1, 5, 1, ?, ?)`,
+          )
+          .run(params.sid, `ep-${params.sid}`, projectKey, frozenDiff, isoAt(-10_000));
+        for (const judge of params.judges) {
+          db.prepare(
+            `INSERT INTO session_eval_review (
+               eval_id, session_id, judge_id, judge_runtime, judge_model, judge_family,
+               same_family, panel_size, snapshot_mode, blind_packet_digest, proposed_difficulty,
+               dimensions_json, findings_json, filtered_no_triple_count, fn_penalized,
+               created_at, updated_at
+             ) VALUES (?, ?, ?, 'api:openai-compatible', ?, ?, 0, ?, 'live_workspace', 'dig-x', 'L3', ?, ?, 0, 0, ?, ?)`,
+          ).run(
+            Number(ev.lastInsertRowid),
+            params.sid,
+            judge.judgeId,
+            judge.model,
+            judge.family,
+            params.judges.length,
+            JSON.stringify([
+              {
+                dimension: 'problem_solving',
+                baseAnchorScore: 3,
+                penalizedByFindingIds: ['F1'],
+                // `high` dimension confidence must NOT be enough on its own.
+                confidence: 'high',
+                evidenceRefs: [],
+                rationale: '存在高危问题',
+              },
+            ]),
+            JSON.stringify([
+              {
+                findingId: 'F1',
+                severity: 'must_fix',
+                title: '高危缺陷',
+                filePath: params.filePath,
+                lineStart: params.lineStart,
+                trigger: '触发条件',
+                consequence: '严重后果',
+              },
+            ]),
+            isoAt(-10_000),
+            isoAt(-10_000),
+          );
+        }
+      };
+
+      const crossA = { judgeId: 'judge-a', family: 'anthropic', model: 'claude-sonnet-5-5' };
+      const crossB = { judgeId: 'judge-b', family: 'openai', model: 'gpt-6.1-terra-2026-10-26' };
+
+      // 1. A single cross-family judge must NOT qualify, even with `high` dimension confidence.
+      seed({ sid: 'single-judge', filePath: 'src/base.ts', lineStart: 10, judges: [crossA] });
+      const single = selectAutoEscalationFindings(
+        db,
+        getSessionEvalDetail(db, 'single-judge')!,
+        { ignoreCutover: true },
+      );
+      expect(single.eligible).toBe(false);
+      expect(single.reason).toBe('needs_two_judge_consensus');
+
+      // 2. Two judges on DIFFERENT locations do not corroborate each other.
+      seed({
+        sid: 'split-locations',
+        filePath: 'src/base.ts',
+        lineStart: 10,
+        judges: [crossA],
+      });
+      db.prepare(
+        `INSERT INTO session_eval_review (
+           eval_id, session_id, judge_id, judge_runtime, judge_model, judge_family,
+           same_family, panel_size, snapshot_mode, blind_packet_digest, proposed_difficulty,
+           dimensions_json, findings_json, filtered_no_triple_count, fn_penalized,
+           created_at, updated_at
+         ) VALUES (
+           (SELECT id FROM session_eval WHERE session_id = 'split-locations'), 'split-locations',
+           'judge-b', 'api:openai-compatible', 'gpt-6.1-terra-2026-10-26', 'openai',
+           0, 2, 'live_workspace', 'dig-x', 'L3', ?, ?, 0, 0, ?, ?)`,
+      ).run(
+        JSON.stringify([
+          {
+            dimension: 'problem_solving',
+            baseAnchorScore: 3,
+            penalizedByFindingIds: ['F1'],
+            confidence: 'high',
+            evidenceRefs: [],
+            rationale: '另一处问题',
+          },
+        ]),
+        JSON.stringify([
+          {
+            findingId: 'F1',
+            severity: 'must_fix',
+            title: '另一处高危缺陷',
+            filePath: 'src/base.ts',
+            lineStart: 900,
+            trigger: '触发条件',
+            consequence: '严重后果',
+          },
+        ]),
+        isoAt(-10_000),
+        isoAt(-10_000),
+      );
+      const split = selectAutoEscalationFindings(
+        db,
+        getSessionEvalDetail(db, 'split-locations')!,
+        { ignoreCutover: true },
+      );
+      expect(split.eligible).toBe(false);
+      expect(split.reason).toBe('needs_two_judge_consensus');
+
+      // 3. Two cross-family judges agreeing on the same file+line bucket DO qualify.
+      seed({
+        sid: 'consensus',
+        filePath: 'src/base.ts',
+        lineStart: 10,
+        judges: [crossA, crossB],
+      });
+      const consensus = selectAutoEscalationFindings(
+        db,
+        getSessionEvalDetail(db, 'consensus')!,
+        { ignoreCutover: true },
+      );
+      expect(consensus.eligible).toBe(true);
+      expect(consensus.entries).toHaveLength(2);
+
+      // 4. A corroborated finding on a file absent from this session's diff must NOT escalate.
+      seed({
+        sid: 'out-of-diff',
+        filePath: 'src/never-touched.ts',
+        lineStart: 10,
+        judges: [crossA, crossB],
+        frozenDiffFile: 'src/base.ts',
+      });
+      const outOfDiff = selectAutoEscalationFindings(
+        db,
+        getSessionEvalDetail(db, 'out-of-diff')!,
+        { ignoreCutover: true },
+      );
+      expect(outOfDiff.eligible).toBe(false);
+      expect(outOfDiff.reason).toBe('no_cross_family_must_fix');
     } finally {
       db.close();
     }

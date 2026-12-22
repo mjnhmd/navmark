@@ -29,6 +29,7 @@ import {
   needsEvalReviewLocalization,
   runSessionEvaluation,
   submitFindingFeedback,
+  toTransportEvalDetail,
 } from '../../domain/sessionEval.js';
 import {
   getSessionHarvest,
@@ -400,8 +401,12 @@ export function createSessionRoutes(db: Db): Hono {
 
     return c.json({
       status: evalDetail ? 'evaluated' : stagedCandidate ? 'staged' : 'none',
-      evalDetail,
-      stagedCandidate,
+      // Drop the multi-MB blind-packet / survival fields: one MCP cutover stored 26MB of
+      // fingerprints, which made this endpoint return a 26MB body that no UI field reads.
+      evalDetail: evalDetail ? toTransportEvalDetail(evalDetail) : null,
+      stagedCandidate: stagedCandidate
+        ? { ...stagedCandidate, frozenDiffText: '', lineFingerprints: {}, patchIds: [] }
+        : null,
       canMarkOutcome: Boolean(harvest),
       ...(localizing ? { localizing: true } : {}),
     });
@@ -424,7 +429,7 @@ export function createSessionRoutes(db: Db): Hono {
     }
     return c.json({
       localized: res.localized,
-      evalDetail: res.detail,
+      evalDetail: toTransportEvalDetail(res.detail),
       canMarkOutcome: Boolean(getSessionHarvest(db, id)),
     });
   });
@@ -482,7 +487,7 @@ export function createSessionRoutes(db: Db): Hono {
       item: result.item,
       dispatchedSessionId: result.dispatchedSessionId,
       runtimeId: result.runtimeId,
-      evalDetail: result.evalDetail,
+      evalDetail: result.evalDetail ? toTransportEvalDetail(result.evalDetail) : null,
     });
   });
 
@@ -507,7 +512,7 @@ export function createSessionRoutes(db: Db): Hono {
       },
     });
     return c.json({
-      evalDetail,
+      evalDetail: toTransportEvalDetail(evalDetail),
       canMarkOutcome: Boolean(getSessionHarvest(db, id)),
       ...(judgeRun ? { judgeRun } : {}),
     });
@@ -529,7 +534,7 @@ export function createSessionRoutes(db: Db): Hono {
       throw new ValidationError("verdict must be 'confirmed' or 'false_positive'");
     }
     const evalDetail = submitFindingFeedback(db, { sessionId, reviewId, findingId, verdict });
-    return c.json({ evalDetail });
+    return c.json({ evalDetail: toTransportEvalDetail(evalDetail) });
   });
 
   api.get('/eval/sessions', (c) => {

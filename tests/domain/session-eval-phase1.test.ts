@@ -884,13 +884,17 @@ describe('Phase 1: Schema v2 Migration, Zero-LLM L0 Probes, Harvest Staging & Tr
       expect(listRules(db, { status: 'all' }).find((r) => r.id === freshRule.id)?.helpedCount).toBe(1);
 
       // Stage & commit Epoch 2 on same session and settle `helped` again -> count MUST stay 1!
+      // Re-harvesting with no code change must NOT create a new eval row: identical
+      // (post_code_fingerprint, frozen_diff_text, diff_files_count) reuses the existing row, so a
+      // long session can no longer accumulate duplicate eval rows and re-run the judge panel on the
+      // same diff. The memory-settlement invariant below still holds either way.
       await ingestSettledSessionTree(db, {
         mainSessionId: 'sess-staged-no-kill',
         runtimePlugin: 'claude-code',
         harvestSource: 'hook_events',
       });
       const ep2 = commitStagedSessionEval(db, 'sess-staged-no-kill', 'manual')!;
-      expect(ep2.id).toBeGreaterThan(ep1.id);
+      expect(ep2.id).toBe(ep1.id);
       settleSessionMemoryVerdicts(db, {
         evalId: ep2.id,
         sessionId: 'sess-staged-no-kill',
@@ -1155,5 +1159,79 @@ describe('Phase 1: Schema v2 Migration, Zero-LLM L0 Probes, Harvest Staging & Tr
       historyDb.close();
       db.close();
     }
+  });
+
+  it('excludes pre-existing user dirty files from the eval snapshot so the model is never blamed for them', () => {
+    const repoDir = join(tempDir, 'repos', 'pre-dirty-eval');
+    initGitRepo(repoDir, {
+      'src/user-wip.ts': 'export const userWork = 1;\n',
+      'src/ai-target.ts': 'export const target = 1;\n',
+    });
+
+    // The human already has an uncommitted change BEFORE the session starts.
+    writeFileSync(
+      join(repoDir, 'src/user-wip.ts'),
+      'export const userWork = 2;\nexport const userSecretHelper = () => 42;\n',
+      'utf8',
+    );
+    const preRunmark = captureWorkspaceRunmark(repoDir);
+    expect(Object.keys(preRunmark.dirtyFileHashes)).toContain('src/user-wip.ts');
+
+    // During the session the model edits its own file AND touches the user's WIP file.
+    writeFileSync(
+      join(repoDir, 'src/ai-target.ts'),
+      'export const target = 2;\nexport function addedByModel() { return 7; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(repoDir, 'src/user-wip.ts'),
+      'export const userWork = 2;\nexport const userSecretHelper = () => 42;\nexport const modelTouch = 3;\n',
+      'utf8',
+    );
+
+    const wsDiff = diffWorkspaceRunmark(repoDir, preRunmark);
+    expect(wsDiff.preDirtyViolations).toContain('src/user-wip.ts');
+
+    const snap = captureEvalDiffSnapshot(repoDir, preRunmark, wsDiff);
+
+    // The user's pre-existing file must be reported as excluded...
+    expect(snap.preExistingDirtyFiles).toContain('src/user-wip.ts');
+    // ...and must not appear in the frozen diff handed to blind judges...
+    expect(snap.frozenDiffText).not.toContain('src/user-wip.ts');
+    expect(snap.frozenDiffText).not.toContain('userSecretHelper');
+    // ...nor in the survival fingerprints.
+    expect(Object.keys(snap.lineFingerprints)).not.toContain('src/user-wip.ts');
+    // The model's own file is still captured in full.
+    expect(snap.frozenDiffText).toContain('src/ai-target.ts');
+    expect(snap.frozenDiffText).toContain('addedByModel');
+    expect(Object.keys(snap.lineFingerprints)).toContain('src/ai-target.ts');
+  });
+
+  it('skips Context-3 fingerprints above the scale gate instead of writing an unusable multi-MB blob', () => {
+    const repoDir = join(tempDir, 'repos', 'scale-gate');
+    const files: Record<string, string> = {};
+    // 201 changed files > MAX_FINGERPRINT_FILES (200): only a passive MCP window cutover gets here.
+    for (let i = 0; i < 201; i += 1) {
+      files[`src/gen/file-${i}.ts`] = `export const v${i} = ${i};\n`;
+    }
+    initGitRepo(repoDir, files);
+    const preRunmark = captureWorkspaceRunmark(repoDir);
+
+    for (let i = 0; i < 201; i += 1) {
+      writeFileSync(
+        join(repoDir, `src/gen/file-${i}.ts`),
+        `export const v${i} = ${i};\nexport function added${i}() { return ${i}; }\n`,
+        'utf8',
+      );
+    }
+    const wsDiff = diffWorkspaceRunmark(repoDir, preRunmark);
+    const snap = captureEvalDiffSnapshot(repoDir, preRunmark, wsDiff);
+
+    expect(snap.fingerprintsSkippedReason).toBeTruthy();
+    expect(snap.lineFingerprints).toEqual({});
+    expect(snap.linesAttributed).toBe(0);
+    // The 64KB-bounded frozen diff is still produced for blind review.
+    expect(snap.frozenDiffText.length).toBeGreaterThan(0);
+    expect(snap.frozenDiffText.length).toBeLessThanOrEqual(64 * 1024);
   });
 });

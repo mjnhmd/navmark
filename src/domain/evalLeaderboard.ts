@@ -5,8 +5,12 @@
  * Hard Anti-Bias & Accuracy Invariants:
  * 1. Every query strictly reads from `latest_session_eval` view so multi-epoch rework sessions
  *    are counted EXACTLY ONCE per `session_id`.
- * 2. Routine Board (`L1~L2`) first-pass rate strictly excludes `human_outcome = 'pending'` from
- *    BOTH numerator and denominator (and separately displays `pendingCount`).
+ * 2. Routine Board (`L1~L2`) first-pass rate settles OBJECTIVELY without human sign-off
+ *    (`c27b990`): a session with a confirmed failure (revert / rework commits / review block)
+ *    counts as confirmed-not-passed, one with a trusted verification or `survival_rate_7d >= 0.5`
+ *    counts as confirmed-passed, and anything else stays in `pendingCount`. Human `human_outcome`
+ *    overrides when present. This intentionally differs from `evolutionScorecard.firstPassRate`,
+ *    which requires an explicit human `accepted`.
  * 3. Hard Board (`L3~L4`) surfaces `rescueWins` (`rescue_prev_session_id IS NOT NULL` + pass + survived)
  *    and attaches bucket baseline delta (`avgScoreDelta`) once bucket sample size reaches `>= 10`.
  * 4. Judge Board aggregates dynamically from `session_eval_review.findings_json` (excluding
@@ -177,7 +181,10 @@ export function computeEvalLeaderboard(
   const routineBucketScores = routineRows
     .map((r) => scoreByEvalId.get(r.id))
     .filter((v): v is number => v !== undefined);
-  const routineBucketMean = routineRows.length >= 10 ? mean(routineBucketScores) : null;
+  // Gate on sessions that ACTUALLY carry a cross-family score, not on raw row count: a bucket can
+  // hold 65 rows with a single reviewed one, which would make the "bucket mean" a one-sample number
+  // and report `0.00` deltas as if the model matched the average.
+  const routineBucketMean = routineBucketScores.length >= 10 ? mean(routineBucketScores) : null;
 
   const routineByModel = new Map<
     string,
@@ -269,7 +276,7 @@ export function computeEvalLeaderboard(
   const hardBucketScores = hardRows
     .map((r) => scoreByEvalId.get(r.id))
     .filter((v): v is number => v !== undefined);
-  const hardBucketMean = hardRows.length >= 10 ? mean(hardBucketScores) : null;
+  const hardBucketMean = hardBucketScores.length >= 10 ? mean(hardBucketScores) : null;
 
   const hardByModel = new Map<
     string,
