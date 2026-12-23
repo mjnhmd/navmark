@@ -406,4 +406,56 @@ describe('Orca runtime adapter', () => {
       title: 'Fix login bug',
     });
   });
+
+  it('auto-detects default agent and cross-review agent from Orca installed list when unconfigured', async () => {
+    const seenCommands: string[][] = [];
+    const execImpl: OrcaExecFn = async (_bin, args) => {
+      seenCommands.push([...args]);
+      const key = args.slice(0, 2).join(' ');
+      if (key === 'agent installed') {
+        return okJson({
+          agents: [
+            { id: 'claude-agent-teams', default: false },
+            { id: 'codex', default: true },
+            { id: 'claude', default: false },
+          ],
+        });
+      }
+      if (key === 'repo list') {
+        return okJson({ repos: [{ id: 'r1', path: '/tmp/demo-repo' }] });
+      }
+      if (key === 'worktree create') {
+        return okJson({
+          worktree: { path: '/tmp/wt-auto', baseRef: 'refs/heads/main' },
+          launch: { outcome: { kind: 'structured', sessionId: 'sess-auto-edit' } },
+        });
+      }
+      if (key === 'agent launch') {
+        return okJson({ outcome: { kind: 'structured', sessionId: 'sess-auto-review' } });
+      }
+      if (key === 'chat rename') return okJson({ applied: true });
+      if (key === 'agent show') return okJson({ places: [{ state: 'done' }] });
+      if (key === 'agent read') {
+        return okJson({
+          state: 'done',
+          entries: [{ role: 'assistant', text: '{"summary":"ok","verdict":"pass"}' }],
+        });
+      }
+      throw new Error(`unexpected command: ${args.join(' ')}`);
+    };
+
+    const rt = createOrcaRuntime({ execImpl, pollIntervalMs: 20, env: {} });
+    await rt.executeStage(makeStageReq({ stage: 'edit', readOnly: false }), makeRuntimeCtx());
+    await rt.executeStage(makeStageReq({ stage: 'review', readOnly: true }), makeRuntimeCtx());
+
+    const wtCreate = seenCommands.find((c) => c[0] === 'worktree' && c[1] === 'create')!;
+    expect(wtCreate).toContain('--agent');
+    expect(wtCreate[wtCreate.indexOf('--agent') + 1]).toBe('codex');
+    expect(wtCreate).not.toContain('--model');
+    expect(wtCreate).not.toContain('--effort');
+
+    const revLaunch = seenCommands.find((c) => c[0] === 'agent' && c[1] === 'launch')!;
+    expect(revLaunch[revLaunch.indexOf('--agent') + 1]).toBe('claude');
+    expect(revLaunch).not.toContain('--model');
+  });
 });

@@ -150,12 +150,15 @@ interface OrcaAgentWaitResult {
 }
 
 const DEFAULT_ORCA_BINARY = 'orca';
-const DEFAULT_ORCA_AGENT = 'antigravity';
-const DEFAULT_ORCA_MODEL = 'gemini-4-neon';
-const DEFAULT_ORCA_EFFORT = 'xhigh';
-const DEFAULT_ORCA_REVIEW_AGENT = 'claude';
-const DEFAULT_ORCA_REVIEW_MODEL = 'opus';
-const DEFAULT_ORCA_REVIEW_EFFORT = 'high';
+const PREFERRED_AGENT_ORDER = [
+  'claude',
+  'codex',
+  'antigravity',
+  'cursor',
+  'opencode',
+  'gemini',
+  'kimi',
+] as const;
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_WAIT_CHUNK_SECONDS = 60;
 
@@ -393,40 +396,70 @@ function resolveRuntimeSettings(options: OrcaAdapterOptions): Required<
       options.defaultAgent,
       'NAVMARK_ORCA_AGENT',
       installedCfg?.defaultAgent,
-      DEFAULT_ORCA_AGENT,
+      '',
     ),
     defaultModel: pick(
       options.defaultModel,
       'NAVMARK_ORCA_MODEL',
       installedCfg?.defaultModel,
-      DEFAULT_ORCA_MODEL,
+      '',
     ),
     defaultEffort: pick(
       options.defaultEffort,
       'NAVMARK_ORCA_EFFORT',
       installedCfg?.defaultEffort,
-      DEFAULT_ORCA_EFFORT,
+      '',
     ),
     reviewAgent: pick(
       options.reviewAgent,
       'NAVMARK_ORCA_REVIEW_AGENT',
       installedCfg?.reviewAgent,
-      DEFAULT_ORCA_REVIEW_AGENT,
+      '',
     ),
     reviewModel: pick(
       options.reviewModel,
       'NAVMARK_ORCA_REVIEW_MODEL',
       installedCfg?.reviewModel,
-      DEFAULT_ORCA_REVIEW_MODEL,
+      '',
     ),
     reviewEffort: pick(
       options.reviewEffort,
       'NAVMARK_ORCA_REVIEW_EFFORT',
       installedCfg?.reviewEffort,
-      DEFAULT_ORCA_REVIEW_EFFORT,
+      '',
     ),
     surface: surfaceRaw,
   };
+}
+
+function pickInstalledOrcaAgent(
+  installed: ReadonlyArray<{ id?: string; default?: boolean }>,
+  opts: { preferDifferentFrom?: string; preferReviewOrder?: boolean } = {},
+): string | null {
+  const valid = installed
+    .map((a) => ({ id: a.id?.trim() ?? '', isDefault: a.default === true }))
+    .filter((a) => a.id.length > 0);
+  if (valid.length === 0) return null;
+
+  const nonTeam = valid.filter((a) => a.id !== 'claude-agent-teams');
+  const pool = nonTeam.length > 0 ? nonTeam : valid;
+
+  const exclude = opts.preferDifferentFrom?.trim().toLowerCase();
+  const candidates = exclude
+    ? pool.filter((a) => a.id.toLowerCase() !== exclude)
+    : pool;
+  const searchPool = candidates.length > 0 ? candidates : pool;
+
+  if (!opts.preferReviewOrder) {
+    const markedDefault = searchPool.find((a) => a.isDefault);
+    if (markedDefault) return markedDefault.id;
+  }
+
+  for (const preferred of PREFERRED_AGENT_ORDER) {
+    const match = searchPool.find((a) => a.id.toLowerCase() === preferred);
+    if (match) return match.id;
+  }
+  return searchPool[0]?.id ?? null;
 }
 
 export function buildOrcaWorktreeCreateArgs(params: {
@@ -796,7 +829,29 @@ export function createOrcaRuntime(options: OrcaAdapterOptions = {}): AgentRuntim
       }
 
       // Fresh stage launch
-      const agent = isReviewStage ? cfg.reviewAgent : cfg.defaultAgent;
+      let agent = isReviewStage ? cfg.reviewAgent : cfg.defaultAgent;
+      if (!agent) {
+        const installedRes = await runJson<OrcaInstalledResult>(
+          cfg.binary,
+          ['agent', 'installed', '--json'],
+          'agent installed',
+          { timeoutMs: 10_000, abortSignal: req.abortSignal },
+        );
+        const installed = installedRes.agents ?? [];
+        const primaryDefault =
+          cfg.defaultAgent || pickInstalledOrcaAgent(installed) || undefined;
+        agent =
+          pickInstalledOrcaAgent(installed, {
+            ...(isReviewStage
+              ? { preferDifferentFrom: primaryDefault, preferReviewOrder: true }
+              : {}),
+          }) ?? '';
+        if (!agent) {
+          throw new ValidationError(
+            'No installed agent detected in Orca. Enable and sign in to at least one agent in Orca Settings → Agents.',
+          );
+        }
+      }
       let model = req.model?.trim() || (isReviewStage ? cfg.reviewModel : cfg.defaultModel);
       let effort = req.effort?.trim() || (isReviewStage ? cfg.reviewEffort : cfg.defaultEffort);
 
