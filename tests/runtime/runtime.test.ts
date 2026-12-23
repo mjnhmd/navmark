@@ -19,6 +19,7 @@ import {
   getAgentSession,
   listAgentSessions,
   updateAgentSessionStatus,
+  upsertAgentSession,
 } from '../../src/domain/agentSessions.js';
 import {
   getDualTokenSummary,
@@ -1212,5 +1213,108 @@ describe('Host-Driven AgentRuntimePlugin SPI, Git Guards, Worktree Quotas & Mult
     const afterCount =
       db.prepare<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM agent_session').get()?.cnt ?? 0;
     expect(afterCount).toBe(beforeCount);
+  });
+
+  it('ignores running hook_passive/mcp_passive sessions in in-flight dedup guard while still deduping active managed sessions', async () => {
+    const repoDir = join(tempDir, 'repos', 'passive-guard-repo');
+    initTestGitRepo(repoDir, { 'src/app.ts': 'export const ok = true;\n' });
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/passive-guard.git');
+    registerCheckoutRow(db, project.id, repoDir);
+    const item = createItem(db, {
+      kind: 'bug',
+      title: 'Passive chat should not block managed launch',
+      projects: [project.projectKey],
+    }).item;
+
+    // Seed a running hook_passive session linked to the same item (e.g. investigating the bug in another repo)
+    upsertAgentSession(db, {
+      sessionId: 'passive-chat-1',
+      runtimePlugin: 'antigravity',
+      origin: 'hook_passive',
+      projectKey: 'github.com/mjnhmd/navmark',
+      cwd: tempDir,
+      itemId: item.id,
+      title: 'Investigating bug in another window',
+      status: 'running',
+      settled: false,
+    });
+
+    let stageInvocations = 0;
+    let releaseEdit!: () => void;
+    const editGate = new Promise<void>((r) => {
+      releaseEdit = r;
+    });
+    const mockKettu: AgentRuntimePlugin = {
+      id: 'kettu',
+      displayName: 'Kettu',
+      capabilities: {
+        structuredOutput: 'cli_json_schema',
+        readOnlyMode: false,
+        enforcesReadOnlySandbox: false,
+        externalSessionSync: true,
+        sessionArchiving: true,
+        streamingEvents: false,
+        openDesktopApp: false,
+      },
+      async executeStage<T>(req: StageExecutionRequest) {
+        stageInvocations += 1;
+        req.onStreamEvent?.({
+          kind: 'status',
+          text: 'Started kettu session kettu-managed-live-1',
+          timestamp: '2026-12-23T10:20:00.000Z',
+        });
+        await editGate;
+        return {
+          externalSessionId: 'kettu-managed-live-1',
+          structured: {
+            summary: 'Fixed issue',
+            rootCauseMechanism: '',
+            touchedFiles: [],
+            openedRuleIds: [],
+            detours: [],
+            wrongRepository: { detected: false, suggestedProjectKey: null, reason: '' },
+          } as unknown as T,
+          rawLastMessage: 'done',
+          usage: { promptTokens: 5, completionTokens: 5, cachedTokens: 0, estimated: false },
+        };
+      },
+    };
+
+    // 1. Must bypass the running hook_passive session and launch the real Kettu session
+    const first = await startManagedRuntimeSession(db, {
+      runtime: mockKettu,
+      pluginId: 'youdao',
+      itemId: item.id,
+      projectKey: project.projectKey,
+      cwd: repoDir,
+      origin: 'navmark_manual',
+      title: `${item.id} ${item.title}`,
+      useWorktree: 'never',
+      enableForensic: false,
+      enableReview: false,
+      startTimeoutMs: 2_000,
+    });
+    expect(first.session.sessionId).toBe('kettu-managed-live-1');
+    expect(stageInvocations).toBe(1);
+
+    // 2. While the managed session is actively running, a duplicate launch MUST be deduped
+    const duplicate = await startManagedRuntimeSession(db, {
+      runtime: mockKettu,
+      pluginId: 'youdao',
+      itemId: item.id,
+      projectKey: project.projectKey,
+      cwd: repoDir,
+      origin: 'navmark_manual',
+      title: `${item.id} ${item.title}`,
+      useWorktree: 'never',
+      enableForensic: false,
+      enableReview: false,
+      startTimeoutMs: 2_000,
+    });
+    expect(duplicate.session.sessionId).toBe('kettu-managed-live-1');
+    expect(stageInvocations).toBe(1);
+
+    releaseEdit();
+    await new Promise((r) => setTimeout(r, 150));
   });
 });

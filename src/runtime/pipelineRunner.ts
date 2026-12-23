@@ -2943,7 +2943,9 @@ export async function startManagedRuntimeSession(
     );
   }
 
-  // Idempotent in-flight guard: avoid double-launching concurrent sessions for the same item/event
+  // Idempotent in-flight guard: avoid double-launching concurrent managed sessions for the same item/event.
+  // Never let passive observation sessions (`hook_passive` / `mcp_passive`, e.g. chatting about the bug
+  // in another workspace) block an explicit or auto-dispatched runtime launch.
   if (itemId || inboxEventRef) {
     const existingActive = db
       .prepare<{ session_id: string }>(
@@ -2952,6 +2954,7 @@ export async function startManagedRuntimeSession(
           WHERE session_role = 'main'
             AND settled = 0
             AND status IN ('queued', 'running', 'waiting')
+            AND origin IN ('navmark_manual', 'navmark_auto')
             AND ((? IS NOT NULL AND item_id = ?) OR (? IS NOT NULL AND inbox_event_ref = ?))
           ORDER BY updated_at DESC
           LIMIT 1`,
