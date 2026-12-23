@@ -1777,19 +1777,29 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
           status: 'idle',
           settled: true,
         });
+        const frozenDiff = [
+          `--- a/${params.filePath}`,
+          `+++ b/${params.filePath}`,
+          '@@ -1,1 +1,3 @@',
+          ' context',
+          `+added in ${params.filePath}`,
+          '+more added',
+          '',
+        ].join('\n');
         const ev = db
           .prepare(
             `INSERT INTO session_eval (
                session_id, eval_epoch, item_id, project_key, harness, model_id, model_family,
                task_kind, end_reason, difficulty_tier, diff_files_count, lines_added, lines_removed,
-               evaluated_at
-             ) VALUES (?, ?, ?, ?, 'kettu', 'gemini-4-neon', 'google', 'coding', 'idle_lease', 'L3', 2, 30, 5, ?)`,
+               frozen_diff_text, evaluated_at
+             ) VALUES (?, ?, ?, ?, 'kettu', 'gemini-4-neon', 'google', 'coding', 'idle_lease', 'L3', 2, 30, 5, ?, ?)`,
           )
           .run(
             params.sid,
             `ep-${params.sid}`,
             params.itemId ?? null,
             projectKey,
+            frozenDiff,
             params.reviewCreatedAt,
           );
         // Auto-escalation requires two independent cross-family judges to agree on the same
@@ -2159,7 +2169,9 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
         filePath: string;
         lineStart: number;
         judges: Array<{ judgeId: string; family: string; model: string }>;
-        frozenDiffFile?: string;
+        frozenDiffFile?: string | null;
+        frozenDiffText?: string;
+        lineFingerprints?: Record<string, Array<{ hash: string; addedCount: number; baselineCount: number }>>;
       }) => {
         upsertAgentSession(db, {
           sessionId: params.sid,
@@ -2172,27 +2184,38 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
           status: 'idle',
           settled: true,
         });
+        const diffTarget =
+          params.frozenDiffFile === undefined ? params.filePath : params.frozenDiffFile;
         const frozenDiff =
-          params.frozenDiffFile === undefined
-            ? ''
-            : [
-                `--- a/${params.frozenDiffFile}`,
-                `+++ b/${params.frozenDiffFile}`,
-                '@@ -1,1 +1,3 @@',
-                ' context',
-                `+added in ${params.frozenDiffFile}`,
-                '+more added',
-                '',
-              ].join('\n');
+          params.frozenDiffText !== undefined
+            ? params.frozenDiffText
+            : diffTarget === null
+              ? ''
+              : [
+                  `--- a/${diffTarget}`,
+                  `+++ b/${diffTarget}`,
+                  '@@ -1,1 +1,3 @@',
+                  ' context',
+                  `+added in ${diffTarget}`,
+                  '+more added',
+                  '',
+                ].join('\n');
         const ev = db
           .prepare(
             `INSERT INTO session_eval (
                session_id, eval_epoch, project_key, harness, model_id, model_family,
                task_kind, end_reason, difficulty_tier, diff_files_count, lines_added, lines_removed,
-               frozen_diff_text, evaluated_at
-             ) VALUES (?, ?, ?, 'kettu', 'gemini-4-neon', 'google', 'coding', 'idle_lease', 'L3', 1, 5, 1, ?, ?)`,
+               frozen_diff_text, line_fingerprints_json, evaluated_at
+             ) VALUES (?, ?, ?, 'kettu', 'gemini-4-neon', 'google', 'coding', 'idle_lease', 'L3', 1, 5, 1, ?, ?, ?)`,
           )
-          .run(params.sid, `ep-${params.sid}`, projectKey, frozenDiff, isoAt(-10_000));
+          .run(
+            params.sid,
+            `ep-${params.sid}`,
+            projectKey,
+            frozenDiff,
+            JSON.stringify(params.lineFingerprints ?? {}),
+            isoAt(-10_000),
+          );
         for (const judge of params.judges) {
           db.prepare(
             `INSERT INTO session_eval_review (
@@ -2329,6 +2352,141 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
       );
       expect(outOfDiff.eligible).toBe(false);
       expect(outOfDiff.reason).toBe('no_cross_family_must_fix');
+
+      // 5. Fail-closed when diff_files_count > 0 but attributable diff is empty (e.g. all changed
+      //    files were excluded as pre-dirty / unattributable / sensitive): two judges citing the
+      //    same workspace code MUST NOT auto-escalate.
+      seed({
+        sid: 'empty-diff-excluded',
+        filePath: 'src/base.ts',
+        lineStart: 10,
+        judges: [crossA, crossB],
+        frozenDiffFile: null,
+      });
+      const emptyDiff = selectAutoEscalationFindings(
+        db,
+        getSessionEvalDetail(db, 'empty-diff-excluded')!,
+        { ignoreCutover: true },
+      );
+      expect(emptyDiff.eligible).toBe(false);
+      expect(emptyDiff.reason).toBe('no_attributable_diff');
+
+      // 6. Fail-closed when frozen_diff_text is non-empty but has no parseable hunks (e.g. binary
+      //    or mode-only diff) and line_fingerprints is empty.
+      seed({
+        sid: 'unparseable-binary-diff',
+        filePath: 'src/base.ts',
+        lineStart: 10,
+        judges: [crossA, crossB],
+        frozenDiffText: [
+          'diff --git a/assets/logo.png b/assets/logo.png',
+          'index 1111111..2222222 100644',
+          'Binary files a/assets/logo.png and b/assets/logo.png differ',
+          '',
+        ].join('\n'),
+      });
+      const binaryDiff = selectAutoEscalationFindings(
+        db,
+        getSessionEvalDetail(db, 'unparseable-binary-diff')!,
+        { ignoreCutover: true },
+      );
+      expect(binaryDiff.eligible).toBe(false);
+      expect(binaryDiff.reason).toBe('no_attributable_diff');
+
+      // 7. When frozen_diff_text is empty/truncated before a file, lineFingerprints alone STILL
+      //    anchors findings on that file (and blocks findings on other files).
+      seed({
+        sid: 'fingerprints-only-match',
+        filePath: 'src/base.ts',
+        lineStart: 10,
+        judges: [crossA, crossB],
+        frozenDiffFile: null,
+        lineFingerprints: {
+          'src/base.ts': [{ hash: 'deadbeefdeadbeef', addedCount: 2, baselineCount: 0 }],
+        },
+      });
+      const fpMatch = selectAutoEscalationFindings(
+        db,
+        getSessionEvalDetail(db, 'fingerprints-only-match')!,
+        { ignoreCutover: true },
+      );
+      expect(fpMatch.eligible).toBe(true);
+      expect(fpMatch.entries).toHaveLength(2);
+
+      // 8. End-to-end harvest path: user already had `src/base.ts` dirty before session start,
+      //    session edits it again -> diffFilesCount > 0 while frozenDiffText === '' and
+      //    lineFingerprints === {} -> two judges citing `src/base.ts` MUST NOT auto-escalate.
+      writeFileSync(join(repoDir, 'src', 'base.ts'), 'export const userPreDirty = 1;\n', 'utf8');
+      const preDirtyRunmark = captureWorkspaceRunmark(repoDir);
+      writeFileSync(join(repoDir, 'src', 'base.ts'), 'export const userPreDirty = 2;\n', 'utf8');
+      upsertAgentSession(db, {
+        sessionId: 'sess-all-pre-dirty-excluded',
+        runtimePlugin: 'kettu',
+        origin: 'hook_passive',
+        projectKey,
+        cwd: repoDir,
+        branch: 'main',
+        title: 'Edit pre-dirty file only',
+        model: 'gemini-4-neon',
+        status: 'idle',
+        settled: true,
+        preRunmark: preDirtyRunmark,
+      });
+      await ingestSettledSessionTree(db, {
+        mainSessionId: 'sess-all-pre-dirty-excluded',
+        runtimePlugin: 'kettu',
+        harvestSource: 'hook_events',
+      });
+      const preDirtyEval = commitStagedSessionEval(db, 'sess-all-pre-dirty-excluded', 'manual')!;
+      expect(preDirtyEval.diffFilesCount).toBeGreaterThan(0);
+      expect(preDirtyEval.frozenDiffText).toBe('');
+      expect(Object.keys(preDirtyEval.lineFingerprints)).toHaveLength(0);
+      for (const judge of [crossA, crossB]) {
+        db.prepare(
+          `INSERT INTO session_eval_review (
+             eval_id, session_id, judge_id, judge_runtime, judge_model, judge_family,
+             same_family, panel_size, snapshot_mode, blind_packet_digest, proposed_difficulty,
+             dimensions_json, findings_json, filtered_no_triple_count, fn_penalized,
+             created_at, updated_at
+           ) VALUES (?, 'sess-all-pre-dirty-excluded', ?, 'api:openai-compatible', ?, ?, 0, 2,
+             'live_workspace', 'dig-pd', 'L2', ?, ?, 0, 0, ?, ?)`,
+        ).run(
+          preDirtyEval.id,
+          judge.judgeId,
+          judge.model,
+          judge.family,
+          JSON.stringify([
+            {
+              dimension: 'problem_solving',
+              baseAnchorScore: 3,
+              penalizedByFindingIds: ['F1'],
+              confidence: 'high',
+              evidenceRefs: [],
+              rationale: '存在高危问题',
+            },
+          ]),
+          JSON.stringify([
+            {
+              findingId: 'F1',
+              severity: 'must_fix',
+              title: '误报预脏文件',
+              filePath: 'src/base.ts',
+              lineStart: 1,
+              trigger: '触发条件',
+              consequence: '严重后果',
+            },
+          ]),
+          isoAt(-5_000),
+          isoAt(-5_000),
+        );
+      }
+      const preDirtySel = selectAutoEscalationFindings(
+        db,
+        getSessionEvalDetail(db, 'sess-all-pre-dirty-excluded')!,
+        { ignoreCutover: true },
+      );
+      expect(preDirtySel.eligible).toBe(false);
+      expect(preDirtySel.reason).toBe('no_attributable_diff');
     } finally {
       db.close();
     }
@@ -2730,7 +2888,7 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
                  session_id, eval_epoch, project_key, harness, model_id, model_family,
                  end_reason, difficulty_tier, snapshot_mode, diff_files_count, frozen_diff_text, evaluated_at
                ) VALUES (?, 'ep-1', ?, 'claude-code', 'claude-sonnet-5-5', 'anthropic',
-                 'manual', 'L2', 'diff_only_snapshot', 1, 'diff --git a/src/scoped.ts b/src/scoped.ts\n@@ -0,0 +1,1 @@\n+export const scopedVal = 42;\n', ?)`,
+                 'manual', 'L2', 'diff_only_snapshot', 1, 'diff --git a/src/scoped.ts b/src/scoped.ts\n--- /dev/null\n+++ b/src/scoped.ts\n@@ -0,0 +1,1 @@\n+export const scopedVal = 42;\n', ?)`,
             )
             .run(sid, projectKey, isoAt(10_000 + i * 100)).lastInsertRowid,
         );
@@ -2776,7 +2934,7 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
                session_id, eval_epoch, project_key, harness, model_id, model_family,
                end_reason, difficulty_tier, snapshot_mode, diff_files_count, frozen_diff_text, evaluated_at
              ) VALUES ('sess-starved-eligible', 'ep-1', ?, 'claude-code', 'claude-sonnet-5-5', 'anthropic',
-               'manual', 'L2', 'diff_only_snapshot', 1, 'diff --git a/src/starved.ts b/src/starved.ts\n@@ -0,0 +1,1 @@\n+export const starvedVal = 99;\n', ?)`,
+               'manual', 'L2', 'diff_only_snapshot', 1, 'diff --git a/src/starved.ts b/src/starved.ts\n--- /dev/null\n+++ b/src/starved.ts\n@@ -0,0 +1,1 @@\n+export const starvedVal = 99;\n', ?)`,
           )
           .run(projectKey, isoAt(-50_000)).lastInsertRowid,
       );

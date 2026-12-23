@@ -305,15 +305,21 @@ export function selectAutoEscalationFindings(
     ? null
     : (options.cutoverAt ?? ensureEvalAutoEscalateCutover(db));
 
-  // Only findings anchored in THIS session's own diff may be auto-escalated. A judge running in
-  // `live_workspace` can read the whole repo and cite pre-existing code; escalating that would file
-  // a P1 bug about code this session never touched.
+  // Only findings anchored in THIS session's own attributable diff may be auto-escalated. A judge
+  // running in `live_workspace` can read the whole repo and cite pre-existing code; if all changed
+  // files were excluded (pre-dirty / unattributable / sensitive) or produced no parseable hunks,
+  // fail closed rather than allowing arbitrary workspace findings to escalate.
   const inDiffFiles = new Set(
     [
       ...Object.keys(evalRec.lineFingerprints ?? {}),
       ...parseUnifiedDiffAddedLines(evalRec.frozenDiffText).hunksByFile.keys(),
-    ].map((p) => p.trim()),
+    ]
+      .map((p) => p.trim())
+      .filter(Boolean),
   );
+  if (inDiffFiles.size === 0) {
+    return { eligible: false, reason: 'no_attributable_diff', entries: [] };
+  }
 
   const crossMustFix: EvalEscalationFindingEntry[] = [];
   for (const rev of detail.reviews) {
@@ -323,7 +329,7 @@ export function selectAutoEscalationFindings(
       if (finding.severity !== 'must_fix') continue;
       if (finding.userVerdict === 'false_positive') continue;
       if (finding.escalatedItemId) continue;
-      if (inDiffFiles.size > 0 && !inDiffFiles.has(finding.filePath.trim())) continue;
+      if (!inDiffFiles.has(finding.filePath.trim())) continue;
       crossMustFix.push({
         reviewId: rev.id,
         judgeId: rev.judgeId,
