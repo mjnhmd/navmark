@@ -116,10 +116,10 @@ export function EvalModelComparison({
     <div className="evo-panel-stack">
       {!hasRoutineSurvival && !hasHardSurvival && (routineRows.length > 0 || hardRows.length > 0) ? (
         <div className="eval-callout-banner">
-          <strong>{pick('7-day code retention is warming up', '代码保留情况正在观察中')}</strong>
+          <strong>{pick('7-day code retention is still collecting', '7 天代码保留还在等结果')}</strong>
           <p className="muted" style={{ margin: '4px 0 0' }}>
             {pick(
-              'Code changes are checked 7 days after merging into the main branch. Empty retention columns are hidden until the first batch matures.',
+              'Code changes are checked 7 days after merging into the main branch. Retention columns stay hidden until the first batch matures.',
               '代码改动合并进主分支满 7 天后会自动检查保留比例；当前暂无到期样本，已自动收起空白保留率列。',
             )}
           </p>
@@ -163,12 +163,12 @@ export function EvalModelComparison({
                       '等待编译测试验证或合并满 7 天代码保留巡检后自动结算，无需手工验收。',
                     )}
                   >
-                    {pick('Observing', '观察中')}
+                    {pick('Waiting', '还在等结果')}
                   </th>
                   <th
                     title={pick(
-                      'Difference between this model’s average cross-family blind score and the routine group average (available once group reaches 10 sessions).',
-                      '当前模型与日常任务平均盲审分的差值（不含同系列评审；日常组满 10 场后展示）。',
+                      'Difference between this model’s average cross-family blind score and the routine group average (requires >=10 group samples and >=3 model samples).',
+                      '当前模型与日常任务平均盲审分的差值（不含同系列评审；需同组满 10 场且该模型满 3 场有分样本）。',
                     )}
                   >
                     {pick('vs Group Avg', '相对平均分')}
@@ -201,7 +201,7 @@ export function EvalModelComparison({
                               )}
                         </button>
                       ) : (
-                        <span className="muted">{pick('Settling automatically', '等待自动结算')}</span>
+                        <span className="muted">{pick('Waiting for outcome', '还在等结果')}</span>
                       )}
                     </td>
                     <td className="mono">
@@ -224,7 +224,7 @@ export function EvalModelComparison({
                       )}
                     </td>
                     <td className="mono">
-                      {row.avgScoreDelta !== null ? (
+                      {row.avgScoreDelta !== null && (row.scoreSamples ?? 3) >= 3 ? (
                         <span
                           className={
                             row.avgScoreDelta > 0
@@ -242,19 +242,19 @@ export function EvalModelComparison({
                             </span>
                           ) : null}
                         </span>
-                      ) : totalRoutine < 10 ? (
-                        <span className="muted">
-                          {pick(`${10 - totalRoutine} more to compare`, `同类满 10 场可比（差 ${10 - totalRoutine} 场）`)}
-                        </span>
                       ) : (
-                        <span className="muted">{pick('No cross-model scores', '暂无跨模型评分')}</span>
+                        <span className="muted">
+                          {totalRoutine < 10
+                            ? pick(`Sample too small (${totalRoutine}/10)`, `样本不足（${totalRoutine}/10 场）`)
+                            : pick('Sample too small', '样本不足')}
+                        </span>
                       )}
                     </td>
                     {hasRoutineSurvival ? (
                       <td className="mono">
                         {row.survivalRate7d !== null
                           ? `${fmtPct(row.survivalRate7d)} · ${row.survivalSamples}${pick('', ' 场')}`
-                          : pick('Observing', '观察中')}
+                          : pick('Waiting', '还在等结果')}
                       </td>
                     ) : null}
                   </tr>
@@ -320,6 +320,7 @@ export function EvalModelComparison({
                   const awaiting = row.awaitingVerificationCount ?? 0;
                   const failed = row.failedCount ?? 0;
                   const abandoned = row.abandonedCount ?? 0;
+                  const settledCount = row.passedCount + failed;
                   const breakdownParts: string[] = [];
                   if (awaiting > 0) {
                     breakdownParts.push(pick(`${awaiting} awaiting verification`, `${awaiting} 场待验证`));
@@ -345,12 +346,14 @@ export function EvalModelComparison({
                             })
                           }
                         >
-                          {row.totalCount >= 5
-                            ? `${row.passedCount}/${row.totalCount} · ${fmtPct(row.passRate)}`
-                            : pick(
-                                `${row.passedCount} of ${row.totalCount} met criteria`,
-                                `${row.totalCount} 场中暂有 ${row.passedCount} 场达标`,
-                              )}
+                          {settledCount === 0
+                            ? pick('Waiting for outcome', '还在等结果')
+                            : settledCount >= 5
+                              ? `${row.passedCount}/${settledCount} · ${fmtPct(row.passRate)}`
+                              : pick(
+                                  `${row.passedCount} of ${settledCount} settled met criteria`,
+                                  `${settledCount} 场已验证中 ${row.passedCount} 场达标`,
+                                )}
                         </button>
                         {breakdownParts.length > 0 ? (
                           <div
@@ -371,7 +374,7 @@ export function EvalModelComparison({
                           : pick('None yet', '暂无')}
                       </td>
                       <td className="mono">
-                        {row.avgScoreDelta !== null ? (
+                        {row.avgScoreDelta !== null && (row.scoreSamples ?? 3) >= 3 ? (
                           <span
                             className={
                               row.avgScoreDelta > 0
@@ -389,19 +392,19 @@ export function EvalModelComparison({
                               </span>
                             ) : null}
                           </span>
-                        ) : totalHard < 10 ? (
-                          <span className="muted">
-                            {pick(`${10 - totalHard} more to compare`, `同类满 10 场可比（差 ${10 - totalHard} 场）`)}
-                          </span>
                         ) : (
-                          <span className="muted">{pick('No cross-model scores', '暂无跨模型评分')}</span>
+                          <span className="muted">
+                            {totalHard < 10
+                              ? pick(`Sample too small (${totalHard}/10)`, `样本不足（${totalHard}/10 场）`)
+                              : pick('Sample too small', '样本不足')}
+                          </span>
                         )}
                       </td>
                       {hasHardSurvival ? (
                         <td className="mono">
                           {row.survivalRate7d !== null
                             ? `${fmtPct(row.survivalRate7d)} · ${row.survivalSamples}${pick('', ' 场')}`
-                            : pick('Observing', '观察中')}
+                            : pick('Waiting', '还在等结果')}
                         </td>
                       ) : null}
                     </tr>
@@ -571,8 +574,8 @@ export function EvalModelComparison({
           <p>
             <strong>{pick('Routine vs Complex denominators', '日常与高难通过率口径区别')}</strong>：
             {pick(
-              'Routine first-pass rate settles automatically from verified builds/tests, reverts, rework commits, and 7-day retention (with optional manual override). Complex delivery rate divides by all complex sessions and splits awaiting-verification, not-met (reworked/rolled back/reverted/review-blocked), and abandoned counts separately.',
-              '日常一次通过率会基于可信编译/测试验证、回滚、返工提交和 7 天代码保留自动结算（也支持手动纠偏），不再强依赖人工逐场验收；高难达标率以全部高难场次作分母，并同步拆出「待验证」、「未达标」（含返工、已回滚、代码撤回或评审拦截）与「已放弃」场次。',
+              'Both Routine and Complex pass rates exclude awaiting-verification and abandoned sessions from the denominator, settling automatically from trusted build/test checks, reverts, rework commits, and 7-day code retention.',
+              '日常一次通过率与高难达标率均将「待验证」与「已放弃」排除在分母之外，统一按可信编译/测试验证、回滚、返工提交和 7 天代码保留自动结算（也支持手动纠偏），避免把「还在等结果」显示成 0%。',
             )}
           </p>
           <p>

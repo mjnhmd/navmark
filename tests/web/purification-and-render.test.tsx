@@ -508,13 +508,15 @@ describe('web/ Workbench 2.0 purification, schema-driven components & bilingual 
       ),
     );
     expect(html).toContain('0.00 星');
-    expect(html).toContain('+0.42 星');
-    expect(html).toContain('2 场中暂有 0 场达标');
+    // hardBoard row has scoreSamples=2 (< 3) and 0 settled sessions -> shows 样本不足 & 还在等结果
+    expect(html).toContain('样本不足');
+    expect(html).toContain('还在等结果');
     expect(html).toContain('2 场待验证');
     expect(html).toContain('还差 2 场');
+    expect(html).toContain('这场改了什么');
+    expect(html).toContain('抓得准');
     expect(html).toContain('交给 AI 核实并修复');
     expect(html).toContain('这是误报');
-    expect(html).toContain('观察中');
     expect(html).not.toContain('去验收 →');
     expect(html).not.toContain('findings_json');
     expect(html).not.toContain('静滤');
@@ -974,9 +976,13 @@ describe('web/ Workbench 2.0 purification, schema-driven components & bilingual 
     );
     expect(cardHtml).toContain('动态拉取 AppKey 思路正确，但子引擎漏传 app_key 可能导致老师进房失败。');
     expect(cardHtml).toContain('高危隐患 · 1 条');
-    expect(cardHtml).toContain('1.5★');
+    // 3-tier semantic rating replaces decimal stars (1.5★ -> 踩坑)
+    expect(cardHtml).toContain('踩坑');
+    expect(cardHtml).not.toContain('1.5★');
+    expect(cardHtml).toContain('eval-facts-bar');
     expect(cardHtml).toContain('eval-score-strip');
     expect(cardHtml).toContain('缺少原始任务说明和本地验证记录');
+    expect(cardHtml).toContain('抓得准');
     expect(cardHtml).toContain('交给 AI 核实并修复');
     expect(cardHtml).toContain('查看 BUG-099 进度 →');
     expect(cardHtml).toContain('这是误报');
@@ -985,7 +991,10 @@ describe('web/ Workbench 2.0 purification, schema-driven components & bilingual 
     expect(cardHtml).not.toContain('eval-dim-grid-4');
     expect(cardHtml).not.toContain('>点击查看评委理由<');
     expect(cardHtml).not.toContain('重新盲审');
-    // Findings appear BEFORE secondary score strip, and must-fix appears before should-fix
+    // Hierarchy: L0 facts -> Findings -> Model performance reference; must-fix before should-fix
+    expect(cardHtml.indexOf('eval-facts-bar')).toBeLessThan(
+      cardHtml.indexOf('eval-findings-block'),
+    );
     expect(cardHtml.indexOf('老师端初始化子引擎时漏传 AppKey')).toBeLessThan(
       cardHtml.indexOf('超时后延迟返回的凭据被直接忽略'),
     );

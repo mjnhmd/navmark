@@ -376,7 +376,7 @@ export const en = {
   'eval.dim.tool_use': 'Tool & Engineering Hygiene',
   'eval.dim.reasoning': 'Reasoning Depth',
   'eval.dim.problem_solving': 'Problem Solving & Survival',
-  'eval.finding.confirm': 'Confirm Valid',
+  'eval.finding.confirm': 'Valid Catch',
   'eval.finding.falsePositive': 'False Positive',
   'eval.memoryEscort': 'Memories Used',
   'eval.leaderboard.title': 'Model Evaluation',

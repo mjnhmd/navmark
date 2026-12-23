@@ -113,8 +113,19 @@ export function EvalMemoryPanel({
   );
 
   const gov = leaderboard?.memoryGovernance;
+  const staleCombined = useMemo(() => {
+    const seen = new Set<string>();
+    const out: EvalMemoryGovernanceItem[] = [];
+    for (const item of [...(gov?.staleMisleading ?? []), ...(gov?.staleNeedsReview ?? [])]) {
+      const k = `${item.assetKind}:${item.assetId}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(item);
+    }
+    return out;
+  }, [gov]);
   const hasActionableGovernance =
-    (gov?.staleMisleading.length ?? 0) > 0 || (gov?.noisyFalseTrigger.length ?? 0) > 0;
+    staleCombined.length > 0 || (gov?.noisyFalseTrigger.length ?? 0) > 0;
   const prioritizeGovernance = matureBuckets.length === 0 && hasActionableGovernance;
 
   const toggleAsset = async (boardId: string, item: EvalMemoryGovernanceItem) => {
@@ -479,14 +490,14 @@ export function EvalMemoryPanel({
                   boardId === 'helpful'
                     ? pick(`Helped ${m.helpedCount}×`, `帮助 ${m.helpedCount} 次`)
                     : boardId === 'stale'
-                      ? m.codeRefFresh === false && m.misleadingStaleCount > 0
+                      ? m.misleadingStaleCount > 0 && m.codeRefFresh === false
                         ? pick(
                             `Code changed · misled ${m.misleadingStaleCount}×`,
                             `引用代码已变化 · 误导 ${m.misleadingStaleCount} 次`,
                           )
-                        : m.codeRefFresh === false
-                          ? pick('Referenced code changed', '引用代码已变化')
-                          : pick(`Misled ${m.misleadingStaleCount}×`, `出现 ${m.misleadingStaleCount} 次误导`)
+                        : m.misleadingStaleCount > 0
+                          ? pick(`Misled ${m.misleadingStaleCount}×`, `出现 ${m.misleadingStaleCount} 次误导`)
+                          : pick('Code changed · needs review', '引用代码已变化，需要更新')
                       : pick(`False triggered ${m.falseTriggerCount}×`, `误触发 ${m.falseTriggerCount} 次`);
 
                 return (
@@ -826,9 +837,9 @@ export function EvalMemoryPanel({
         )}
         {renderGovColumn(
           'stale',
-          pick('Needs Update', '需要更新'),
-          pick('Outdated code citations or past misleading signals', '引用代码已变化或出现过误导记录'),
-          gov?.staleMisleading ?? [],
+          pick('Needs Review / Update', '需要核查或更新'),
+          pick('Referenced code changed or confirmed misleading in review', '引用代码已变化（待核查），或评审确认出现误导'),
+          staleCombined,
           pick('No outdated memories detected.', '暂未发现需要更新的记忆。'),
         )}
         {renderGovColumn(

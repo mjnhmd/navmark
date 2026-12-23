@@ -28,7 +28,7 @@ import {
   SessionEvalCard,
 } from './SessionEvalCard';
 
-type EvalSubView = 'recent' | 'models' | 'memory';
+type EvalAnalyticsTab = 'models' | 'memory';
 
 const PAGE_SIZE = 10;
 
@@ -108,7 +108,8 @@ export function EvaluationPanel({
 }: EvaluationPanelProps) {
   const { locale, t, pick } = useI18n();
 
-  const [subView, setSubView] = useState<EvalSubView>('recent');
+  const [analyticsOpen, setAnalyticsOpen] = useState(false);
+  const [analyticsTab, setAnalyticsTab] = useState<EvalAnalyticsTab>('models');
   const [filter, setFilter] = useState<EvalSessionSummaryFilter>('issues');
   const [modelFilter, setModelFilter] = useState<string>('');
   const [difficultyGroup, setDifficultyGroup] =
@@ -128,11 +129,18 @@ export function EvaluationPanel({
   const [detailsMap, setDetailsMap] = useState<
     Record<
       string,
-      { loading?: boolean; localizing?: boolean; error?: string; data?: SessionEvalDetail | null }
+      {
+        loading?: boolean;
+        localizing?: boolean;
+        needsLocalization?: boolean;
+        error?: string;
+        data?: SessionEvalDetail | null;
+      }
     >
   >({});
 
   const [configuredJudges, setConfiguredJudges] = useState<EvalJudgeConfig[]>([]);
+  const [cliCrossJudgeEnabled, setCliCrossJudgeEnabled] = useState<boolean>(false);
   const [evalEnabled, setEvalEnabled] = useState<boolean>(true);
   const [autoEscalateEnabled, setAutoEscalateEnabled] = useState<boolean>(true);
   const [autoEscalateLimit, setAutoEscalateLimit] = useState<number>(2);
@@ -169,6 +177,7 @@ export function EvaluationPanel({
           [sessionId]: {
             data: res.evalDetail ?? null,
             localizing: Boolean(res.localizing),
+            needsLocalization: Boolean(res.needsLocalization),
           },
         }));
         if (res.localizing && pollAttempt < 4) {
@@ -313,6 +322,7 @@ export function EvaluationPanel({
       .then((res) => {
         if (cancelled) return;
         setConfiguredJudges(res.eval.judges ?? []);
+        setCliCrossJudgeEnabled(res.eval.cliCrossJudge === true);
         setEvalEnabled(res.eval.enabled !== false);
         setAutoEscalateEnabled(res.eval.autoEscalateMustFix !== false);
         setAutoEscalateLimit(
@@ -353,7 +363,7 @@ export function EvaluationPanel({
 
   const handleDrilldown = (target: EvalDrilldownTarget) => {
     const next = resolveEvalDrilldownState(target);
-    setSubView('recent');
+    setAnalyticsOpen(false);
     setFilter(next.filter);
     setModelFilter(next.modelFilter);
     setDifficultyGroup(next.difficultyGroup);
@@ -422,221 +432,158 @@ export function EvaluationPanel({
     return [...set].sort();
   }, [leaderboard, items, projectFilter]);
 
+  const hasJudgesConfigured = configuredJudges.length > 0 || cliCrossJudgeEnabled;
+  const verdictTone: 'danger' | 'warn' | 'ok' | 'muted' = !evalEnabled
+    ? 'muted'
+    : !hasJudgesConfigured && counts.reviewed === 0
+      ? 'muted'
+      : health.mustFixFindings > 0
+        ? 'danger'
+        : health.sessionsWithIssues > 0
+          ? 'warn'
+          : counts.reviewed > 0
+            ? 'ok'
+            : 'muted';
+
+  const verdictHeadline = !evalEnabled
+    ? pick(
+        'Automatic session checkup is currently paused.',
+        '自动代码体检当前已暂停，仅保留历史记录。',
+      )
+    : !hasJudgesConfigured && counts.reviewed === 0
+      ? pick(
+          `Only local L0 metrics recorded (${counts.evaluated} sessions in ${windowDays}d) — no cross-family judge is configured yet.`,
+          `近 ${windowDays} 天仅记录了 ${counts.evaluated} 场本地硬指标，尚未配置跨家族评委（未执行代码隐患体检）。`,
+        )
+      : health.sessionsWithIssues > 0
+        ? pick(
+            `Checked ${counts.reviewed} of ${counts.evaluated} sessions (${windowDays}d): ${health.sessionsWithIssues} flagged · ${health.escalatedBugs} promoted to Bug · ${counts.pendingFindings} awaiting your call.`,
+            `近 ${windowDays} 天体检了 ${counts.reviewed} 场（共记录 ${counts.evaluated} 场）：${health.sessionsWithIssues} 场检出隐患 · ${health.escalatedBugs} 条已转 Bug · ${counts.pendingFindings} 条等你判断。`,
+          )
+        : counts.reviewed > 0
+          ? pick(
+              `Checked ${counts.reviewed} of ${counts.evaluated} sessions (${windowDays}d) — all reviewed changes passed with zero active issues.`,
+              `近 ${windowDays} 天已完成 ${counts.reviewed} 场深度体检（共记录 ${counts.evaluated} 场），均正常通过，暂无需要处理的隐患。`,
+            )
+          : pick(
+              `${counts.evaluated} sessions recorded (${windowDays}d); waiting for the first cross-family checkup to finish.`,
+              `近 ${windowDays} 天共记录 ${counts.evaluated} 场会话，等待首批跨家族评委完成体检。`,
+            );
+
   return (
     <div className="evo-panel-stack eval-hub">
-      {/* 1. Plain Purpose Banner — explains what this page does in 1 line */}
-      <section className="eval-purpose-bar" aria-label={pick('AI Code Checkup', 'AI 代码体检说明')}>
-        <div className="eval-purpose-copy">
-          <strong>{pick('AI Code Checkup', 'AI 代码体检中心')}</strong>
-          <p className="muted">
-            {pick(
-              'Cross-family models silently inspect your AI coding sessions in the background. High-confidence blockers auto-promote to Bugs for verification & fixing; clean sessions stay out of your way.',
-              '后台自动用跨家族模型体检你的 AI 编码会话；发现高危隐患自动转 Bug 核实修复，其余静默归档，无需逐条人工打卡。',
-            )}
-          </p>
+      {/* 1. Single-Spine Verdict Card (Q1: Is my AI coding reliable lately? + Direct CTA) */}
+      <section
+        className={`eval-verdict-card is-tone-${verdictTone}`}
+        aria-label={pick('Checkup Verdict', '代码体检结论')}
+      >
+        <div className="eval-verdict-card-main">
+          <div className="eval-verdict-copy">
+            <span className="eyebrow">
+              {pick(`AI CODE CHECKUP · LAST ${windowDays}D`, `AI 代码体检结论 · 近 ${windowDays} 天`)}
+            </span>
+            <p className="eval-verdict-headline">{verdictHeadline}</p>
+          </div>
+
+          <div className="eval-verdict-cta">
+            {!evalEnabled || (!hasJudgesConfigured && counts.reviewed === 0) ? (
+              localLaunchEnabled ? (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => onNavigate('/system')}
+                >
+                  {pick('Configure Judges →', '去配置评委 →')}
+                </button>
+              ) : null
+            ) : health.sessionsWithIssues > 0 ? (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  setAnalyticsOpen(false);
+                  setFilter('issues');
+                }}
+              >
+                {pick(
+                  `Inspect ${health.sessionsWithIssues} flagged →`,
+                  `先看这 ${health.sessionsWithIssues} 场 →`,
+                )}
+              </button>
+            ) : counts.reviewed > 0 ? (
+              <button
+                type="button"
+                className="btn btn-quiet"
+                onClick={() => {
+                  setAnalyticsOpen(false);
+                  setFilter('reviewed');
+                }}
+              >
+                {pick(`Browse ${counts.reviewed} checked →`, `查看这 ${counts.reviewed} 场 →`)}
+              </button>
+            ) : null}
+          </div>
         </div>
 
-        <div className="eval-purpose-status">
-          {!evalEnabled ? (
-            <span className="eval-status-dot is-off">
-              {pick('Auto checkup paused', '自动体检已暂停')}
-            </span>
-          ) : autoEscalateEnabled && autoEscalateLimit > 0 ? (
-            <span className="eval-status-dot is-on">
-              {pick(
-                `Auto-Bug ON (up to ${autoEscalateLimit}/day)`,
-                `高危自动转 Bug 已开启（每日上限 ${autoEscalateLimit} 单）`,
-              )}
-            </span>
-          ) : (
-            <span className="eval-status-dot is-muted">
-              {pick('Auto-Bug OFF (manual promote only)', '高危自动转 Bug 已关闭')}
-            </span>
-          )}
+        {/* 2. Honest Checkup Method Strip */}
+        <div className="eval-method-strip">
+          <div className="eval-method-left">
+            {!evalEnabled ? (
+              <span className="eval-status-dot is-off">
+                {pick('Paused', '已暂停')}
+              </span>
+            ) : configuredJudges.length > 0 ? (
+              <span className="eval-status-dot is-on">
+                {pick('Cross-family judges:', '跨家族评委：')}{' '}
+                <span className="mono">{configuredJudges.map((j) => j.model).join(' · ')}</span>
+              </span>
+            ) : cliCrossJudgeEnabled ? (
+              <span className="eval-status-dot is-on">
+                {pick('CLI cross-judge enabled (Claude <-> Codex)', '双 CLI 交叉体检已开启（Claude ↔ Codex）')}
+              </span>
+            ) : (
+              <span className="eval-status-dot is-muted">
+                {pick('Tier A · Pure local L0 metrics only (no judges configured)', '纯本地硬指标模式（尚未配置评委）')}
+              </span>
+            )}
+            {evalEnabled && hasJudgesConfigured ? (
+              <span className="muted" style={{ fontSize: 12 }}>
+                {autoEscalateEnabled && autoEscalateLimit > 0
+                  ? pick(
+                      `· 2-judge consensus Auto-Bug ON (max ${autoEscalateLimit}/day)`,
+                      `· 双评委共识高危自动转 Bug（上限 ${autoEscalateLimit} 单/天）`,
+                    )
+                  : pick('· Manual Bug promote only', '· 仅手动转 Bug')}
+              </span>
+            ) : null}
+          </div>
+
           {localLaunchEnabled ? (
             <button
               type="button"
               className="eval-link-btn"
               onClick={() => onNavigate('/system')}
             >
-              {pick('Adjust rules →', '调整规则 →')}
+              {pick('Judge & rule settings →', '评委与规则设置 →')}
             </button>
           ) : null}
         </div>
       </section>
 
-      {/* 2. 3-Card Patrol Summary (What the system did for you, NOT homework for you) */}
-      <section className="eval-hero-grid" aria-label={pick('Checkup Overview', '体检战报')}>
-        <article className="eval-hero-cell">
-          <span className="eval-hero-label">
-            {pick(`Sessions Checked (${windowDays}d)`, `近 ${windowDays} 天自动巡检`)}
-          </span>
-          <strong className="mono eval-hero-value">
-            {counts.evaluated}
-            <span className="eval-hero-unit">{pick(' sessions', ' 场')}</span>
-          </strong>
-          <div className="eval-hero-foot">
-            <span className="muted">
-              {pick(
-                `${counts.reviewed} deeply inspected by cross-family judges`,
-                `其中 ${counts.reviewed} 场已完成跨家族深度体检`,
-              )}
-            </span>
-          </div>
-        </article>
-
-        <article className={`eval-hero-cell${health.escalatedBugs > 0 ? ' is-accent' : ''}`}>
-          <span className="eval-hero-label">
-            {pick('Auto / Promoted to Bug', '已转 Bug 跟踪修复')}
-          </span>
-          <strong className="mono eval-hero-value">
-            {health.escalatedBugs}
-            <span className="eval-hero-unit">{pick(' bugs', ' 单')}</span>
-          </strong>
-          <div className="eval-hero-foot">
-            {health.escalatedSessions > 0 ? (
-              <button
-                type="button"
-                className="eval-link-btn"
-                onClick={() => {
-                  setSubView('recent');
-                  setFilter('escalated');
-                  clearSecondaryFilters();
-                }}
-              >
-                {pick(
-                  `View ${health.escalatedSessions} session(s) →`,
-                  `查看 ${health.escalatedSessions} 场已转单会话 →`,
-                )}
-              </button>
-            ) : (
-              <span className="muted">
-                {pick('No blocking bugs promoted yet', '暂无需派单的阻塞隐患')}
-              </span>
-            )}
-          </div>
-        </article>
-
-        <article className={`eval-hero-cell${health.mustFixFindings > 0 ? ' is-danger' : ''}`}>
-          <span className="eval-hero-label">
-            {pick('Active Issues Spotted', '检出有效隐患')}
-          </span>
-          <strong className="mono eval-hero-value">
-            {health.activeFindings}
-            <span className="eval-hero-unit">{pick(' items', ' 条')}</span>
-          </strong>
-          <div className="eval-hero-foot">
-            {health.mustFixFindings > 0 ? (
-              <button
-                type="button"
-                className="eval-link-btn is-danger"
-                onClick={() => {
-                  setSubView('recent');
-                  setFilter('issues');
-                  clearSecondaryFilters();
-                }}
-              >
-                {pick(
-                  `${health.mustFixFindings} critical · Inspect →`,
-                  `含 ${health.mustFixFindings} 条高危 · 立即查看 →`,
-                )}
-              </button>
-            ) : health.sessionsWithIssues > 0 ? (
-              <button
-                type="button"
-                className="eval-link-btn"
-                onClick={() => {
-                  setSubView('recent');
-                  setFilter('issues');
-                  clearSecondaryFilters();
-                }}
-              >
-                {pick(
-                  `Across ${health.sessionsWithIssues} session(s) →`,
-                  `涉及 ${health.sessionsWithIssues} 场会话 · 查看 →`,
-                )}
-              </button>
-            ) : (
-              <span className="muted">
-                {pick('All checked code looks clean', '近期体检未发现有效隐患')}
-              </span>
-            )}
-          </div>
-        </article>
-      </section>
-
-      {/* 3. Sub-View Segmented Control + Active Judge Pool */}
-      <div className="eval-subnav-bar">
-        <div
-          className="segmented-control"
-          role="tablist"
-          aria-label={pick('Checkup views', '体检子视图')}
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subView === 'recent'}
-            className={subView === 'recent' ? 'segment-active' : ''}
-            onClick={() => setSubView('recent')}
-          >
-            {pick('Code Checkup', '代码体检')}{' '}
-            <span className="mono">
-              ({health.sessionsWithIssues > 0
-                ? pick(`${health.sessionsWithIssues} flagged`, `${health.sessionsWithIssues} 场有隐患`)
-                : counts.reviewed})
-            </span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subView === 'models'}
-            className={subView === 'models' ? 'segment-active' : ''}
-            onClick={() => setSubView('models')}
-          >
-            {pick('Model Comparison', '模型对比')}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subView === 'memory'}
-            className={subView === 'memory' ? 'segment-active' : ''}
-            onClick={() => setSubView('memory')}
-          >
-            {pick('Memory Impact', '记忆效果')}
-          </button>
-        </div>
-
-        <div className="eval-judge-pool-note">
-          {configuredJudges.length > 0 ? (
-            <span
-              className="muted"
-              title={pick(
-                'Each session automatically rotates up to 2 cross-family judges.',
-                '每场自动避开写代码的同系列模型，轮转抽取最多 2 位跨家族模型独立体检。',
-              )}
-            >
-              {pick('Checkup models', '体检评委')}：
-              <span className="mono">{configuredJudges.map((j) => j.model).join(' · ')}</span>
-            </span>
-          ) : null}
-        </div>
-      </div>
-
-      {/* ==================== SUB-VIEW 1: Code Checkup List ==================== */}
-      {subView === 'recent' ? (
-        <section className="evo-card eval-recent-card" aria-label={pick('Code Checkup', '代码体检记录')}>
+      {/* 3. Primary Workspace: Action-First Checkup List (Q2 & Q3) */}
+      <section className="evo-card eval-recent-card" aria-label={pick('Code Checkup', '代码体检记录')}>
           <div className="eval-filter-bar">
             <div className="experience-project-bar" role="group" aria-label={pick('Filter checkups', '体检筛选')}>
               {(
                 [
                   {
                     id: 'issues' as const,
-                    label: pick('Issues Found', '有隐患'),
+                    label: pick('Needs Your Review', '需要你处理'),
                     n: health.sessionsWithIssues,
                   },
                   {
                     id: 'escalated' as const,
-                    label: pick('Promoted to Bug', '已转 Bug'),
+                    label: pick('Promoted to Bug', '已自动/手动转 Bug'),
                     n: health.escalatedSessions,
                   },
                   {
@@ -646,7 +593,7 @@ export function EvaluationPanel({
                   },
                   {
                     id: 'all' as const,
-                    label: pick('All Sessions', '全部会话'),
+                    label: pick('All Sessions', '全部记录'),
                     n: counts.evaluated,
                   },
                 ] as const
@@ -908,6 +855,22 @@ export function EvaluationPanel({
                               <span className="eval-row-repo">{repoShortName(row.projectKey)}</span>
                             ) : null}
                             <span className="mono muted">{effectiveModel}</span>
+                            {typeof row.diffFilesCount === 'number' && row.diffFilesCount > 0 ? (
+                              <span className="mono muted">
+                                {row.diffFilesCount} {pick('files', '文件')} · +{row.linesAdded ?? 0}/−
+                                {row.linesRemoved ?? 0}
+                              </span>
+                            ) : null}
+                            {row.panelSize && row.panelSize > 0 ? (
+                              <span className="muted">
+                                {row.sameFamilyOnly
+                                  ? pick('Same-family', '同系列自评')
+                                  : pick(
+                                      `${row.panelSize} judge${row.panelSize > 1 ? 's' : ''}`,
+                                      `${row.panelSize} 位评委`,
+                                    )}
+                              </span>
+                            ) : null}
                             <span className="muted" title={row.evaluatedAt}>
                               {formatTime(row.evaluatedAt)}
                             </span>
@@ -962,11 +925,17 @@ export function EvaluationPanel({
                               canMarkOutcome={row.canMarkOutcome}
                               localLaunchEnabled={localLaunchEnabled}
                               localizing={Boolean(detailState.localizing)}
+                              needsLocalization={Boolean(detailState.needsLocalization)}
+                              experience={experience}
                               hideVerdictBadge
                               onDetailUpdated={(next) => {
                                 setDetailsMap((prev) => ({
                                   ...prev,
-                                  [row.sessionId]: { data: next, localizing: false },
+                                  [row.sessionId]: {
+                                    data: next,
+                                    localizing: false,
+                                    needsLocalization: false,
+                                  },
                                 }));
                                 void refreshLatestRef.current();
                               }}
@@ -1005,31 +974,70 @@ export function EvaluationPanel({
             </>
           )}
         </section>
-      ) : null}
 
-      {/* ==================== SUB-VIEW 2: Model Comparison ==================== */}
-      {subView === 'models' ? (
-        <EvalModelComparison
-          leaderboard={leaderboard}
-          configuredJudges={configuredJudges}
-          windowDays={windowDays}
-          onDrilldown={handleDrilldown}
-          onOpenSettings={() => onNavigate('/system')}
-        />
-      ) : null}
+      {/* 4. Collapsible Secondary Analytics: Model Comparison & Memory Impact */}
+      <details
+        className="evo-collapse-panel eval-analytics-fold"
+        open={analyticsOpen}
+        onToggle={(e) => setAnalyticsOpen(e.currentTarget.open)}
+      >
+        <summary className="eval-analytics-summary">
+          <span>{pick('Model & Memory Analytics', '模型与记忆分析（按需展开）')}</span>
+          <span className="muted" style={{ fontSize: 12 }}>
+            {pick(
+              'Model leaderboard, judge reliability, and memory impact governance',
+              '模型对比、评委可信度与记忆资产治理',
+            )}
+          </span>
+        </summary>
+        <div className="eval-analytics-body">
+          <div
+            className="segmented-control"
+            role="tablist"
+            aria-label={pick('Analytics views', '分析子视图')}
+            style={{ marginBottom: 14, display: 'inline-flex' }}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={analyticsTab === 'models'}
+              className={analyticsTab === 'models' ? 'segment-active' : ''}
+              onClick={() => setAnalyticsTab('models')}
+            >
+              {pick('Model Comparison & Judges', '模型对比与评委')}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={analyticsTab === 'memory'}
+              className={analyticsTab === 'memory' ? 'segment-active' : ''}
+              onClick={() => setAnalyticsTab('memory')}
+            >
+              {pick('Memory Impact & Governance', '记忆效果与治理')}
+            </button>
+          </div>
 
-      {/* ==================== SUB-VIEW 3: Memory Impact & Governance ==================== */}
-      {subView === 'memory' ? (
-        <EvalMemoryPanel
-          leaderboard={leaderboard}
-          experience={experience}
-          localLaunchEnabled={localLaunchEnabled}
-          onRetireRule={onRetireRule}
-          onNavigateSettings={() => onNavigate('/system')}
-          onDrilldown={handleDrilldown}
-          onNotice={onNotice}
-        />
-      ) : null}
+          {analyticsTab === 'models' ? (
+            <EvalModelComparison
+              leaderboard={leaderboard}
+              configuredJudges={configuredJudges}
+              windowDays={windowDays}
+              onDrilldown={handleDrilldown}
+              onOpenSettings={() => onNavigate('/system')}
+            />
+          ) : (
+            <EvalMemoryPanel
+              leaderboard={leaderboard}
+              experience={experience}
+              localLaunchEnabled={localLaunchEnabled}
+              onRetireRule={onRetireRule}
+              onNavigateSettings={() => onNavigate('/system')}
+              onDrilldown={handleDrilldown}
+              onNotice={onNotice}
+            />
+          )}
+        </div>
+      </details>
     </div>
   );
 }

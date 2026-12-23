@@ -25,6 +25,8 @@ import {
   type AiTestDraftResult,
   type DirectoryBrowserResponse,
   type EvalDifficultyTier,
+  type EvalJudgeConfig,
+  type EvalModelFamily,
   type InstallationConfig,
   type InstallationEvalConfig,
   type LaunchTarget,
@@ -171,6 +173,12 @@ export function SystemPage({
   const [evalDailyTokenLimit, setEvalDailyTokenLimit] = useState(1_500_000);
   const [evalAutoEscalateMustFix, setEvalAutoEscalateMustFix] = useState(true);
   const [evalAutoEscalateDailyLimit, setEvalAutoEscalateDailyLimit] = useState(2);
+  const [evalJudges, setEvalJudges] = useState<EvalJudgeConfig[]>([]);
+  const [newJudgeKind, setNewJudgeKind] = useState<EvalJudgeConfig['kind']>('openai-compatible');
+  const [newJudgeModel, setNewJudgeModel] = useState('');
+  const [newJudgeFamily, setNewJudgeFamily] = useState<EvalModelFamily | ''>('');
+  const [newJudgeBaseUrl, setNewJudgeBaseUrl] = useState('');
+  const [newJudgeEnvVar, setNewJudgeEnvVar] = useState('');
   const [savingEval, setSavingEval] = useState(false);
 
   // Tab 4: Plugins, AI Plugin Builder & Schedule state
@@ -259,6 +267,7 @@ export function SystemPage({
         setEvalDailyTokenLimit(res.eval.dailyTokenLimit);
         setEvalAutoEscalateMustFix(res.eval.autoEscalateMustFix !== false);
         setEvalAutoEscalateDailyLimit(res.eval.autoEscalateDailyLimit ?? 2);
+        setEvalJudges(res.eval.judges ?? []);
       })
       .catch(() => {});
   }, [load]);
@@ -698,6 +707,7 @@ export function SystemPage({
           0,
           Math.min(20, Math.round(evalAutoEscalateDailyLimit ?? 2)),
         ),
+        judges: evalJudges,
         ...override,
       };
       const res = await saveSystemEvalApi(payload);
@@ -708,21 +718,27 @@ export function SystemPage({
       setEvalDailyTokenLimit(res.eval.dailyTokenLimit);
       setEvalAutoEscalateMustFix(res.eval.autoEscalateMustFix !== false);
       setEvalAutoEscalateDailyLimit(res.eval.autoEscalateDailyLimit ?? 2);
+      setEvalJudges(res.eval.judges ?? []);
       setEvalInfo((prev) =>
         prev
           ? { ...prev, eval: res.eval, tokenBudget: res.tokenBudget }
           : { eval: res.eval, tokenBudget: res.tokenBudget, cliAvailability: null },
       );
       showToast(
-        res.eval.cliCrossJudge
+        (res.eval.judges?.length ?? 0) > 0
           ? pick(
-              'Session eval saved (Cross-Family CLI Blind Review ENABLED).',
-              '会话评测配置已保存（双 CLI 跨阵营盲审已开启）。',
+              `Session eval saved (${res.eval.judges.length} judge(s) configured).`,
+              `会话评测配置已保存（已配置 ${res.eval.judges.length} 位评委）。`,
             )
-          : pick(
-              'Session eval saved (Pure-Local Tier A deterministic mode).',
-              '会话评测配置已保存（纯本地确定性档位 A）。',
-            ),
+          : res.eval.cliCrossJudge
+            ? pick(
+                'Session eval saved (Cross-Family CLI Blind Review ENABLED).',
+                '会话评测配置已保存（双 CLI 跨阵营盲审已开启）。',
+              )
+            : pick(
+                'Session eval saved (Pure-Local Tier A deterministic mode).',
+                '会话评测配置已保存（纯本地确定性档位 A）。',
+              ),
         'ok',
       );
     } catch (err) {
@@ -730,6 +746,56 @@ export function SystemPage({
     } finally {
       setSavingEval(false);
     }
+  };
+
+  const handleAddEvalJudge = async () => {
+    const cleanModel = newJudgeModel.trim();
+    if (!cleanModel) {
+      showToast(pick('Please enter a judge model ID.', '请填写评委模型名称。'), 'warn');
+      return;
+    }
+    if (newJudgeKind === 'openai-compatible' && !newJudgeBaseUrl.trim()) {
+      showToast(
+        pick(
+          'Please enter an OpenAI-compatible Base URL for API judges.',
+          'API 评委必须填写 OpenAI 兼容接口地址（Base URL）。',
+        ),
+        'warn',
+      );
+      return;
+    }
+    const slug = cleanModel.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28) || 'judge';
+    const baseId = `${newJudgeKind === 'openai-compatible' ? 'api' : newJudgeKind}-${slug}`;
+    const existingIds = new Set(evalJudges.map((j) => j.id));
+    let id = baseId;
+    let suffix = 2;
+    while (existingIds.has(id)) {
+      id = `${baseId}-${suffix}`;
+      suffix += 1;
+    }
+    const nextEntry: EvalJudgeConfig = {
+      id,
+      kind: newJudgeKind,
+      model: cleanModel,
+      ...(newJudgeFamily ? { family: newJudgeFamily } : {}),
+      ...(newJudgeKind === 'openai-compatible'
+        ? {
+            baseUrl: newJudgeBaseUrl.trim(),
+            ...(newJudgeEnvVar.trim() ? { envVar: newJudgeEnvVar.trim() } : {}),
+          }
+        : {}),
+    };
+    const nextJudges = [...evalJudges, nextEntry];
+    await handleSaveEvalSettings({ judges: nextJudges });
+    setNewJudgeModel('');
+    setNewJudgeFamily('');
+    setNewJudgeBaseUrl('');
+    setNewJudgeEnvVar('');
+  };
+
+  const handleRemoveEvalJudge = async (judgeId: string) => {
+    const nextJudges = evalJudges.filter((j) => j.id !== judgeId);
+    await handleSaveEvalSettings({ judges: nextJudges });
   };
 
   // ------------------------------------------------------------------ Tab 4 Actions: Locale, Plugins, Maintenance
@@ -2047,6 +2113,115 @@ export function SystemPage({
                       value={evalAutoEscalateDailyLimit}
                       onChange={(e) => setEvalAutoEscalateDailyLimit(Number(e.target.value))}
                     />
+                  </div>
+                </div>
+
+                {/* Cross-Family Blind Judge Pool Management (#7) */}
+                <div className="eval-judges-editor">
+                  <div className="eval-judges-editor-head">
+                    <strong>{pick('Configured Blind Judges', '跨家族盲审评委列表')}</strong>
+                    <span className="muted" style={{ fontSize: 12 }}>
+                      {pick(
+                        'Configure OpenAI-compatible API judges or local CLI judges. Never writes raw API keys — reference an env var name.',
+                        '支持添加 OpenAI 兼容接口评委或本地 CLI 评委；密钥通过环境变量名引用，不在配置中存明文。',
+                      )}
+                    </span>
+                  </div>
+
+                  {evalJudges.length === 0 ? (
+                    <p className="muted" style={{ margin: '6px 0', fontSize: 12.5 }}>
+                      {pick(
+                        'No custom judges configured yet.',
+                        '暂未添加自定义评委。',
+                      )}
+                    </p>
+                  ) : (
+                    <ul className="eval-judges-list">
+                      {evalJudges.map((j) => (
+                        <li key={j.id} className="eval-judge-row">
+                          <div className="eval-judge-row-info">
+                            <span className="mono"><strong>{j.model}</strong></span>
+                            <span className="badge mono">{j.kind}</span>
+                            {j.family ? <span className="badge mono">{j.family}</span> : null}
+                            {j.baseUrl ? <span className="muted mono">{j.baseUrl}</span> : null}
+                            {j.envVar ? (
+                              <span className="muted mono">${j.envVar}</span>
+                            ) : null}
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-quiet"
+                            disabled={savingEval}
+                            onClick={() => void handleRemoveEvalJudge(j.id)}
+                          >
+                            {pick('Remove', '删除')}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  <div className="eval-judge-add-form">
+                    <select
+                      className="select mono"
+                      aria-label={pick('Judge type', '评委类型')}
+                      value={newJudgeKind}
+                      onChange={(e) => setNewJudgeKind(e.target.value as EvalJudgeConfig['kind'])}
+                    >
+                      <option value="openai-compatible">openai-compatible</option>
+                      <option value="claude-cli">claude-cli</option>
+                      <option value="codex-cli">codex-cli</option>
+                    </select>
+                    <input
+                      type="text"
+                      className="input mono"
+                      aria-label={pick('Judge model ID', '评委模型名称')}
+                      placeholder={pick('Model ID (e.g. gpt-6.1-terra)', '模型名（如 gpt-6.1-terra）')}
+                      value={newJudgeModel}
+                      onChange={(e) => setNewJudgeModel(e.target.value)}
+                    />
+                    <select
+                      className="select mono"
+                      aria-label={pick('Model family', '模型家族')}
+                      value={newJudgeFamily}
+                      onChange={(e) => setNewJudgeFamily(e.target.value as EvalModelFamily | '')}
+                    >
+                      <option value="">{pick('Auto family', '自动识别家族')}</option>
+                      <option value="openai">openai</option>
+                      <option value="anthropic">anthropic</option>
+                      <option value="google">google</option>
+                      <option value="deepseek">deepseek</option>
+                      <option value="qwen">qwen</option>
+                      <option value="other">other</option>
+                    </select>
+                    {newJudgeKind === 'openai-compatible' ? (
+                      <>
+                        <input
+                          type="url"
+                          className="input mono"
+                          aria-label={pick('API Base URL', '接口地址 Base URL')}
+                          placeholder={pick('Base URL (https://.../v1)', '接口地址（https://.../v1）')}
+                          value={newJudgeBaseUrl}
+                          onChange={(e) => setNewJudgeBaseUrl(e.target.value)}
+                        />
+                        <input
+                          type="text"
+                          className="input mono"
+                          aria-label={pick('API Key Env Var', '密钥环境变量名')}
+                          placeholder={pick('Env var (e.g. OPENAI_API_KEY)', '环境变量名（如 OPENAI_API_KEY）')}
+                          value={newJudgeEnvVar}
+                          onChange={(e) => setNewJudgeEnvVar(e.target.value)}
+                        />
+                      </>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={savingEval || !newJudgeModel.trim()}
+                      onClick={() => void handleAddEvalJudge()}
+                    >
+                      {pick('Add Judge', '添加评委')}
+                    </button>
                   </div>
                 </div>
 

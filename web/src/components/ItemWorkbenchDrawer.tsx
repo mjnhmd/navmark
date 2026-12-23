@@ -1586,7 +1586,15 @@ export function ItemWorkbenchDrawer({
               {activeSession ? (
                 <section className="wb-section eval-card" aria-label={t('eval.title')}>
                   <div className="wb-section-head">
-                    <h3>{t('eval.title')}</h3>
+                    <div>
+                      <h3>{t('eval.title')}</h3>
+                      <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                        <span>{activeSession.title || pick('Active Session', '当前会话')}</span>
+                        <span className="mono" style={{ marginLeft: 6 }}>
+                          #{activeSession.sessionId.slice(0, 8)}
+                        </span>
+                      </div>
+                    </div>
                     <div className="eval-card-head-actions">
                       {evalDetail?.eval.difficultyTier ? (
                         <span className="badge mono">{evalDetail.eval.difficultyTier}</span>
@@ -1628,14 +1636,17 @@ export function ItemWorkbenchDrawer({
                       canMarkOutcome={canMarkEvalOutcome}
                       localLaunchEnabled={localLaunchEnabled}
                       localizing={Boolean(sessionEvalRes?.localizing)}
-                      compact
+                      needsLocalization={Boolean(sessionEvalRes?.needsLocalization)}
                       onDetailUpdated={(next) => {
                         setSessionEvalRes((prev) => ({
                           status: 'evaluated',
                           evalDetail: next,
                           stagedCandidate: null,
                           canMarkOutcome: prev?.canMarkOutcome,
+                          needsLocalization: false,
                         }));
+                        // Broadcast update so EvaluationPanel stays synchronized with Drawer actions.
+                        onChanged?.();
                       }}
                       onOutcomeUpdated={() => {
                         if (item) void loadDetail(item.id, true);

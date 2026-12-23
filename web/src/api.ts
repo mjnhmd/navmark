@@ -26,6 +26,7 @@ import type {
   DualTokenSummary,
   EvalCandidateSnapshot,
   EvalDifficultyTier,
+  EvalDimensionAdjustment,
   EvalDimensionEntry,
   EvalDimensionKey,
   EvalJudgeConfig,
@@ -38,6 +39,7 @@ import type {
   EvalMemoryContrastBucket,
   EvalMemoryGovernanceItem,
   EvalMemoryVerdict,
+  EvalModelFamily,
   EvalReviewFindingItem,
   EvalSessionHealthSummary,
   EvalSessionSummary,
@@ -47,6 +49,7 @@ import type {
   EvalSnapshotMode,
   EvalTaskKind,
   EvalVerificationTier,
+  SignalCoverageState,
   EvidenceRef,
   EvolutionPulse24h,
   EvolutionPulseStepSummary,
@@ -958,6 +961,7 @@ export type {
   DualTokenSummary,
   EvalCandidateSnapshot,
   EvalDifficultyTier,
+  EvalDimensionAdjustment,
   EvalDimensionEntry,
   EvalDimensionKey,
   EvalJudgeConfig,
@@ -970,6 +974,7 @@ export type {
   EvalMemoryContrastBucket,
   EvalMemoryGovernanceItem,
   EvalMemoryVerdict,
+  EvalModelFamily,
   EvalReviewFindingItem,
   EvalSessionHealthSummary,
   EvalSessionSummary,
@@ -979,6 +984,7 @@ export type {
   EvalSnapshotMode,
   EvalTaskKind,
   EvalVerificationTier,
+  SignalCoverageState,
   EvidenceRef,
   EvolutionPulse24h,
   EvolutionPulseStepSummary,
@@ -2806,6 +2812,7 @@ export interface SessionEvalResponse {
   stagedCandidate: EvalCandidateSnapshot | null;
   canMarkOutcome?: boolean;
   localizing?: boolean;
+  needsLocalization?: boolean;
 }
 
 export function getSessionEvalApi(
