@@ -152,7 +152,7 @@ export function App() {
 
   const route = useMemo(() => parseRoute(path), [path]);
   const overview = useMemo(() => localUniverse(data), [data]);
-  const graph = useMemo(() => buildGraph(overview), [overview]);
+  const graph = useMemo(() => buildGraph(overview), [overview, locale]);
   const focalId =
     route.name === 'project'
       ? projectNodeId(route.key)

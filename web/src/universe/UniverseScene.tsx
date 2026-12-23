@@ -556,7 +556,7 @@ export function UniverseScene({
   const root = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
-  const { t } = useI18n();
+  const { t, locale, pick } = useI18n();
   const { theme } = useTheme();
   const bitmaps = usePlanetBitmaps();
   const [reducedMotion, setReducedMotion] = useState(
@@ -620,6 +620,10 @@ export function UniverseScene({
   reducedMotionRef.current = reducedMotion;
   const themeRef = useRef<ThemeMode>(theme);
   themeRef.current = theme;
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
+  const pickRef = useRef(pick);
+  pickRef.current = pick;
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
   const onOpenRef = useRef(onOpen);
@@ -641,7 +645,7 @@ export function UniverseScene({
   useMemo(() => {
     storeRef.current = buildNodeStore(graph, layout, storeRef.current);
     labelCacheRef.current.clear();
-  }, [graph, layout]);
+  }, [graph, layout, locale]);
 
   // Sync neighbor bitmask & selectedIdx whenever graph, layout, or selectedId changes
   useMemo(() => {
@@ -1356,7 +1360,7 @@ export function UniverseScene({
     if (inUniverse && orbitAlpha > 0.25 && (selIdx >= 0 || hovIdx >= 0)) {
       const getLabelMetrics = (idx: number, isHero: boolean): LabelMetrics => {
         const node = store.nodes[idx]!;
-        const cacheKey = `${node.id}:${isHero ? '1' : '0'}`;
+        const cacheKey = `${localeRef.current}:${node.id}:${isHero ? '1' : '0'}`;
         let cached = labelCacheRef.current.get(cacheKey);
         if (cached) return cached;
 
@@ -1366,7 +1370,12 @@ export function UniverseScene({
 
         const hasSub = node.kind !== 'project' || Boolean(node.project?.itemOpen) || node.title !== node.subtitle;
         const rawSub = hasSub
-          ? (node.kind === 'project' && node.project?.itemOpen ? `${node.project.itemOpen} 项在办` : node.subtitle)
+          ? (node.kind === 'project' && node.project?.itemOpen
+              ? pickRef.current(
+                  `${node.project.itemOpen} open`,
+                  `${node.project.itemOpen} 项在办`,
+                )
+              : node.subtitle)
           : '';
         let subText = '';
         let subW = 0;

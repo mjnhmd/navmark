@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
+import { useI18n } from '../i18n';
 
-export function Confirmation({ title, descriptionId, children, cancelLabel = '取消', confirmLabel, busy = false, confirmDisabled = false, danger = false, onCancel, onConfirm }: {
+export function Confirmation({ title, descriptionId, children, cancelLabel, confirmLabel, busy = false, confirmDisabled = false, danger = false, onCancel, onConfirm }: {
   title: string;
   descriptionId: string;
   children: React.ReactNode;
@@ -12,6 +13,8 @@ export function Confirmation({ title, descriptionId, children, cancelLabel = '�
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  const { pick } = useI18n();
+  const resolvedCancelLabel = cancelLabel ?? pick('Cancel', '取消');
   const panel = useRef<HTMLElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -32,6 +35,6 @@ export function Confirmation({ title, descriptionId, children, cancelLabel = '�
   }}>
     <h2>{title}</h2>
     {children}
-    <div className="confirmation-actions"><button ref={cancel} type="button" className="btn" disabled={busy} onClick={onCancel}>{cancelLabel}</button><button type="button" className={`btn ${danger ? 'btn-danger' : 'btn-primary'}`} disabled={busy || confirmDisabled} onClick={onConfirm}>{confirmLabel}</button></div>
+    <div className="confirmation-actions"><button ref={cancel} type="button" className="btn" disabled={busy} onClick={onCancel}>{resolvedCancelLabel}</button><button type="button" className={`btn ${danger ? 'btn-danger' : 'btn-primary'}`} disabled={busy || confirmDisabled} onClick={onConfirm}>{confirmLabel}</button></div>
   </section></div>;
 }

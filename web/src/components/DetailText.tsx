@@ -1,4 +1,5 @@
 import { splitDetailText } from '../detailText';
+import { useI18n } from '../i18n';
 
 interface DetailTextProps {
   text: string;
@@ -8,6 +9,7 @@ interface DetailTextProps {
  * 只为阅读组织已有文本。原文仍由事项保存，复制与交接不经过这里。
  */
 export function DetailText({ text }: DetailTextProps) {
+  const { pick } = useI18n();
   const entries = splitDetailText(text);
 
   return (
@@ -44,7 +46,7 @@ export function DetailText({ text }: DetailTextProps) {
           <li className={`detail-text-entry${heading ? ' is-heading' : ''}${date ? ' is-dated' : ''}`} key={index}>
             {heading ? (
               <>
-                <span className="detail-entry-key" aria-hidden="true">章节</span>
+                <span className="detail-entry-key" aria-hidden="true">{pick('Section', '章节')}</span>
                 <strong className="detail-entry-content">
                   <span className="sr-only">{heading[1]}</span>{heading[2]}
                 </strong>

@@ -2,6 +2,7 @@ import type { Ref } from 'react';
 
 import type { Item } from '../api';
 import { formatTime, shortProjectKey } from '../format';
+import { useI18n } from '../i18n';
 import { isBlocked, kindLabel, statusLabel } from '../labels';
 import { BlockedBadge, StatusBadge } from './StatusBadge';
 
@@ -25,11 +26,17 @@ export interface ItemRowProps {
  * 事项列表行：纯展示 + 回调，不发请求，便于 SSR 快照测试。
  */
 export function ItemRow({ item, projectKeys = null, active = false, onOpen, onQuickNextStep, buttonRef }: ItemRowProps) {
+  const { pick } = useI18n();
   // 阻塞是正交标记：blockedReason 非空即为阻塞，与 status 无关联。
   const blocked = isBlocked(item);
   // 无障碍名字里带上完整项目键：行内为了省地方显示的是 repo 段。
   const projectLabel =
-    projectKeys === null ? '' : `，项目 ${projectKeys.length > 0 ? projectKeys.join('、') : '未关联项目'}`;
+    projectKeys === null
+      ? ''
+      : pick(
+          `, projects: ${projectKeys.length > 0 ? projectKeys.join(', ') : 'No linked projects'}`,
+          `，项目 ${projectKeys.length > 0 ? projectKeys.join('、') : '未关联项目'}`,
+        );
   return (
     <li className={`row${active ? ' row-active' : ''}`} data-status={item.status} data-item-id={item.id}>
       <button
@@ -37,7 +44,10 @@ export function ItemRow({ item, projectKeys = null, active = false, onOpen, onQu
         className="row-main"
         ref={buttonRef}
         aria-current={active ? 'true' : undefined}
-        aria-label={`${kindLabel(item.kind)} ${item.id}：${item.title}，状态 ${statusLabel(item.status)}${projectLabel}`}
+        aria-label={pick(
+          `${kindLabel(item.kind)} ${item.id}: ${item.title}, status ${statusLabel(item.status)}${projectLabel}`,
+          `${kindLabel(item.kind)} ${item.id}：${item.title}，状态 ${statusLabel(item.status)}${projectLabel}`,
+        )}
         onClick={() => onOpen?.(item.id)}
       >
         <span className="row-line">
@@ -64,9 +74,9 @@ export function ItemRow({ item, projectKeys = null, active = false, onOpen, onQu
               ))}
             </span>
           ) : (
-            <span className="muted">未关联项目</span>
+            <span className="muted">{pick('No linked projects', '未关联项目')}</span>
           )}
-          <span className="muted">更新于 {formatTime(item.updatedAt)}</span>
+          <span className="muted">{pick(`Updated ${formatTime(item.updatedAt)}`, `更新于 ${formatTime(item.updatedAt)}`)}</span>
         </span>
       </button>
 
@@ -74,17 +84,21 @@ export function ItemRow({ item, projectKeys = null, active = false, onOpen, onQu
         <div className="row-blocked">
           <dl className="row-blocked-grid">
             <div>
-              <dt>阻塞原因</dt>
-              <dd>{item.blockedReason && item.blockedReason.trim().length > 0 ? item.blockedReason : '未填写（需要补上才能推进）'}</dd>
+              <dt>{pick('Blocked reason', '阻塞原因')}</dt>
+              <dd>
+                {item.blockedReason && item.blockedReason.trim().length > 0
+                  ? item.blockedReason
+                  : pick('Not filled (required to move forward)', '未填写（需要补上才能推进）')}
+              </dd>
             </div>
             <div>
-              <dt>下一步</dt>
-              <dd>{item.nextStep && item.nextStep.length > 0 ? item.nextStep : '未填写'}</dd>
+              <dt>{pick('Next step', '下一步')}</dt>
+              <dd>{item.nextStep && item.nextStep.length > 0 ? item.nextStep : pick('Not filled', '未填写')}</dd>
             </div>
           </dl>
           {(!item.nextStep || item.nextStep.length === 0) && onQuickNextStep ? (
             <button type="button" className="btn btn-quiet" onClick={() => onQuickNextStep(item.id)}>
-              补充下一步
+              {pick('Add next step', '补充下一步')}
             </button>
           ) : null}
         </div>

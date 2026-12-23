@@ -770,7 +770,7 @@ export function SessionEvalCard({
                 disabled={Boolean(busyKey)}
                 onClick={() => void handleLocalize()}
               >
-                转为中文
+                {pick('Translate to Chinese', '转为中文')}
               </button>
             ) : null}
 

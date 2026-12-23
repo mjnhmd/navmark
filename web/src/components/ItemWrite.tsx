@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { ApiError, TimeoutError, changeLinks, describeError, newIdempotencyKey, patchItem, type Item, type LinkAction, type PatchItemBody } from '../api';
+import { useI18n } from '../i18n';
 import { ConflictNotice } from './ConflictNotice';
 
 interface Pending { value: LinkAction | PatchItemBody; version: number; key: string; links: boolean }
@@ -35,9 +36,10 @@ export function useItemWrite(item: Item, onSaved: (saved: Item) => void) {
 }
 export type ItemWriter = ReturnType<typeof useItemWrite>;
 export function ItemWriteFeedback({ writer }: { writer: ItemWriter }) {
+  const { pick } = useI18n();
   return <>
-    {writer.busy ? <p className="muted" role="status">正在保存…</p> : null}
-    {writer.error ? <div className="notice notice-error" role="alert"><p>{writer.error}{writer.uncertain ? '；结果待确认，重试会使用原请求。' : ''}</p><button className="btn" disabled={writer.busy} onClick={() => void writer.retry()}>重试原请求</button></div> : null}
-    {writer.conflict ? <ConflictNotice fieldLabel="事项" currentValue={writer.conflict.current} submittedValue={JSON.stringify(writer.pending?.value, null, 2)} currentVersion={writer.conflict.version} onResubmit={() => void writer.resubmit()} onDismiss={writer.dismiss} busy={writer.busy} /> : null}
+    {writer.busy ? <p className="muted" role="status">{pick('Saving…', '正在保存…')}</p> : null}
+    {writer.error ? <div className="notice notice-error" role="alert"><p>{writer.error}{writer.uncertain ? pick('; outcome pending confirmation — retry will reuse the original request.', '；结果待确认，重试会使用原请求。') : ''}</p><button className="btn" disabled={writer.busy} onClick={() => void writer.retry()}>{pick('Retry original request', '重试原请求')}</button></div> : null}
+    {writer.conflict ? <ConflictNotice fieldLabel={pick('item', '事项')} currentValue={writer.conflict.current} submittedValue={JSON.stringify(writer.pending?.value, null, 2)} currentVersion={writer.conflict.version} onResubmit={() => void writer.resubmit()} onDismiss={writer.dismiss} busy={writer.busy} /> : null}
   </>;
 }

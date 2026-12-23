@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { ItemBranchLink, ItemDetail, ItemProjectLink } from '../api';
 import { formatTime, projectLabel } from '../format';
+import { useI18n } from '../i18n';
 import { useSpace } from '../universe/context';
 import { BranchDiffLink } from './BranchDiffLink';
 import { CommitLink } from './CommitLink';
@@ -73,6 +74,7 @@ export function groupItemAssociations(item: ItemDetail): { projects: ProjectGrou
 }
 
 export function ItemAssociations({ item }: { item: ItemDetail }) {
+  const { pick } = useI18n();
   const { data, navigate } = useSpace();
   const [browseBranch, setBrowseBranch] = useState<number | null>(null);
   const groups = groupItemAssociations(item);
@@ -85,13 +87,13 @@ export function ItemAssociations({ item }: { item: ItemDetail }) {
   };
 
   return (
-    <details className="item-associations detail-disclosure" aria-label="代码与交付记录">
-      <summary>代码与交付记录</summary>
+    <details className="item-associations detail-disclosure" aria-label={pick('Code & delivery records', '代码与交付记录')}>
+      <summary>{pick('Code & delivery records', '代码与交付记录')}</summary>
       <div className="item-projects">
         {projects.map((group) => {
           const name = projectName(group.projectKey);
           return (
-            <article className="item-project-card" key={group.projectKey} aria-label={`项目 ${name}`}>
+            <article className="item-project-card" key={group.projectKey} aria-label={pick(`Project ${name}`, `项目 ${name}`)}>
               <div className="item-project-heading">
                 <div>
                   <h3>
@@ -101,7 +103,7 @@ export function ItemAssociations({ item }: { item: ItemDetail }) {
                   </h3>
                   <code className="item-project-key">{group.projectKey}</code>
                 </div>
-                {!group.project ? <span className="muted">来自已关联的分支或提交</span> : null}
+                {!group.project ? <span className="muted">{pick('From linked branches or commits', '来自已关联的分支或提交')}</span> : null}
               </div>
               {group.project?.note ? <p className="item-project-note">{group.project.note}</p> : null}
               {group.branches.length > 0 ? (
@@ -111,9 +113,15 @@ export function ItemAssociations({ item }: { item: ItemDetail }) {
                     return (
                       <li className="item-branch-row" key={branch.id}>
                         <div className="item-branch-main">
-                          <span className="item-branch-label">分支</span>
+                          <span className="item-branch-label">{pick('Branch', '分支')}</span>
                           <code>{branch.branchName}</code>
-                          {ambiguous ? <span className="muted">{branch.checkoutId == null ? `检出未记录 · 记录 ${branch.id}` : `检出 #${branch.checkoutId}`}</span> : null}
+                          {ambiguous ? (
+                            <span className="muted">
+                              {branch.checkoutId == null
+                                ? pick(`Checkout unrecorded · record ${branch.id}`, `检出未记录 · 记录 ${branch.id}`)
+                                : pick(`Checkout #${branch.checkoutId}`, `检出 #${branch.checkoutId}`)}
+                            </span>
+                          ) : null}
                         </div>
                         <BranchDiffLink branch={branch} />
                       </li>
@@ -123,31 +131,59 @@ export function ItemAssociations({ item }: { item: ItemDetail }) {
               ) : null}
               {group.project && group.project.delivery.length > 0 ? (
                 <div className="item-project-delivery">
-                  <span>交付项</span>
-                  <ul>{group.project.delivery.map((entry, index) => <li key={index}>{entry.done ? '已完成' : '待完成'} · {entry.text}</li>)}</ul>
+                  <span>{pick('Deliverables', '交付项')}</span>
+                  <ul>
+                    {group.project.delivery.map((entry, index) => (
+                      <li key={index}>
+                        {entry.done ? pick('Done', '已完成') : pick('Pending', '待完成')} · {entry.text}
+                      </li>
+                    ))}
+                  </ul>
                 </div>
               ) : null}
               {group.commits.length > 0 || group.branches.length > 0 ? (
                 <details className="item-project-commits">
-                  <summary>提交历史{group.commits.length > 0 ? `（${group.commits.length} 条已关联）` : ''}</summary>
-                  {group.commits.length > 0 ? <p className="muted">已关联到此事项的提交</p> : <p className="muted">尚未记录此事项的提交</p>}
+                  <summary>
+                    {group.commits.length > 0
+                      ? pick(
+                          `Commit history (${group.commits.length} linked)`,
+                          `提交历史（${group.commits.length} 条已关联）`,
+                        )
+                      : pick('Commit history', '提交历史')}
+                  </summary>
+                  {group.commits.length > 0 ? (
+                    <p className="muted">{pick('Commits linked to this item', '已关联到此事项的提交')}</p>
+                  ) : (
+                    <p className="muted">{pick('No commits recorded for this item yet', '尚未记录此事项的提交')}</p>
+                  )}
                   <ul className="item-commit-list">
                     {group.commits.map((commit) => (
                       <li className="item-commit-row" key={commit.sha}>
-                        {commit.subject ? <span>{commit.subject}</span> : <span className="muted">未采集提交说明</span>}
+                        {commit.subject ? <span>{commit.subject}</span> : <span className="muted">{pick('Commit message not collected', '未采集提交说明')}</span>}
                         <CommitLink projectKey={group.projectKey} sha={commit.sha} />
-                        <span className="muted">{commit.observation} {formatTime(commit.observedAt)}</span>
+                        <span className="muted">
+                          {commit.observation === '采集于' ? pick('Collected', '采集于') : pick('Recorded', '记录于')} {formatTime(commit.observedAt)}
+                        </span>
                       </li>
                     ))}
                   </ul>
                   {group.branches.map(({ branch }) => (
                     <div className="item-branch-history" key={branch.id}>
                       <button type="button" className="btn btn-quiet" aria-expanded={browseBranch === branch.id} onClick={() => setBrowseBranch(browseBranch === branch.id ? null : branch.id)}>
-                        {browseBranch === branch.id ? '收起分支提交' : `查看分支提交 · ${branch.branchName}`}
+                        {browseBranch === branch.id
+                          ? pick('Hide branch commits', '收起分支提交')
+                          : pick(`View branch commits · ${branch.branchName}`, `查看分支提交 · ${branch.branchName}`)}
                       </button>
                       {browseBranch === branch.id ? (
                         <div>
-                          {branch.commitSha ? <p className="muted">以记录的提交 {branch.commitSha.slice(0, 12)} 为起点</p> : null}
+                          {branch.commitSha ? (
+                            <p className="muted">
+                              {pick(
+                                `Starting from recorded commit ${branch.commitSha.slice(0, 12)}`,
+                                `以记录的提交 ${branch.commitSha.slice(0, 12)} 为起点`,
+                              )}
+                            </p>
+                          ) : null}
                           <GitBrowser itemId={item.id} branchLink={branch} projectKey={group.projectKey} />
                         </div>
                       ) : null}
@@ -161,7 +197,7 @@ export function ItemAssociations({ item }: { item: ItemDetail }) {
       </div>
       {unassignedBranches.length > 0 ? (
         <div className="item-unassigned-branches">
-          <h3>未记录所属项目的分支</h3>
+          <h3>{pick('Branches without a recorded project', '未记录所属项目的分支')}</h3>
           <ul>{unassignedBranches.map((branch) => (
             <li key={branch.id}>
               <div className="item-branch-main"><code>{branch.branchName}</code>{branch.commitSha ? <code>{branch.commitSha.slice(0, 12)}</code> : null}</div>

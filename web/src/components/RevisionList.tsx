@@ -8,14 +8,16 @@
 import { revisionActorLabel, revisionFieldLabel, revisionText } from '../../../src/domain/revisionText';
 import type { RevisionEntry } from '../api';
 import { formatTime } from '../format';
+import { useI18n } from '../i18n';
 
 export interface RevisionListProps {
   revisions: RevisionEntry[];
 }
 
 export function RevisionList({ revisions }: RevisionListProps) {
+  const { pick } = useI18n();
   if (revisions.length === 0) {
-    return <p className="muted">这条还没有改过。</p>;
+    return <p className="muted">{pick('No revisions recorded yet.', '这条还没有改过。')}</p>;
   }
   return (
     <ul className="revision-list">
@@ -31,7 +33,7 @@ export function RevisionList({ revisions }: RevisionListProps) {
             </span>
             {text.raw ? (
               <details className="revision-raw">
-                <summary>原始记录</summary>
+                <summary>{pick('Raw payload', '原始记录')}</summary>
                 <pre>{text.raw}</pre>
               </details>
             ) : null}

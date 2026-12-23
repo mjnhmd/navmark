@@ -2,6 +2,7 @@ import {
   ApiError, NetworkError, TimeoutError, describeError, getItem, newIdempotencyKey, patchItem,
   type Item, type ItemStatus,
 } from './api';
+import { pickText } from './i18n';
 
 export type BoardBatchSelection = Pick<Item, 'id' | 'title' | 'status' | 'version'>;
 
@@ -77,10 +78,12 @@ export async function runBoardBatch(
       if (intent.item.status === intent.target) {
         const current = await read(intent);
         if (!current || current.id !== intent.item.id || !Number.isInteger(current.version)) {
-          throw new NetworkError('当前事项响应不完整，无法确认状态');
+          throw new NetworkError(
+            pickText('Incomplete item response; unable to verify status', '当前事项响应不完整，无法确认状态'),
+          );
         }
         if (current.version !== intent.item.version || current.status !== intent.target) {
-          throw new ApiError('事项已变化，请重新确认', {
+          throw new ApiError(pickText('Item has changed; please reconfirm', '事项已变化，请重新确认'), {
             status: 409, code: 'version_conflict', currentVersion: current.version, currentItem: current,
           });
         }
@@ -90,14 +93,18 @@ export async function runBoardBatch(
       const result = await write(intent);
       if (!result || result.id !== intent.item.id || result.status !== intent.target
         || !Number.isInteger(result.version) || result.version <= intent.item.version) {
-        throw new NetworkError('服务端响应不完整，结果待确认');
+        throw new NetworkError(
+          pickText('Incomplete server response; outcome pending confirmation', '服务端响应不完整，结果待确认'),
+        );
       }
       outcome.succeeded.push({ intent, saved: result });
     } catch (error) {
       const conflict = error instanceof ApiError && error.isVersionConflict;
       const failure: BoardBatchFailure = {
         intent,
-        message: conflict ? '事项已变化，请刷新并重新选择。' : describeError(error).text,
+        message: conflict
+          ? pickText('Item has changed; please refresh and select again.', '事项已变化，请刷新并重新选择。')
+          : describeError(error).text,
         conflict,
         ...(error instanceof ApiError && error.currentItem ? { currentItem: error.currentItem } : {}),
       };

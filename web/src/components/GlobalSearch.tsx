@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent }
 
 import { describeError, search, type ItemStatus, type SearchHit } from '../api';
 import { formatFreshness } from '../format';
+import { useI18n } from '../i18n';
 import { SEARCH_TYPE_LABELS, STATUS_LABELS } from '../labels';
 import { hitDestination } from '../route';
 import { EmptyState } from './EmptyState';
@@ -21,12 +22,14 @@ interface Scope {
  * 来源结果点下去落在哪：先说清楚，别让人点了才发现不是自己想要的那一页。
  * 事项和项目本来就是页面，不额外解释。
  */
-function landingHint(hit: SearchHit): string | null {
+function landingHint(hit: SearchHit, pick: (en: string, zh: string) => string): string | null {
   if (hit.type !== 'source') return null;
   const itemId = hit.itemIds?.[0];
-  if (itemId) return `打开引用它的事项 ${itemId}`;
-  if (!hit.projects[0]) return '没有关联项目，无法跳转';
-  return hit.openableDoc ? '打开项目页并直接读这份文档' : '打开所属项目页';
+  if (itemId) return pick(`Open item ${itemId} referencing it`, `打开引用它的事项 ${itemId}`);
+  if (!hit.projects[0]) return pick('No linked project; cannot navigate', '没有关联项目，无法跳转');
+  return hit.openableDoc
+    ? pick('Open project page and read this document', '打开项目页并直接读这份文档')
+    : pick('Open owning project page', '打开所属项目页');
 }
 
 /**
@@ -34,6 +37,7 @@ function landingHint(hit: SearchHit): string | null {
  * 无结果时给「扩大范围」入口（去掉项目/状态筛选后再查一次）。
  */
 export function GlobalSearch({ open, onClose, onNavigate }: GlobalSearchProps) {
+  const { pick } = useI18n();
   const [term, setTerm] = useState('');
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [emptyHint, setEmptyHint] = useState<string | null>(null);
@@ -116,7 +120,7 @@ export function GlobalSearch({ open, onClose, onNavigate }: GlobalSearchProps) {
   const scoped = scope.projectKey !== undefined || (scope.statuses?.length ?? 0) > 0;
 
   return (
-    <div className="search-overlay" role="dialog" aria-modal="true" aria-label="全局搜索">
+    <div className="search-overlay" role="dialog" aria-modal="true" aria-label={pick('Global search', '全局搜索')}>
       <div className="search-panel">
         <div className="search-bar">
           <input
@@ -124,26 +128,29 @@ export function GlobalSearch({ open, onClose, onNavigate }: GlobalSearchProps) {
             className="search-input"
             type="search"
             value={term}
-            placeholder="搜索事项编号、项目别名、中文短词或长问题…"
-            aria-label="搜索关键词"
+            placeholder={pick('Search by item ID, project alias, short keywords, or full questions...', '搜索事项编号、项目别名、中文短词或长问题…')}
+            aria-label={pick('Search query', '搜索关键词')}
             onChange={(event) => setTerm(event.target.value)}
             onKeyDown={onKeyDown}
           />
           <button type="button" className="btn btn-quiet" onClick={onClose}>
-            关闭（Esc）
+            {pick('Close (Esc)', '关闭（Esc）')}
           </button>
         </div>
 
         {scoped ? (
           <p className="search-scope muted">
-            当前范围：{scope.projectKey ? `项目 ${scope.projectKey}` : '全部项目'}
+            {pick('Current scope: ', '当前范围：')}
+            {scope.projectKey
+              ? pick(`Project ${scope.projectKey}`, `项目 ${scope.projectKey}`)
+              : pick('All projects', '全部项目')}
             {scope.statuses && scope.statuses.length > 0
-              ? ` · 状态 ${scope.statuses.map((s) => STATUS_LABELS[s]).join('、')}`
+              ? ` · ${pick('Status', '状态')} ${scope.statuses.map((s) => STATUS_LABELS[s]).join(pick(', ', '、'))}`
               : ''}
           </p>
         ) : null}
 
-        {loading ? <p className="muted search-status">正在搜索…</p> : null}
+        {loading ? <p className="muted search-status">{pick('Searching...', '正在搜索…')}</p> : null}
 
         {errorText ? (
           <p className="field-error" role="alert">
@@ -154,23 +161,26 @@ export function GlobalSearch({ open, onClose, onNavigate }: GlobalSearchProps) {
         {!loading && trimmed.length > 0 && hits.length === 0 && !errorText ? (
           <EmptyState
             kind="no-search-results"
-            title={`没搜到「${trimmed}」`}
-            hint={emptyHint ?? '试试更短的关键词、项目别名或事项编号；也可以去掉筛选扩大范围。'}
-            actionLabel="扩大搜索范围"
+            title={pick(`No results for "${trimmed}"`, `没搜到「${trimmed}」`)}
+            hint={emptyHint ?? pick('Try shorter keywords, a project alias, or an item ID, or clear filters to broaden the scope.', '试试更短的关键词、项目别名或事项编号；也可以去掉筛选扩大范围。')}
+            actionLabel={pick('Broaden search scope', '扩大搜索范围')}
             onAction={() => setScope({})}
           />
         ) : null}
 
         {trimmed.length === 0 ? (
           <p className="muted search-status">
-            支持事项编号（如 REQ-0001）、项目别名、中文短词（两个字也能搜）和长问题里的关键词。
+            {pick(
+              'Supports item IDs (e.g. REQ-0001), project aliases, short terms, and keywords from longer questions.',
+              '支持事项编号（如 REQ-0001）、项目别名、中文短词（两个字也能搜）和长问题里的关键词。',
+            )}
           </p>
         ) : null}
 
         {hits.length > 0 ? (
-          <ul className="search-results" role="listbox" aria-label="搜索结果">
+          <ul className="search-results" role="listbox" aria-label={pick('Search results', '搜索结果')}>
             {hits.map((hit, index) => {
-              const hint = landingHint(hit);
+              const hint = landingHint(hit, pick);
               const destination = hitDestination(hit);
               return (
                 <li key={`${hit.type}-${hit.id}`}>
@@ -190,10 +200,10 @@ export function GlobalSearch({ open, onClose, onNavigate }: GlobalSearchProps) {
                     </span>
                     {hit.snippet ? <span className="search-hit-snippet">{hit.snippet}</span> : null}
                     <span className="search-hit-meta">
-                      <span>命中原因：{hit.reason}</span>
+                      <span>{pick(`Match reason: ${hit.reason}`, `命中原因：${hit.reason}`)}</span>
                       {hit.projects.length > 0 ? <span className="mono">{hit.projects.join(' · ')}</span> : null}
-                      <span>来源新鲜度：{formatFreshness(hit.freshness)}</span>
-                      {hint ? <span className="search-hit-landing">点击后：{hint}</span> : null}
+                      <span>{pick(`Source freshness: ${formatFreshness(hit.freshness)}`, `来源新鲜度：${formatFreshness(hit.freshness)}`)}</span>
+                      {hint ? <span className="search-hit-landing">{pick(`On click: ${hint}`, `点击后：${hint}`)}</span> : null}
                     </span>
                   </button>
                 </li>

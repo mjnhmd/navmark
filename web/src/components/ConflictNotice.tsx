@@ -1,3 +1,5 @@
+import { useI18n } from '../i18n';
+
 export interface ConflictNoticeProps {
   /** 服务端当前值（别人已经写入的）。 */
   currentValue: string;
@@ -24,26 +26,39 @@ export function ConflictNotice({
   submittedValue,
   currentVersion,
   conflictingFields,
-  fieldLabel = '状态',
-  currentHeader = '当前值（已保存）',
-  submittedHeader = '本次修改（未写入）',
+  fieldLabel,
+  currentHeader,
+  submittedHeader,
   onResubmit,
   onDismiss,
   busy = false,
 }: ConflictNoticeProps) {
+  const { pick } = useI18n();
+  const resolvedFieldLabel = fieldLabel ?? pick('status', '状态');
+  const resolvedCurrentHeader = currentHeader ?? pick('Current value (saved)', '当前值（已保存）');
+  const resolvedSubmittedHeader = submittedHeader ?? pick('Your change (not saved)', '本次修改（未写入）');
+
   return (
     <div className="notice notice-conflict" role="alert" data-testid="conflict-notice">
       <p className="notice-title">
-        这条{fieldLabel}已被别处修改（版本 {currentVersion ?? '未知'}），本次修改没有写入
+        {pick(
+          `This ${resolvedFieldLabel} was modified elsewhere (version ${currentVersion ?? 'unknown'}); your change was not saved`,
+          `这条${resolvedFieldLabel}已被别处修改（版本 ${currentVersion ?? '未知'}），本次修改没有写入`,
+        )}
       </p>
       {conflictingFields && conflictingFields.length > 0 ? (
-        <p className="notice-meta">冲突字段：{conflictingFields.join('、')}</p>
+        <p className="notice-meta">
+          {pick(
+            `Conflicting fields: ${conflictingFields.join(', ')}`,
+            `冲突字段：${conflictingFields.join('、')}`,
+          )}
+        </p>
       ) : null}
       <table className="conflict-table">
         <thead>
           <tr>
-            <th scope="col">{currentHeader}</th>
-            <th scope="col">{submittedHeader}</th>
+            <th scope="col">{resolvedCurrentHeader}</th>
+            <th scope="col">{resolvedSubmittedHeader}</th>
           </tr>
         </thead>
         <tbody>
@@ -56,12 +71,12 @@ export function ConflictNotice({
       <div className="notice-actions">
         {onResubmit ? (
           <button type="button" className="btn btn-primary" onClick={onResubmit} disabled={busy}>
-            {busy ? '正在重新提交…' : '按当前版本重新提交'}
+            {busy ? pick('Resubmitting...', '正在重新提交…') : pick('Resubmit on current version', '按当前版本重新提交')}
           </button>
         ) : null}
         {onDismiss ? (
           <button type="button" className="btn btn-quiet" onClick={onDismiss} disabled={busy}>
-            放弃本次修改
+            {pick('Discard this change', '放弃本次修改')}
           </button>
         ) : null}
       </div>

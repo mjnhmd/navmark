@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react';
+import { useI18n } from '../i18n';
 
 export interface ProjectOverviewCardProps {
   overview: string | null;
@@ -74,6 +75,7 @@ export function parseProjectOverview(raw: string): { lead: string; bullets: stri
  * - 其余内容平滑折叠，绝不霸占第一屏把在办事项挤出视线。
  */
 export function ProjectOverviewCard({ overview, fallbackText }: ProjectOverviewCardProps) {
+  const { pick } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const raw = overview?.trim() || fallbackText;
   const { lead, bullets } = parseProjectOverview(raw);
@@ -82,13 +84,13 @@ export function ProjectOverviewCard({ overview, fallbackText }: ProjectOverviewC
   const visibleBullets = expanded ? bullets : bullets.slice(0, previewLimit);
 
   return (
-    <section className="project-overview-card" id="project-overview" aria-label="项目概况">
+    <section className="project-overview-card" id="project-overview" aria-label={pick('Project overview', '项目概况')}>
       <div className="project-card-head">
         <div className="project-card-title-group">
           <span className="eyebrow">PROJECT OVERVIEW</span>
-          <h2>项目定位与概况</h2>
+          <h2>{pick('Project overview & positioning', '项目定位与概况')}</h2>
         </div>
-        {overview ? <span className="project-meta-pill">文档摘要</span> : null}
+        {overview ? <span className="project-meta-pill">{pick('Doc summary', '文档摘要')}</span> : null}
       </div>
 
       {lead ? <p className="project-overview-lead">{renderInlineCode(lead, 'lead')}</p> : null}
@@ -122,7 +124,12 @@ export function ProjectOverviewCard({ overview, fallbackText }: ProjectOverviewC
           aria-expanded={expanded}
           onClick={() => setExpanded((v) => !v)}
         >
-          {expanded ? '收起详细说明' : `展开其余 ${hiddenCount} 条项目说明`}
+          {expanded
+            ? pick('Collapse details', '收起详细说明')
+            : pick(
+                `Show ${hiddenCount} more ${hiddenCount === 1 ? 'note' : 'notes'}`,
+                `展开其余 ${hiddenCount} 条项目说明`,
+              )}
         </button>
       ) : null}
     </section>

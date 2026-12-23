@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 
 import { describeError, readKnowledge } from '../api';
 import { writeBrowserClipboard } from '../clipboard';
+import { useI18n } from '../i18n';
 import { Icon } from './Icon';
 
 export interface DocReaderTarget {
@@ -24,6 +25,7 @@ export interface DocReaderModalProps {
  * 不必跳转离开当前页面；保留「在项目知识打开」深链。
  */
 export function DocReaderModal({ target, onClose, onNavigate, onNotice }: DocReaderModalProps) {
+  const { pick } = useI18n();
   const [text, setText] = useState('');
   const [resolvedPath, setResolvedPath] = useState('');
   const [nextOffset, setNextOffset] = useState<number | null>(null);
@@ -102,7 +104,7 @@ export function DocReaderModal({ target, onClose, onNavigate, onNotice }: DocRea
         className="doc-modal"
         role="dialog"
         aria-modal="true"
-        aria-label={`文档阅读 · ${target.title}`}
+        aria-label={pick(`Document reader: ${target.title}`, `文档阅读 · ${target.title}`)}
       >
         <header className="doc-modal-head">
           <div className="doc-modal-title-wrap">
@@ -116,10 +118,10 @@ export function DocReaderModal({ target, onClose, onNavigate, onNotice }: DocRea
               className="btn btn-quiet"
               onClick={async () => {
                 const ok = await writeBrowserClipboard(resolvedPath || target.path);
-                onNotice?.(ok ? '已复制文档路径' : '复制失败，请手动复制');
+                onNotice?.(ok ? pick('Document path copied', '已复制文档路径') : pick('Copy failed; please copy manually', '复制失败，请手动复制'));
               }}
             >
-              复制路径
+              {pick('Copy path', '复制路径')}
             </button>
             {target.projectKey && onNavigate ? (
               <button
@@ -130,13 +132,13 @@ export function DocReaderModal({ target, onClose, onNavigate, onNotice }: DocRea
                   onNavigate(`/projects/${encodeURIComponent(target.projectKey!)}?doc=${target.sourceId}`);
                 }}
               >
-                在项目知识中打开 ↗
+                {pick('Open in project knowledge', '在项目知识中打开')} ↗
               </button>
             ) : null}
             <button
               type="button"
               className="icon-button"
-              aria-label="关闭文档阅读"
+              aria-label={pick('Close document reader', '关闭文档阅读')}
               onClick={onClose}
             >
               <Icon name="close" size={16} />
@@ -145,17 +147,17 @@ export function DocReaderModal({ target, onClose, onNavigate, onNotice }: DocRea
         </header>
 
         <div className="doc-modal-body">
-          {loading ? <p className="muted">正在读取文档全文…</p> : null}
+          {loading ? <p className="muted">{pick('Loading document content...', '正在读取文档全文…')}</p> : null}
           {error ? (
             <div className="notice notice-error" role="alert">
-              <p className="notice-title">文档读取失败：{error}</p>
+              <p className="notice-title">{pick(`Failed to read document: ${error}`, `文档读取失败：${error}`)}</p>
               <button type="button" className="btn btn-quiet" onClick={() => void loadInitial(target)}>
-                重试
+                {pick('Retry', '重试')}
               </button>
             </div>
           ) : null}
           {text ? <pre className="doc-modal-pre">{text}</pre> : null}
-          {!loading && !error && !text ? <p className="muted">文档正文为空。</p> : null}
+          {!loading && !error && !text ? <p className="muted">{pick('Document body is empty.', '文档正文为空。')}</p> : null}
         </div>
 
         {nextOffset !== null ? (
@@ -166,7 +168,7 @@ export function DocReaderModal({ target, onClose, onNavigate, onNotice }: DocRea
               disabled={loadingMore}
               onClick={() => void loadMore()}
             >
-              {loadingMore ? '正在读取后续内容…' : '继续读取更多内容'}
+              {loadingMore ? pick('Loading more content...', '正在读取后续内容…') : pick('Load more content', '继续读取更多内容')}
             </button>
           </footer>
         ) : null}

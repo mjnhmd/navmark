@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Item, ItemStatus } from '../api';
+import { useI18n } from '../i18n';
 import { statusLabel } from '../labels';
 import { ItemWriteFeedback, useItemWrite } from './ItemWrite';
 
@@ -12,6 +13,7 @@ import { ItemWriteFeedback, useItemWrite } from './ItemWrite';
 export function BoardMove({ item, target, onSaved, onClose }: {
   item: Item; target: ItemStatus; onSaved: (saved: Item) => void; onClose: () => void;
 }) {
+  const { pick } = useI18n();
   const [done, setDone] = useState<Item | null>(null);
   const undoing = useRef(false);
   const started = useRef(false);
@@ -25,11 +27,11 @@ export function BoardMove({ item, target, onSaved, onClose }: {
     started.current = true;
     void writer.save({ status: target });
   }, []);
-  return <section className="board-move notice" aria-label="看板状态更新" data-dirty={writer.busy || writer.uncertain}>
-    <div className="editor-heading"><strong>{item.title}</strong><button className="btn btn-quiet" disabled={writer.busy || writer.uncertain} onClick={onClose}>关闭状态操作</button></div>
+  return <section className="board-move notice" aria-label={pick('Board status update', '看板状态更新')} data-dirty={writer.busy || writer.uncertain}>
+    <div className="editor-heading"><strong>{item.title}</strong><button className="btn btn-quiet" disabled={writer.busy || writer.uncertain} onClick={onClose}>{pick('Close status action', '关闭状态操作')}</button></div>
     {done
-      ? <div className="editor-actions"><span role="status">已更新为「{statusLabel(done.status)}」</span><button className="btn" disabled={writer.busy} onClick={() => { undoing.current = true; void writer.save({ status: original.current.status }); }}>撤销这次移动</button></div>
-      : <p className="muted">正在移动到「{statusLabel(target)}」；保存后卡片会进入对应列。</p>}
+      ? <div className="editor-actions"><span role="status">{pick(`Updated to "${statusLabel(done.status)}"`, `已更新为「${statusLabel(done.status)}」`)}</span><button className="btn" disabled={writer.busy} onClick={() => { undoing.current = true; void writer.save({ status: original.current.status }); }}>{pick('Undo move', '撤销这次移动')}</button></div>
+      : <p className="muted">{pick(`Moving to "${statusLabel(target)}"; the card will move to that column once saved.`, `正在移动到「${statusLabel(target)}」；保存后卡片会进入对应列。`)}</p>}
     <ItemWriteFeedback writer={writer} />
   </section>;
 }
