@@ -2,13 +2,19 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { itemLaunchInstruction } from '../../../src/shared/launchLinks';
 import type { LaunchTarget } from '../../../src/shared/types';
 import {
+  addItemProject,
   describeError,
   getItem,
+  listProjects,
+  listRuntimesApi,
   refreshItemPlainBriefApi,
   startAgentSessionApi,
   type Item,
   type ItemDetail,
   type PluginLaunchTargetOption,
+  type ProjectSummary,
+  type RuntimeDescriptorView,
+  type WorktreeMode,
 } from '../api';
 import { CopyItemButton } from '../components/CopyItemButton';
 import { DocReaderModal, type DocReaderTarget } from '../components/DocReaderModal';
@@ -24,7 +30,7 @@ import { ItemRootCauses } from '../components/ItemRootCauses';
 import { LaunchButtons } from '../components/LaunchButtons';
 import { RevisionList } from '../components/RevisionList';
 import { StatusEditor } from '../components/StatusEditor';
-import { formatTime } from '../format';
+import { formatTime, shortProjectKey } from '../format';
 import { useI18n } from '../i18n';
 import { useSpace } from '../universe/context';
 
@@ -52,6 +58,14 @@ export function ItemDetailPage({
   const [errorText, setErrorText] = useState<string | null>(null);
   const [refreshedAt, setRefreshedAt] = useState<string | null>(null);
   const [launchingSession, setLaunchingSession] = useState(false);
+  const [dispatchOpen, setDispatchOpen] = useState(false);
+  const [availableProjects, setAvailableProjects] = useState<ProjectSummary[]>([]);
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
+  const [runtimes, setRuntimes] = useState<RuntimeDescriptorView[]>([]);
+  const [selectedRuntimeId, setSelectedRuntimeId] = useState<string>('');
+  const [selectedProjectKey, setSelectedProjectKey] = useState<string>('');
+  const [worktreeMode, setWorktreeMode] = useState<WorktreeMode>('auto');
+  const [customPrompt, setCustomPrompt] = useState('');
   const [briefRefreshing, setBriefRefreshing] = useState(false);
   const [docTarget, setDocTarget] = useState<DocReaderTarget | null>(null);
   const detailRef = useRef<ItemDetail | null>(null);
@@ -81,6 +95,44 @@ export function ItemDetailPage({
   useEffect(() => {
     void load();
   }, [load, revision]);
+
+  const ensureProjectsLoaded = useCallback(() => {
+    if (projectsLoaded) return;
+    setProjectsLoaded(true);
+    listProjects(false)
+      .then((res) => {
+        const sorted = [...res.projects].sort((a, b) => {
+          const aLocal = a.checkouts.some((c) => c.exists) ? 1 : 0;
+          const bLocal = b.checkouts.some((c) => c.exists) ? 1 : 0;
+          if (aLocal !== bLocal) return bLocal - aLocal;
+          if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+          return (a.displayName || a.projectKey).localeCompare(b.displayName || b.projectKey);
+        });
+        setAvailableProjects(sorted);
+      })
+      .catch(() => {
+        setProjectsLoaded(false);
+      });
+  }, [projectsLoaded]);
+
+  useEffect(() => {
+    if (!dispatchOpen) return;
+    ensureProjectsLoaded();
+    if (runtimes.length === 0) {
+      listRuntimesApi()
+        .then((res) => {
+          setRuntimes(res.runtimes);
+          setSelectedRuntimeId((prev) => prev || res.defaultRuntime || res.runtimes[0]?.id || '');
+        })
+        .catch(() => {});
+    }
+  }, [dispatchOpen, ensureProjectsLoaded, runtimes.length]);
+
+  useEffect(() => {
+    setDispatchOpen(false);
+    setSelectedProjectKey('');
+    setCustomPrompt('');
+  }, [itemId]);
 
   const triggerPlainBriefRefresh = useCallback(
     async (targetId: string, force: boolean) => {
@@ -140,6 +192,30 @@ export function ItemDetailPage({
     [onChanged],
   );
 
+  const handleLinkProject = useCallback(
+    async (projectKey: string) => {
+      const curr = detailRef.current;
+      if (!curr) return;
+      try {
+        const res = await addItemProject(curr.id, { projectKey });
+        onNotice?.(
+          pick(
+            `Linked repository ${shortProjectKey(res.link.projectKey)}`,
+            `已关联代码仓库 ${shortProjectKey(res.link.projectKey)}`,
+          ),
+        );
+        const refreshed = await getItem(curr.id);
+        detailEpochRef.current += 1;
+        detailRef.current = refreshed;
+        setDetail(refreshed);
+        onChanged?.(refreshed);
+      } catch (err) {
+        onNotice?.(describeError(err).text);
+      }
+    },
+    [onChanged, onNotice, pick],
+  );
+
   if (errorText && !detail) {
     return (
       <div className="detail-pane">
@@ -172,6 +248,68 @@ export function ItemDetailPage({
 
   if (!detail) return null;
   const workdir = detail.workdir ?? null;
+  const hasBoundCheckout = Boolean(workdir?.exists);
+  const localCheckoutProjects = availableProjects.filter((p) => p.checkouts.some((c) => c.exists));
+  const effectiveDispatchProjectKey = hasBoundCheckout
+    ? (selectedProjectKey || workdir!.projectKey)
+    : selectedProjectKey;
+  const effectiveDispatchCwd = (() => {
+    if (hasBoundCheckout && (!selectedProjectKey || selectedProjectKey === workdir?.projectKey)) {
+      return workdir!.path;
+    }
+    const matchedProj = localCheckoutProjects.find((p) => p.projectKey === effectiveDispatchProjectKey);
+    return matchedProj?.checkouts.find((c) => c.exists)?.path ?? null;
+  })();
+
+  const handleStartSession = async () => {
+    if (!effectiveDispatchProjectKey) {
+      onNotice?.(
+        pick(
+          'Select a local repository before starting a session.',
+          '请先选择目标代码仓库再发起会话。',
+        ),
+      );
+      return;
+    }
+    setLaunchingSession(true);
+    try {
+      const res = await startAgentSessionApi({
+        runtimeId: selectedRuntimeId || null,
+        itemId: detail.id,
+        projectKey: effectiveDispatchProjectKey,
+        cwd: effectiveDispatchCwd,
+        title: `${detail.id} ${detail.title}`,
+        prompt: customPrompt.trim() || null,
+        useWorktree: worktreeMode,
+        focusApp: true,
+      });
+      setDispatchOpen(false);
+      setCustomPrompt('');
+      setSelectedProjectKey('');
+      onNotice?.(
+        res.downgradedToReadonly && res.downgradeReason
+          ? pick(
+              `Started read-only session (${res.downgradeReason})`,
+              `已发起只读排查会话（${res.downgradeReason}）`,
+            )
+          : pick(
+              `Started ${resolveText(res.runtimeName)} session: ${res.session.title}`,
+              `已在 ${resolveText(res.runtimeName)} 发起会话：${res.session.title}`,
+            ),
+      );
+      const refreshed = await getItem(detail.id).catch(() => null);
+      if (refreshed) {
+        detailEpochRef.current += 1;
+        detailRef.current = refreshed;
+        setDetail(refreshed);
+        onChanged?.(refreshed);
+      }
+    } catch (err) {
+      onNotice?.(describeError(err).text);
+    } finally {
+      setLaunchingSession(false);
+    }
+  };
 
   return (
     <div className="detail-pane" aria-label={`${detail.id}`}>
@@ -181,46 +319,22 @@ export function ItemDetailPage({
         </button>
         <code className="mono detail-id">{detail.id}</code>
         <div className="detail-bar-actions">
-          {workdir?.exists ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={launchingSession}
-              onClick={async () => {
-                setLaunchingSession(true);
-                try {
-                  const res = await startAgentSessionApi({
-                    itemId: detail.id,
-                    projectKey: workdir.projectKey,
-                    cwd: workdir.path,
-                    useWorktree: 'auto',
-                    focusApp: true,
-                  });
-                  onNotice?.(
-                    res.downgradedToReadonly && res.downgradeReason
-                      ? pick(
-                          `Started read-only session (${res.downgradeReason})`,
-                          `已发起只读排查会话（${res.downgradeReason}）`,
-                        )
-                      : pick(
-                          `Started ${resolveText(res.runtimeName)} session: ${res.session.title}`,
-                          `已在 ${resolveText(res.runtimeName)} 发起会话：${res.session.title}`,
-                        ),
-                  );
-                } catch (err) {
-                  onNotice?.(describeError(err).text);
-                } finally {
-                  setLaunchingSession(false);
-                }
-              }}
-            >
-              {launchingSession
-                ? pick('Starting Session…', '正在发起会话…')
-                : t('drawer.startSession')}
-            </button>
-          ) : null}
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={launchingSession}
+            aria-expanded={dispatchOpen}
+            onClick={() => setDispatchOpen((prev) => !prev)}
+          >
+            {launchingSession
+              ? pick('Starting Session…', '正在发起会话…')
+              : dispatchOpen
+                ? pick('Close Session Panel', '收起发起面板')
+                : `✦ ${t('drawer.startSession')}`}
+          </button>
           <CopyItemButton itemId={detail.id} onNotice={onNotice} />
           <LaunchButtons
+            mode="menu"
             targets={launchTargets}
             pluginTargets={pluginLaunchTargets}
             itemId={detail.id}
@@ -240,6 +354,123 @@ export function ItemDetailPage({
           />
         </div>
       </div>
+
+      {dispatchOpen ? (
+        <section
+          className="detail-dispatch-panel"
+          aria-label={pick('Start agent session', '发起 Agent 会话')}
+        >
+          <div className="detail-dispatch-row">
+            <label className="detail-dispatch-field detail-dispatch-repo">
+              <span className="detail-dispatch-label">{pick('Target repository', '目标仓库')}</span>
+              <select
+                className="select mono"
+                aria-label={pick('Target repository', '目标仓库')}
+                value={effectiveDispatchProjectKey}
+                onChange={(e) => setSelectedProjectKey(e.target.value)}
+              >
+                {!hasBoundCheckout ? (
+                  <option value="">
+                    {localCheckoutProjects.length > 0
+                      ? pick(
+                          'Select a repository to link & start…',
+                          '选择要关联的代码仓库（发起后自动绑定）…',
+                        )
+                      : pick('No local repositories available', '暂无可用的本地代码仓库')}
+                  </option>
+                ) : null}
+                {hasBoundCheckout &&
+                !localCheckoutProjects.some((p) => p.projectKey === workdir!.projectKey) ? (
+                  <option value={workdir!.projectKey}>
+                    {shortProjectKey(workdir!.projectKey)} ({workdir!.path})
+                  </option>
+                ) : null}
+                {localCheckoutProjects.map((p) => {
+                  const label = p.alias
+                    ? `${p.alias} (${p.displayName || p.projectKey})`
+                    : p.displayName || p.projectKey;
+                  const boundMark =
+                    hasBoundCheckout && p.projectKey === workdir?.projectKey
+                      ? ` · ${pick('linked', '已关联')}`
+                      : '';
+                  return (
+                    <option key={p.projectKey} value={p.projectKey}>
+                      {`${label}${boundMark}`}
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
+
+            {runtimes.length > 1 ? (
+              <label className="detail-dispatch-field">
+                <span className="detail-dispatch-label">{pick('Runtime', '运行时')}</span>
+                <select
+                  className="select"
+                  aria-label={pick('Agent runtime', '执行运行时')}
+                  value={selectedRuntimeId}
+                  onChange={(e) => setSelectedRuntimeId(e.target.value)}
+                >
+                  {runtimes.map((rt) => (
+                    <option key={rt.id} value={rt.id}>
+                      {resolveText(rt.displayName)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+
+            <label className="detail-dispatch-field">
+              <span className="detail-dispatch-label">{pick('Workspace', '工作目录')}</span>
+              <select
+                className="select"
+                aria-label={pick('Worktree isolation mode', 'Worktree 隔离策略')}
+                value={worktreeMode}
+                onChange={(e) => setWorktreeMode(e.target.value as WorktreeMode)}
+              >
+                <option value="auto">{pick('Auto worktree (recommended)', '自动隔离（推荐）')}</option>
+                <option value="always">{pick('Always isolated worktree', '强制独立工作目录')}</option>
+                <option value="never">{pick('In-place checkout', '在主目录直接改')}</option>
+              </select>
+            </label>
+
+            <div className="detail-dispatch-submit">
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={launchingSession || !effectiveDispatchProjectKey}
+                onClick={() => void handleStartSession()}
+              >
+                {launchingSession
+                  ? pick('Starting…', '正在发起…')
+                  : hasBoundCheckout
+                    ? `✦ ${pick('Start Session', '确认发起')}`
+                    : `✦ ${pick('Link & Start Session', '绑定并发起')}`}
+              </button>
+            </div>
+          </div>
+
+          <div className="detail-dispatch-prompt-row">
+            <input
+              type="text"
+              className="input detail-dispatch-input"
+              aria-label={pick('Additional instruction (optional)', '附加补充说明（可选）')}
+              placeholder={pick(
+                'Optional: extra clues, target scope, or constraints for the agent…',
+                '可选：补充排查线索、目标范围或约束…',
+              )}
+              value={customPrompt}
+              onChange={(e) => setCustomPrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && effectiveDispatchProjectKey && !launchingSession) {
+                  e.preventDefault();
+                  void handleStartSession();
+                }
+              }}
+            />
+          </div>
+        </section>
+      ) : null}
 
       <div className="detail-body detail-briefing-grid">
         <div className="detail-main-col">
@@ -322,6 +553,9 @@ export function ItemDetailPage({
               }
             }}
             onNotice={onNotice}
+            availableProjects={availableProjects}
+            onRequestProjects={ensureProjectsLoaded}
+            onLinkProject={handleLinkProject}
           />
         </div>
       </div>

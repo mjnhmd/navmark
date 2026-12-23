@@ -6,6 +6,7 @@ import type {
   ItemDocRef,
   ItemKind,
   ItemStatus,
+  ProjectSummary,
 } from '../api';
 import { writeBrowserClipboard } from '../clipboard';
 import { shortProjectKey } from '../format';
@@ -25,6 +26,9 @@ export interface ItemKeyHubProps {
   onJumpToOrigins?: () => void;
   onJumpToVerification?: () => void;
   onNotice?: (message: string) => void;
+  availableProjects?: ProjectSummary[];
+  onRequestProjects?: () => void;
+  onLinkProject?: (projectKey: string) => Promise<void>;
 }
 
 interface UnifiedBranchRow {
@@ -57,9 +61,35 @@ export function ItemKeyHub({
   onJumpToOrigins,
   onJumpToVerification,
   onNotice,
+  availableProjects = [],
+  onRequestProjects,
+  onLinkProject,
 }: ItemKeyHubProps) {
   const { t, pick, resolveText } = useI18n();
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
+  const [linkingProject, setLinkingProject] = useState(false);
+  const [selectedLinkProjectKey, setSelectedLinkProjectKey] = useState('');
+  const [savingLink, setSavingLink] = useState(false);
+
+  const linkedProjectKeys = new Set(detail.projects.map((p) => p.projectKey));
+  const linkableProjects = availableProjects.filter((p) => !linkedProjectKeys.has(p.projectKey));
+
+  const openProjectLinker = () => {
+    setLinkingProject(true);
+    onRequestProjects?.();
+  };
+
+  const submitProjectLink = async () => {
+    if (!onLinkProject || !selectedLinkProjectKey || savingLink) return;
+    setSavingLink(true);
+    try {
+      await onLinkProject(selectedLinkProjectKey);
+      setSelectedLinkProjectKey('');
+      setLinkingProject(false);
+    } finally {
+      setSavingLink(false);
+    }
+  };
 
   const copyText = async (token: string, text: string, label: string) => {
     const ok = await writeBrowserClipboard(text);
@@ -669,7 +699,53 @@ export function ItemKeyHub({
               <span className="hub-count mono">{detail.projects.length}</span>
             ) : null}
           </div>
+          {onLinkProject ? (
+            <button
+              type="button"
+              className="hub-chip-btn hub-chip-primary"
+              onClick={() => (linkingProject ? setLinkingProject(false) : openProjectLinker())}
+            >
+              {linkingProject ? pick('Cancel', '取消') : pick('+ Link Repo', '+ 关联仓库')}
+            </button>
+          ) : null}
         </header>
+        {linkingProject && onLinkProject ? (
+          <div className="hub-link-project-form">
+            <select
+              className="select mono hub-link-project-select"
+              aria-label={pick('Select repository to link', '选择要关联的代码仓库')}
+              value={selectedLinkProjectKey}
+              onChange={(e) => setSelectedLinkProjectKey(e.target.value)}
+            >
+              <option value="">
+                {linkableProjects.length > 0
+                  ? pick('Select a repository…', '选择要关联的代码仓库…')
+                  : pick('No unlinked repositories available', '暂无可关联的代码仓库')}
+              </option>
+              {linkableProjects.map((p) => {
+                const hasLocal = p.checkouts.some((c) => c.exists);
+                const label = p.alias
+                  ? `${p.alias} (${p.displayName || p.projectKey})`
+                  : p.displayName || p.projectKey;
+                return (
+                  <option key={p.projectKey} value={p.projectKey}>
+                    {hasLocal ? label : `${label} · ${pick('no local checkout', '无本地检出')}`}
+                  </option>
+                );
+              })}
+            </select>
+            <div className="hub-link-project-actions">
+              <button
+                type="button"
+                className="btn btn-primary btn-compact"
+                disabled={!selectedLinkProjectKey || savingLink}
+                onClick={() => void submitProjectLink()}
+              >
+                {savingLink ? pick('Linking…', '关联中…') : pick('Link', '确认关联')}
+              </button>
+            </div>
+          </div>
+        ) : null}
         {detail.projects.length === 0 ? (
           <p className="hub-empty">
             {pick('No linked code repositories yet', '暂未绑定代码项目')}

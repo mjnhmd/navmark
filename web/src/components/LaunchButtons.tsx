@@ -2,7 +2,7 @@
  * Deep-link and desktop launchers for visitor-local AI coding tools (`claude`, `codex`, `cursor`,
  * `windsurf`, plus any custom `LaunchTarget` contributed by an external `NavMarkPlugin`).
  */
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   buildBuiltinDeepLink,
   itemLaunchInstruction,
@@ -29,6 +29,8 @@ export interface LaunchButtonsProps {
   cwd?: string | null;
   subjectLabel?: string;
   compact?: boolean;
+  /** Render flat buttons (default) or collapse all external launchers into a single dropdown menu. */
+  mode?: 'buttons' | 'menu';
   onNotice?: (message: string) => void;
   disabled?: boolean;
 }
@@ -80,11 +82,35 @@ export function LaunchButtons({
   cwd,
   subjectLabel,
   compact = false,
+  mode = 'buttons',
   onNotice,
   disabled = false,
 }: LaunchButtonsProps) {
   const { locale, pick, resolveText } = useI18n();
   const [pending, setPending] = useState<LaunchTarget | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (menuRef.current && ev.target instanceof Node && !menuRef.current.contains(ev.target)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.stopPropagation();
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [menuOpen]);
 
   const cleanItemId = itemId?.trim() || undefined;
   const cleanProjectKey = projectKey?.trim() || undefined;
@@ -312,6 +338,71 @@ export function LaunchButtons({
   if (!effectiveInstruction || available.length === 0) return null;
   const busy = pending !== null;
   const subject = subjectLabel || pick('this item', '当前内容');
+
+  if (mode === 'menu') {
+    const activeLabel = pending ? labelOf(pending) : null;
+    return (
+      <div
+        ref={menuRef}
+        className="launch-menu"
+        data-open={menuOpen ? 'true' : 'false'}
+        data-pending={busy ? 'true' : 'false'}
+        aria-busy={busy ? 'true' : 'false'}
+      >
+        <button
+          type="button"
+          className={`btn btn-quiet launch-menu-trigger${compact ? ' btn-compact' : ''}`}
+          disabled={disabled || busy}
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          title={pick(
+            `Open ${subject} in an external desktop tool and copy handoff prompt`,
+            `调起外部桌面工具打开${subject}并复制交接提示词`,
+          )}
+          onClick={() => setMenuOpen((prev) => !prev)}
+        >
+          {activeLabel
+            ? pick(`Launching ${activeLabel}…`, `正在调起 ${activeLabel}…`)
+            : pick('Open in ▾', '外部打开 ▾')}
+        </button>
+        {menuOpen ? (
+          <div
+            className="launch-menu-popover"
+            role="menu"
+            aria-label={pick('External launch targets', '外部打开工具')}
+          >
+            <div className="launch-menu-caption">
+              {pick(
+                'Copies handoff prompt and opens desktop app',
+                '复制交接提示词并调起桌面应用',
+              )}
+            </div>
+            {available.map((target) => {
+              const label = labelOf(target);
+              const hint = hintOf(target);
+              return (
+                <button
+                  key={target}
+                  type="button"
+                  role="menuitem"
+                  className="launch-menu-item"
+                  disabled={disabled || busy}
+                  title={hint}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void run(target);
+                  }}
+                >
+                  <span className="launch-menu-item-label">{label}</span>
+                  <span className="launch-menu-item-hint">{hint}</span>
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
 
   return (
     <div

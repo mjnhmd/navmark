@@ -1597,4 +1597,106 @@ describe('src/server HTTP API, plugin boundary fault-isolation & SPA serving', (
     const updatedDetail = getItemDetail(db!, unlinked.id);
     expect(updatedDetail.projects.map((p) => p.projectKey)).toContain(project.projectKey);
   });
+
+  it('forwards enriched external diagnostic context into triage + promoted items and records missed-promotion negative samples when humans promote AI keep_pending events', async () => {
+    const now = Date.now();
+    ingestInboxBatch(db!, 'chat-im', {
+      events: [
+        {
+          externalEventId: 'ev-enriched-diag',
+          channelId: 'dm-qa-1',
+          channelType: 'direct_chat',
+          channelName: 'QA Reporter',
+          sender: 'qa-user',
+          title: 'Room ID: 9876543210',
+          kind: 'bug',
+          firstTsMs: now,
+          lastTsMs: now,
+          inputFingerprint: 'fp-enriched-diag',
+          payload: {
+            description: '[qa-user] Room ID: 9876543210\nlog: https://cdn.example.org/trace.zip',
+            enrichedContext:
+              '[Diagnostic Report] Voice scoring returned errorCode 304 (STREAM_CAPT_SERVER_CLOSE) on tablet devices',
+            messages: [
+              {
+                sender: 'qa-user',
+                ts_ms: now,
+                content: 'Room ID: 9876543210\nlog: https://cdn.example.org/trace.zip',
+              },
+            ],
+          },
+        },
+        {
+          externalEventId: 'ev-fresh-untriaged',
+          channelId: 'dm-qa-2',
+          channelType: 'direct_chat',
+          channelName: 'QA Reporter 2',
+          sender: 'qa-user-2',
+          title: 'Fresh untriaged bug',
+          kind: 'bug',
+          firstTsMs: now + 1000,
+          lastTsMs: now + 1000,
+          inputFingerprint: 'fp-fresh-untriaged',
+        },
+      ],
+    });
+
+    const diagEv = db!
+      .prepare<{ id: string }>(
+        "SELECT id FROM inbox_event WHERE external_event_id = 'ev-enriched-diag'",
+      )
+      .get()!;
+    const freshEv = db!
+      .prepare<{ id: string }>(
+        "SELECT id FROM inbox_event WHERE external_event_id = 'ev-fresh-untriaged'",
+      )
+      .get()!;
+
+    const capturedPrompts: string[] = [];
+    const capturedSystem: string[] = [];
+    await triagePendingInboxEvents(db!, {
+      triggerSource: 'manual',
+      transport: async (req) => {
+        capturedSystem.push(req.messages.find((m) => m.role === 'system')?.content ?? '');
+        capturedPrompts.push(req.messages.find((m) => m.role === 'user')?.content ?? '');
+        return {
+          text: JSON.stringify({
+            decisions: [
+              {
+                eventId: diagEv.id,
+                action: 'keep_pending',
+                confidence: 'low',
+                reason: 'Uncertain repository ownership',
+              },
+            ],
+          }),
+          model: 'test-brain',
+        };
+      },
+    });
+
+    expect(capturedSystem[0]).toContain('Diagnostic handoff packet rule');
+    expect(capturedPrompts[0]).toContain('[Enriched External Diagnostic Context]');
+    expect(capturedPrompts[0]).toContain('STREAM_CAPT_SERVER_CLOSE');
+
+    // Promoting an event AI left as keep_pending with a note records a negative sample AND preserves enriched context
+    const promotedDiag = promoteInboxEventToItem(db!, diagEv.id, { actor: 'human' });
+    expect(promotedDiag.item.description).toContain('STREAM_CAPT_SERVER_CLOSE');
+
+    const missedSample = db!
+      .prepare<{ ai_wrong_action: string; human_right_action: string; counter_example: string }>(
+        'SELECT ai_wrong_action, human_right_action, counter_example FROM negative_sample WHERE target_id = ?',
+      )
+      .get(diagEv.id);
+    expect(missedSample?.ai_wrong_action).toBe('triage_keep_pending');
+    expect(missedSample?.human_right_action).toBe('manual_promote');
+    expect(missedSample?.counter_example).toContain('Uncertain repository ownership');
+
+    // Promoting an untriaged fresh event (handling_reason === null) must NOT record a false negative sample
+    promoteInboxEventToItem(db!, freshEv.id, { actor: 'human' });
+    const freshSample = db!
+      .prepare<{ id: number }>('SELECT id FROM negative_sample WHERE target_id = ?')
+      .get(freshEv.id);
+    expect(freshSample).toBeUndefined();
+  });
 });

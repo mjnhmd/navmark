@@ -16,7 +16,9 @@ import {
   resolveEvalDrilldownState,
 } from '../../web/src/components/EvaluationPanel.js';
 import { ItemExternalOrigins } from '../../web/src/components/ItemExternalOrigins.js';
+import { ItemKeyHub } from '../../web/src/components/ItemKeyHub.js';
 import { ItemPlainOverview } from '../../web/src/components/ItemPlainOverview.js';
+import { LaunchButtons } from '../../web/src/components/LaunchButtons.js';
 import { resolveDrawerCanMarkOutcome } from '../../web/src/components/ItemWorkbenchDrawer.js';
 import {
   computeOverallEvalScore,
@@ -1003,5 +1005,92 @@ describe('web/ Workbench 2.0 purification, schema-driven components & bilingual 
     );
 
     applyLocaleToDocument('en');
+  });
+
+  it('collapses LaunchButtons into a single menu trigger in menu mode and renders inline repository linking on unbound ItemKeyHub', () => {
+    const unboundDetail = {
+      id: 'BUG-0144',
+      kind: 'bug' as const,
+      title: 'Live room voice scoring error 304',
+      description: 'Diagnostic log bundle attached.',
+      status: 'developing' as const,
+      priority: 2,
+      acceptance: null,
+      latestProgress: null,
+      nextStep: null,
+      blockedReason: null,
+      impact: null,
+      testFocus: null,
+      reproductionSteps: null,
+      trackerType: 'chat',
+      trackerKey: null,
+      trackerUrl: null,
+      version: 1,
+      createdAt: '2026-12-23T11:39:22.000Z',
+      updatedAt: '2026-12-23T11:39:22.000Z',
+      projects: [],
+      branches: [],
+      historyLinks: [],
+      evidence: [],
+      revisions: [],
+      attributions: [],
+      rootCauses: [],
+      itemRelations: [],
+      bugOrigin: null,
+      unverified: true,
+    };
+
+    applyLocaleToDocument('zh-CN');
+    const zhHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(
+          'div',
+          null,
+          createElement(LaunchButtons, {
+            mode: 'menu',
+            targets: ['claude', 'codex', 'cursor', 'windsurf'],
+            itemId: 'BUG-0144',
+          }),
+          createElement(ItemKeyHub, {
+            detail: unboundDetail,
+            onOpenProject: () => {},
+            onOpenItem: () => {},
+            onLinkProject: async () => {},
+          }),
+        ),
+      ),
+    );
+    expect(zhHtml).toContain('外部打开 ▾');
+    expect(zhHtml).not.toContain('调起 Claude Code');
+    expect(zhHtml).not.toContain('调起 Cursor');
+    expect(zhHtml).toContain('+ 关联仓库');
+
+    applyLocaleToDocument('en');
+    const enHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(
+          'div',
+          null,
+          createElement(LaunchButtons, {
+            mode: 'menu',
+            targets: ['claude', 'codex', 'cursor', 'windsurf'],
+            itemId: 'BUG-0144',
+          }),
+          createElement(ItemKeyHub, {
+            detail: unboundDetail,
+            onOpenProject: () => {},
+            onOpenItem: () => {},
+            onLinkProject: async () => {},
+          }),
+        ),
+      ),
+    );
+    expect(enHtml).toContain('Open in ▾');
+    expect(enHtml).not.toContain('Open in Claude Code');
+    expect(enHtml).toContain('+ Link Repo');
   });
 });

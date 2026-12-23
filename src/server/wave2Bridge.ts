@@ -51,6 +51,7 @@ import { ValidationError } from '../domain/errors.js';
 import { nowIso } from '../domain/ids.js';
 import {
   ensureInboxAutoDispatchCutoverMs,
+  extractEnrichedContext,
   getInboxCursor,
   getInboxEvent,
   ingestInboxBatch,
@@ -1184,7 +1185,7 @@ export async function dispatchAgentSession(
     const rawMsgs = Array.isArray(inboxEvent.payload.messages)
       ? (inboxEvent.payload.messages as Array<Record<string, unknown>>)
       : [];
-    const msgContent =
+    const baseMsgContent =
       rawMsgs.length > 0
         ? rawMsgs
             .map((m) => `[${String(m.sender ?? inboxEvent!.sender)}] ${String(m.content ?? m.markdownText ?? m.text ?? '')}`)
@@ -1194,6 +1195,11 @@ export async function dispatchAgentSession(
           : typeof inboxEvent.payload.body === 'string'
             ? inboxEvent.payload.body
             : inboxEvent.title;
+    const enrichedMsg = extractEnrichedContext(inboxEvent.payload);
+    const msgContent =
+      enrichedMsg && !baseMsgContent.includes(enrichedMsg.slice(0, 60))
+        ? [baseMsgContent, enrichedMsg].filter(Boolean).join('\n\n')
+        : baseMsgContent;
     if (msgContent.trim()) {
       untrustedBlocks.push({
         name: 'inbox',
