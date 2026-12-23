@@ -79,6 +79,17 @@ export interface InstallationServer {
   uploadTokenFile?: string;
 }
 
+export interface InstallationOrcaConfig {
+  binary?: string;
+  defaultAgent?: string;
+  defaultModel?: string;
+  defaultEffort?: string;
+  reviewAgent?: string;
+  reviewModel?: string;
+  reviewEffort?: string;
+  surface?: 'chat' | 'terminal';
+}
+
 export interface InstallationPluginEntry {
   package: string;
   options?: Record<string, unknown>;
@@ -95,6 +106,7 @@ export interface InstallationConfig {
   exportDir: string;
   agents: string[];
   defaultRuntime?: string;
+  orca?: InstallationOrcaConfig;
   plugins: InstallationPluginEntry[];
   ai: InstallationAi;
   eval?: InstallationEvalConfig;
@@ -458,6 +470,37 @@ function normalizeConfig(raw: Record<string, unknown>, userHome: string): Instal
 
   const evalCfg = normalizeEvalConfig(raw.eval, userHome);
 
+  let orca: InstallationOrcaConfig | undefined;
+  if (raw.orca && typeof raw.orca === 'object' && !Array.isArray(raw.orca)) {
+    const o = raw.orca as Record<string, unknown>;
+    const normalizedOrca: InstallationOrcaConfig = {};
+    if (typeof o.binary === 'string' && o.binary.trim()) normalizedOrca.binary = o.binary.trim();
+    if (typeof o.defaultAgent === 'string' && o.defaultAgent.trim()) {
+      normalizedOrca.defaultAgent = o.defaultAgent.trim();
+    }
+    if (typeof o.defaultModel === 'string' && o.defaultModel.trim()) {
+      normalizedOrca.defaultModel = o.defaultModel.trim();
+    }
+    if (typeof o.defaultEffort === 'string' && o.defaultEffort.trim()) {
+      normalizedOrca.defaultEffort = o.defaultEffort.trim();
+    }
+    if (typeof o.reviewAgent === 'string' && o.reviewAgent.trim()) {
+      normalizedOrca.reviewAgent = o.reviewAgent.trim();
+    }
+    if (typeof o.reviewModel === 'string' && o.reviewModel.trim()) {
+      normalizedOrca.reviewModel = o.reviewModel.trim();
+    }
+    if (typeof o.reviewEffort === 'string' && o.reviewEffort.trim()) {
+      normalizedOrca.reviewEffort = o.reviewEffort.trim();
+    }
+    if (o.surface === 'chat' || o.surface === 'terminal') {
+      normalizedOrca.surface = o.surface;
+    }
+    if (Object.keys(normalizedOrca).length > 0) {
+      orca = normalizedOrca;
+    }
+  }
+
   return {
     version: INSTALLATION_VERSION,
     locale,
@@ -471,6 +514,7 @@ function normalizeConfig(raw: Record<string, unknown>, userHome: string): Instal
     ...(typeof raw.defaultRuntime === 'string' && raw.defaultRuntime.trim()
       ? { defaultRuntime: raw.defaultRuntime.trim() }
       : {}),
+    ...(orca ? { orca } : {}),
     plugins,
     ai,
     eval: evalCfg,

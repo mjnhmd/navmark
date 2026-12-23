@@ -594,6 +594,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
   const agentRuntimes: Array<{ pluginId: string; adapter: AgentRuntimePlugin }> = [];
   const peerClaude = peerRuntimeMod.claudeCliRuntime ?? peerRuntimeMod.createClaudeCliRuntime;
   const peerCodex = peerRuntimeMod.codexCliRuntime ?? peerRuntimeMod.createCodexCliRuntime;
+  const peerOrca = peerRuntimeMod.orcaRuntime ?? peerRuntimeMod.createOrcaRuntime;
   const resolvedClaude =
     typeof peerClaude === 'function'
       ? (peerClaude as () => AgentRuntimePlugin)()
@@ -602,6 +603,15 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
     typeof peerCodex === 'function'
       ? (peerCodex as () => AgentRuntimePlugin)()
       : (peerCodex as AgentRuntimePlugin | undefined);
+  const orcaSyncEnabled = Boolean(
+    install.config?.defaultRuntime === 'orca' || install.config?.orca,
+  );
+  const resolvedOrca =
+    typeof peerOrca === 'function'
+      ? (peerOrca as (opts?: { enableExternalSync?: boolean }) => AgentRuntimePlugin)({
+          enableExternalSync: orcaSyncEnabled,
+        })
+      : (peerOrca as AgentRuntimePlugin | undefined);
 
   agentRuntimes.push({
     pluginId: 'builtin',
@@ -617,6 +627,12 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
         ? resolvedCodex
         : createBuiltinCliRuntimeDescriptor('codex-cli', 'Codex CLI'),
   });
+  if (resolvedOrca && typeof resolvedOrca.id === 'string') {
+    agentRuntimes.push({
+      pluginId: 'builtin',
+      adapter: resolvedOrca,
+    });
+  }
 
   const historyAdapters: Array<{ pluginId: string; adapter: HistoryAdapter }> = [];
   const sessionEvaluators: Array<{ pluginId: string; adapter: SessionEvaluatorAdapter }> = [];
@@ -1319,7 +1335,7 @@ export async function syncExternalRuntimeSessions(
   const scopeResolver = createWorkspaceScopeResolver(db);
 
   for (const { pluginId, adapter } of surface.agentRuntimes) {
-    if (!adapter.syncExternalSessions) continue;
+    if (!adapter.capabilities.externalSessionSync || !adapter.syncExternalSessions) continue;
     let skippedInAdapter = 0;
 
     const res = await withPluginBoundary(

@@ -14,11 +14,20 @@ import {
   createCodexCliRuntime,
   type CodexCliAdapterOptions,
 } from './adapters/codexCli.js';
+import {
+  buildOrcaAgentLaunchArgs,
+  buildOrcaWorktreeCreateArgs,
+  createOrcaRuntime,
+  extractOrcaStageStructuredOutput,
+  type OrcaAdapterOptions,
+  type OrcaExecFn,
+  type OrcaExecResult,
+} from './adapters/orca.js';
 
 export const RUNTIME_MODULE_READY = true;
 
 export function createBuiltinAgentRuntimes(): AgentRuntimePlugin[] {
-  return [createClaudeCliRuntime(), createCodexCliRuntime()];
+  return [createClaudeCliRuntime(), createCodexCliRuntime(), createOrcaRuntime()];
 }
 
 export const BUILTIN_AGENT_RUNTIMES: readonly AgentRuntimePlugin[] = createBuiltinAgentRuntimes();
@@ -26,10 +35,17 @@ export const BUILTIN_AGENT_RUNTIMES: readonly AgentRuntimePlugin[] = createBuilt
 export {
   buildClaudeCliArgs,
   buildCodexCliArgs,
+  buildOrcaAgentLaunchArgs,
+  buildOrcaWorktreeCreateArgs,
   createClaudeCliRuntime,
   createCodexCliRuntime,
+  createOrcaRuntime,
+  extractOrcaStageStructuredOutput,
   type ClaudeCliAdapterOptions,
   type CodexCliAdapterOptions,
+  type OrcaAdapterOptions,
+  type OrcaExecFn,
+  type OrcaExecResult,
   type SpawnProcessFn,
 };
 

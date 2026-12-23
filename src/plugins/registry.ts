@@ -65,6 +65,7 @@ import {
 import { createPluginContext } from './context.js';
 import { createClaudeCliRuntime } from '../runtime/adapters/claudeCli.js';
 import { createCodexCliRuntime } from '../runtime/adapters/codexCli.js';
+import { createOrcaRuntime } from '../runtime/adapters/orca.js';
 
 export interface PluginLoadError {
   specifier: string;
@@ -189,7 +190,7 @@ function assertValidPluginManifest(value: unknown, sourceLabel: string): NavMark
   return plugin;
 }
 
-export function createBuiltinOssPlugin(options: { db?: Db } = {}): NavMarkPlugin {
+export function createBuiltinOssPlugin(options: { db?: Db; enableOrcaExternalSync?: boolean } = {}): NavMarkPlugin {
   return {
     id: 'builtin-oss',
     version: '0.1.0',
@@ -199,7 +200,11 @@ export function createBuiltinOssPlugin(options: { db?: Db } = {}): NavMarkPlugin
       createGitHubIssuesInbox({ db: options.db }),
     ],
     issueTrackers: [createGitHubIssueTracker()],
-    agentRuntimes: [createClaudeCliRuntime(), createCodexCliRuntime()],
+    agentRuntimes: [
+      createClaudeCliRuntime(),
+      createCodexCliRuntime(),
+      createOrcaRuntime({ enableExternalSync: options.enableOrcaExternalSync === true }),
+    ],
   };
 }
 
