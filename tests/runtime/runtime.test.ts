@@ -1152,4 +1152,65 @@ describe('Host-Driven AgentRuntimePlugin SPI, Git Guards, Worktree Quotas & Mult
     expect(runGit(repoDir, ['status', '--porcelain'])).toBe('');
     expect(readFileSync(join(repoDir, 'src/feature.ts'), 'utf8')).toContain('value = 42');
   });
+
+  it('fails fast with ValidationError instead of creating zombie queued sessions when projectKey or git root is missing', async () => {
+    const repoDir = join(tempDir, 'repos', 'fail-fast-repo');
+    initTestGitRepo(repoDir, { 'src/index.ts': 'export const ok = true;\n' });
+    const nonGitDir = join(tempDir, 'not-a-git-repo');
+    mkdirSync(nonGitDir, { recursive: true });
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/fail-fast.git');
+    registerCheckoutRow(db, project.id, repoDir);
+    const unlinkedItem = createItem(db, {
+      kind: 'bug',
+      title: 'Unlinked bug without project',
+    }).item;
+
+    const fakeKettu: AgentRuntimePlugin = {
+      id: 'kettu',
+      displayName: 'Kettu',
+      capabilities: {
+        structuredOutput: 'cli_json_schema',
+        readOnlyMode: false,
+        enforcesReadOnlySandbox: false,
+        externalSessionSync: true,
+        sessionArchiving: true,
+        streamingEvents: false,
+        openDesktopApp: false,
+      },
+      async executeStage() {
+        throw new Error('runtime should not be invoked when preflight validation fails');
+      },
+    };
+
+    const beforeCount =
+      db.prepare<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM agent_session').get()?.cnt ?? 0;
+
+    await expect(
+      startManagedRuntimeSession(db, {
+        runtime: fakeKettu,
+        pluginId: 'youdao',
+        itemId: unlinkedItem.id,
+        projectKey: null,
+        cwd: repoDir,
+        origin: 'navmark_manual',
+        title: `${unlinkedItem.id} ${unlinkedItem.title}`,
+      }),
+    ).rejects.toThrow(/without a linked project/i);
+
+    await expect(
+      startManagedRuntimeSession(db, {
+        runtime: fakeKettu,
+        pluginId: 'youdao',
+        itemId: unlinkedItem.id,
+        projectKey: project.projectKey,
+        cwd: nonGitDir,
+        origin: 'navmark_manual',
+        title: `${unlinkedItem.id} ${unlinkedItem.title}`,
+      }),
+    ).rejects.toThrow(/not inside a Git repository/i);
+
+    const afterCount =
+      db.prepare<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM agent_session').get()?.cnt ?? 0;
+    expect(afterCount).toBe(beforeCount);
+  });
 });

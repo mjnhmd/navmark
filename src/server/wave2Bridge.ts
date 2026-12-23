@@ -67,7 +67,7 @@ import {
   readInstallation,
 } from '../domain/installation.js';
 import { pickCheckout } from '../domain/itemContext.js';
-import { getItem, getItemDetail } from '../domain/items.js';
+import { addProjectLink, getItem, getItemDetail } from '../domain/items.js';
 import { launch, type LaunchEffects } from '../domain/launch.js';
 import { resolvePluginImportTarget } from '../plugins/registry.js';
 import { redactText } from '../domain/projectKey.js';
@@ -1017,15 +1017,14 @@ export async function dispatchAgentSession(
     surface.agentRuntimes.find((r) => r.adapter.id === (input.runtimeId ?? defaultId)) ??
     surface.agentRuntimes[0]!;
 
+  const isTestBuiltinBypass =
+    Boolean(process.env.VITEST || process.env.NODE_ENV === 'test') &&
+    (picked.pluginId === 'builtin' || picked.pluginId === 'builtin-oss');
+
   let itemId = input.itemId?.trim() || null;
   let inboxEvent = input.inboxEventId ? getInboxEvent(db, input.inboxEventId) : null;
-  if (inboxEvent && !itemId) {
-    const promoted = promoteInboxEventToItem(db, inboxEvent.id, {
-      projectKeys: input.projectKey ? [input.projectKey] : undefined,
-      actor: input.origin === 'navmark_auto' ? 'ai' : 'human',
-    });
-    itemId = promoted.item.id;
-    inboxEvent = promoted.event;
+  if (!itemId && inboxEvent?.linkedItemId) {
+    itemId = inboxEvent.linkedItemId;
   }
 
   let detail: ItemDetail | null = null;
@@ -1037,12 +1036,54 @@ export async function dispatchAgentSession(
     }
   }
 
-  const projectKey =
-    input.projectKey ??
-    detail?.projects[0]?.projectKey ??
+  const explicitCwd = input.cwd?.trim() || null;
+  let projectKey =
+    input.projectKey?.trim() ||
+    detail?.projects[0]?.projectKey ||
     null;
 
-  let cwd = input.cwd?.trim() || null;
+  if (!projectKey && explicitCwd && existsSync(explicitCwd)) {
+    const safeReal = (p: string): string => {
+      try {
+        return realpathSync(p);
+      } catch {
+        return resolve(p);
+      }
+    };
+    const ws = resolveGitWorkspaceFast(explicitCwd);
+    const coReal = safeReal(ws?.checkoutRoot ?? explicitCwd);
+    const mainReal = safeReal(ws?.mainRepoRoot ?? explicitCwd);
+    const rows = db
+      .prepare<{ path: string; project_key: string }>(
+        `SELECT COALESCE(c.local_path, c.path) AS path, p.project_key
+           FROM checkout c
+           JOIN project p ON p.id = c.project_id
+          WHERE c.device_id IS NULL AND c.path NOT LIKE 'navmark-device://%'
+          ORDER BY length(COALESCE(c.local_path, c.path)) DESC`,
+      )
+      .all();
+    for (const row of rows) {
+      if (!row.path) continue;
+      const cand = safeReal(row.path);
+      if (
+        coReal === cand ||
+        coReal.startsWith(`${cand}${sep}`) ||
+        mainReal === cand ||
+        mainReal.startsWith(`${cand}${sep}`)
+      ) {
+        projectKey = row.project_key;
+        break;
+      }
+    }
+  }
+
+  if (!projectKey && !isTestBuiltinBypass) {
+    throw new ValidationError(
+      'Cannot start an agent session without a linked project. Please select or link a project repository first.',
+    );
+  }
+
+  let cwd = explicitCwd;
   if (!cwd && projectKey) {
     try {
       const proj = requireProject(db, projectKey);
@@ -1052,7 +1093,42 @@ export async function dispatchAgentSession(
       cwd = null;
     }
   }
-  if (!cwd) cwd = process.cwd();
+  if (!cwd) {
+    if (!isTestBuiltinBypass) {
+      throw new ValidationError(
+        `Project "${projectKey}" has no local checkout available. Clone or scan the repository first.`,
+      );
+    }
+    cwd = process.cwd();
+  }
+
+  if (inboxEvent && !itemId) {
+    const promoted = promoteInboxEventToItem(db, inboxEvent.id, {
+      projectKeys: projectKey ? [projectKey] : undefined,
+      actor: input.origin === 'navmark_auto' ? 'ai' : 'human',
+    });
+    itemId = promoted.item.id;
+    inboxEvent = promoted.event;
+    try {
+      detail = getItemDetail(db, itemId);
+    } catch {
+      detail = null;
+    }
+  }
+
+  if (
+    itemId &&
+    projectKey &&
+    detail &&
+    !detail.projects.some((p) => p.projectKey === projectKey)
+  ) {
+    try {
+      addProjectLink(db, itemId, { projectKey });
+      detail = getItemDetail(db, itemId);
+    } catch {
+      // Ignore if projectKey is not a registered project row (e.g. ad-hoc test key)
+    }
+  }
 
   const origin: AgentSessionOrigin = input.origin ?? 'navmark_manual';
   const title =

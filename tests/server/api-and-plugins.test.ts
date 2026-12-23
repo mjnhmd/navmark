@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +17,7 @@ import {
   triagePendingInboxEvents,
 } from '../../src/domain/inbox.js';
 import { readInstallation, writeInstallation } from '../../src/domain/installation.js';
-import { createItem } from '../../src/domain/items.js';
+import { createItem, getItemDetail } from '../../src/domain/items.js';
 import { addProjectByRemote } from '../../src/domain/projects.js';
 import { DEFAULT_PORT } from '../../src/domain/types.js';
 import {
@@ -1446,5 +1447,151 @@ describe('src/server HTTP API, plugin boundary fault-isolation & SPA serving', (
       await app.request('http://127.0.0.1:4790/api/inbox/events')
     ).json()) as { events: Array<{ title: string }> };
     expect(listJson.events.map((e) => e.title)).toEqual(['legitimate CI webhook']);
+  });
+
+  it('rejects external runtime dispatch without a linked project or local checkout, and auto-links selected project on start', async () => {
+    const repoDir = join(navHome, 'repos', 'pc-client');
+    mkdirSync(repoDir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir });
+    writeFileSync(join(repoDir, 'config.cpp'), 'int timeoutMs = 3000;\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir });
+
+    const project = addProjectByRemote(db!, 'https://gitlab.example.com/team/pc-client.git');
+    const now = new Date().toISOString();
+    db!.prepare(
+      `INSERT INTO checkout (project_id, kind, path, local_path, state, created_at, updated_at)
+       VALUES (?, 'clone', ?, ?, 'ok', ?, ?)`,
+    ).run(project.id, repoDir, repoDir, now, now);
+
+    const noCheckoutProject = addProjectByRemote(
+      db!,
+      'https://gitlab.example.com/team/no-checkout-repo.git',
+    );
+
+    const seenCwds: string[] = [];
+    const extPlugin: NavMarkPlugin = {
+      id: 'ext-kettu-test',
+      version: '0.1.0',
+      displayName: 'Ext Kettu Test',
+      agentRuntimes: [
+        {
+          id: 'kettu',
+          displayName: 'Kettu',
+          capabilities: {
+            structuredOutput: 'cli_json_schema',
+            readOnlyMode: false,
+            enforcesReadOnlySandbox: false,
+            externalSessionSync: true,
+            sessionArchiving: true,
+            streamingEvents: false,
+            openDesktopApp: false,
+          },
+          async executeStage<T>(req: { cwd: string }) {
+            seenCwds.push(req.cwd);
+            return {
+              externalSessionId: 'kettu-real-session-1',
+              structured: {
+                summary: 'Investigated timeout fallback',
+                rootCauseMechanism: '',
+                touchedFiles: [],
+                openedRuleIds: [],
+                detours: [],
+                wrongRepository: { detected: false, suggestedProjectKey: null, reason: '' },
+              } as unknown as T,
+              rawLastMessage: 'done',
+              usage: { promptTokens: 5, completionTokens: 5, cachedTokens: 0, estimated: false },
+            };
+          },
+        },
+      ],
+    };
+
+    registerInMemoryPlugins([extPlugin]);
+    const app = createApp(db!);
+    const localHeaders = {
+      'content-type': 'application/json',
+      host: '127.0.0.1:4790',
+      origin: 'http://127.0.0.1:4790',
+    };
+
+    // 1. Unlinked item + no projectKey -> 400 validation_error, zero zombie queued rows
+    const unlinked = createItem(db!, { kind: 'bug', title: 'config.cpp timeout fallback' }).item;
+    const res1 = await app.request('http://127.0.0.1:4790/api/sessions/start', {
+      method: 'POST',
+      headers: localHeaders,
+      body: JSON.stringify({ runtimeId: 'kettu', itemId: unlinked.id, useWorktree: 'never' }),
+    });
+    expect(res1.status).toBe(400);
+    expect(await res1.json()).toMatchObject({ code: 'validation_error' });
+
+    // 2. Inbox event dispatch without projectKey -> 400 validation_error, must NOT promote or mark processed
+    ingestInboxBatch(db!, 'popo', {
+      events: [
+        {
+          externalEventId: 'evt-no-proj',
+          title: 'Unbound inbox bug',
+          kind: 'bug',
+          firstTsMs: Date.now(),
+          lastTsMs: Date.now(),
+          inputFingerprint: 'fp-no-proj',
+        },
+      ],
+    });
+    const evRow = db!
+      .prepare<{ id: string }>(
+        "SELECT id FROM inbox_event WHERE external_event_id = 'evt-no-proj' LIMIT 1",
+      )
+      .get();
+    const evId = evRow!.id;
+    const res2 = await app.request(
+      `http://127.0.0.1:4790/api/inbox/events/${encodeURIComponent(evId)}/dispatch`,
+      {
+        method: 'POST',
+        headers: localHeaders,
+        body: JSON.stringify({ runtimeId: 'kettu', useWorktree: 'never' }),
+      },
+    );
+    expect(res2.status).toBe(400);
+    const evAfter = getInboxEvent(db!, evId);
+    expect(evAfter?.handlingStatus).toBe('pending');
+    expect(evAfter?.linkedItemId).toBeNull();
+
+    // 3. Project with no local checkout -> 400 validation_error (never silently falls back to process.cwd())
+    const res3 = await app.request('http://127.0.0.1:4790/api/sessions/start', {
+      method: 'POST',
+      headers: localHeaders,
+      body: JSON.stringify({
+        runtimeId: 'kettu',
+        itemId: unlinked.id,
+        projectKey: noCheckoutProject.projectKey,
+        useWorktree: 'never',
+      }),
+    });
+    expect(res3.status).toBe(400);
+    const sessionCountAfterErrors =
+      db!.prepare<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM agent_session').get()?.cnt ?? 0;
+    expect(sessionCountAfterErrors).toBe(0);
+
+    // 4. Selecting a valid project on an unlinked item auto-links the project and launches cleanly
+    const res4 = await app.request('http://127.0.0.1:4790/api/sessions/start', {
+      method: 'POST',
+      headers: localHeaders,
+      body: JSON.stringify({
+        runtimeId: 'kettu',
+        itemId: unlinked.id,
+        projectKey: project.projectKey,
+        useWorktree: 'never',
+      }),
+    });
+    expect(res4.status).toBe(201);
+    const res4Json = (await res4.json()) as { session: { sessionId: string; status: string } };
+    expect(res4Json.session.sessionId).toBe('kettu-real-session-1');
+    expect(res4Json.session.status).not.toBe('queued');
+    expect(realpathSync(seenCwds[0]!)).toBe(realpathSync(repoDir));
+    const updatedDetail = getItemDetail(db!, unlinked.id);
+    expect(updatedDetail.projects.map((p) => p.projectKey)).toContain(project.projectKey);
   });
 });

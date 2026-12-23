@@ -10,6 +10,7 @@ import {
   getAgentSessionDiffApi,
   getItemWorkbenchApi,
   getSessionEvalApi,
+  listProjects,
   listRuntimesApi,
   newIdempotencyKey,
   openRuntimeAppApi,
@@ -27,6 +28,7 @@ import {
   type ItemWorkbenchDetail,
   type LaunchTarget,
   type PluginLaunchTargetOption,
+  type ProjectSummary,
   type ReviewVerdict,
   type RuleEvaluation,
   type RuntimeDescriptorView,
@@ -101,6 +103,8 @@ export function ItemWorkbenchDrawer({
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedCwd, setSelectedCwd] = useState<string>('');
+  const [selectedProjectKey, setSelectedProjectKey] = useState<string>('');
+  const [availableProjects, setAvailableProjects] = useState<ProjectSummary[]>([]);
   const [worktreeMode, setWorktreeMode] = useState<WorktreeMode>('auto');
   const [runtimes, setRuntimes] = useState<RuntimeDescriptorView[]>([]);
   const [selectedRuntimeId, setSelectedRuntimeId] = useState<string>('');
@@ -196,6 +200,29 @@ export function ItemWorkbenchDrawer({
       .catch(() => {});
   }, [open, localLaunchEnabled]);
 
+  const needsProjectSelection =
+    Boolean(data) && (data?.checkouts?.length ?? 0) === 0 && !data?.defaultProjectKey;
+
+  useEffect(() => {
+    if (!open || !localLaunchEnabled || !needsProjectSelection) return;
+    let cancelled = false;
+    listProjects(false)
+      .then((res) => {
+        if (cancelled) return;
+        const withLocal = res.projects
+          .filter((p) => p.checkouts.some((c) => c.exists))
+          .sort((a, b) => {
+            if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+            return (a.displayName || a.projectKey).localeCompare(b.displayName || b.projectKey);
+          });
+        setAvailableProjects(withLocal);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, localLaunchEnabled, needsProjectSelection]);
+
   const triggerBriefRefresh = useCallback(
     async (targetId: string, force: boolean) => {
       setBriefRefreshing(true);
@@ -249,6 +276,7 @@ export function ItemWorkbenchDrawer({
     setTrackerCustomBody('');
     if (!initialData || initialData.item.id !== itemId) {
       setSelectedCwd('');
+      setSelectedProjectKey('');
       void loadDetail(itemId);
     }
     const raf =
@@ -515,15 +543,30 @@ export function ItemWorkbenchDrawer({
 
   const handleLaunchRuntime = async () => {
     if (!item) return;
+    const chosenCheckout =
+      checkouts.find((c) => c.path === selectedCwd) ?? checkouts[0] ?? null;
+    const effectiveProjectKey =
+      chosenCheckout?.projectKey ?? data?.defaultProjectKey ?? (selectedProjectKey || null);
+    if (!effectiveProjectKey) {
+      onNotice?.(
+        pick(
+          'Select a project repository before starting a session.',
+          '该事项尚未关联代码仓库，请先选择目标项目再发起会话。',
+        ),
+      );
+      return;
+    }
+    const chosenProject = availableProjects.find((p) => p.projectKey === effectiveProjectKey);
+    const effectiveCwd = needsProjectSelection
+      ? (chosenProject?.checkouts.find((c) => c.exists)?.path ?? null)
+      : (selectedCwd || data?.defaultCwd || null);
     setBusyAction('launch-runtime');
     try {
-      const chosenCheckout =
-        checkouts.find((c) => c.path === selectedCwd) ?? checkouts[0] ?? null;
       const res = await startAgentSessionApi({
         runtimeId: selectedRuntimeId || null,
         itemId: item.id,
-        projectKey: chosenCheckout?.projectKey ?? data?.defaultProjectKey ?? null,
-        cwd: selectedCwd || data?.defaultCwd || null,
+        projectKey: effectiveProjectKey,
+        cwd: effectiveCwd,
         title: `${item.id} ${item.title}`,
         prompt: customPrompt.trim() || null,
         useWorktree: worktreeMode,
@@ -531,6 +574,7 @@ export function ItemWorkbenchDrawer({
       });
       setShowLaunchForm(false);
       setCustomPrompt('');
+      setSelectedProjectKey('');
       onNotice?.(
         res.downgradedToReadonly
           ? pick(
@@ -1364,6 +1408,36 @@ export function ItemWorkbenchDrawer({
 
                 {(!activeSession || showLaunchForm) && localLaunchEnabled ? (
                   <div className="wb-launch-box">
+                    {needsProjectSelection ? (
+                      <div className="wb-checkout-row">
+                        <label htmlFor="wb-project-select" className="muted">
+                          {pick('Target repository', '目标仓库')}
+                        </label>
+                        <select
+                          id="wb-project-select"
+                          className="select mono"
+                          value={selectedProjectKey}
+                          onChange={(e) => setSelectedProjectKey(e.target.value)}
+                        >
+                          <option value="">
+                            {availableProjects.length > 0
+                              ? pick(
+                                  'Select a repository to link & start…',
+                                  '请先选择要关联的代码仓库…',
+                                )
+                              : pick(
+                                  'No local repositories available',
+                                  '暂无可用的本地代码仓库',
+                                )}
+                          </option>
+                          {availableProjects.map((p) => (
+                            <option key={p.projectKey} value={p.projectKey}>
+                              {p.alias ? `${p.alias} (${p.displayName || p.projectKey})` : p.displayName || p.projectKey}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : null}
                     {checkouts.length > 1 ? (
                       <div className="wb-checkout-row">
                         <label htmlFor="wb-checkout-select" className="muted">
@@ -1417,7 +1491,10 @@ export function ItemWorkbenchDrawer({
                       <button
                         type="button"
                         className="btn btn-primary"
-                        disabled={busyAction === 'launch-runtime'}
+                        disabled={
+                          busyAction === 'launch-runtime' ||
+                          (needsProjectSelection && !selectedProjectKey)
+                        }
                         onClick={() => void handleLaunchRuntime()}
                       >
                         {busyAction === 'launch-runtime'

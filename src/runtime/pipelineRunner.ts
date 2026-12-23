@@ -2932,8 +2932,15 @@ export async function startManagedRuntimeSession(
   }
 
   const gitRoot = findGitRepoRoot(opts.cwd);
-  if (!gitRoot || !projectKey) {
-    return createFallbackQueuedSession();
+  if (!projectKey) {
+    throw new ValidationError(
+      'Cannot start an agent session without a linked project. Please select or link a project repository first.',
+    );
+  }
+  if (!gitRoot) {
+    throw new ValidationError(
+      `Cannot start an agent session because the working directory is not inside a Git repository: ${opts.cwd}`,
+    );
   }
 
   // Idempotent in-flight guard: avoid double-launching concurrent sessions for the same item/event
