@@ -17,6 +17,7 @@ import {
   ANTIGRAVITY_HOOK_EVENTS,
   CODEX_HOOK_EVENTS,
 } from '../hooks/agentAdapters.js';
+import { stripJsoncCommentsAndTrailingCommas } from '../hooks/jsonc.js';
 import { AGENT_BLOCK_BEGIN, AGENT_BLOCK_END } from './agentInstructions.js';
 import {
   agentHome,
@@ -114,6 +115,34 @@ export function validateHooksJsonContent(
     }
   }
   return errs;
+}
+
+/**
+ * Validate a shared host settings file (`~/.claude/settings.json`, `~/.gemini/settings.json`)
+ * that may contain JSONC comments and may legitimately omit the optional `hooks` key.
+ */
+export function validateOptionalSettingsHooksJsonContent(
+  fileLabel: string,
+  rawJson: string,
+  validEvents: ReadonlySet<string>,
+): string[] {
+  if (!rawJson.trim()) return [];
+  let doc: unknown;
+  try {
+    doc = JSON.parse(stripJsoncCommentsAndTrailingCommas(rawJson));
+  } catch (exc) {
+    return [
+      `${fileLabel} is not valid JSON/JSONC: ${exc instanceof Error ? exc.message : String(exc)}`,
+    ];
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    return [`${fileLabel} root must be a JSON object`];
+  }
+  const obj = doc as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(obj, 'hooks') || obj.hooks === undefined) {
+    return [];
+  }
+  return validateHooksJsonContent(fileLabel, JSON.stringify({ hooks: obj.hooks }), validEvents);
 }
 
 export function validateAntigravityHooksJsonContent(
@@ -318,6 +347,17 @@ export function runAgentSurfaceDoctor(
           for (const err of validateAntigravityHooksJsonContent(
             agyHooksPath,
             readFileSync(agyHooksPath, 'utf8'),
+            spec.hookEvents,
+          )) {
+            issues.push({ agent: conn.name, severity: 'error', message: err });
+          }
+        }
+      } else if (conn.name === 'claude-code' || conn.name === 'gemini-cli') {
+        const settingsHooksPath = AGENT_ADAPTER_REGISTRY[conn.name].hooksConfigPath(home);
+        if (settingsHooksPath && existsSync(settingsHooksPath)) {
+          for (const err of validateOptionalSettingsHooksJsonContent(
+            settingsHooksPath,
+            readFileSync(settingsHooksPath, 'utf8'),
             spec.hookEvents,
           )) {
             issues.push({ agent: conn.name, severity: 'error', message: err });

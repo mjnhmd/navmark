@@ -35,6 +35,7 @@ import { basename, join, resolve } from 'node:path';
 
 import { tokenizeSearchText } from '../indexer/chunks.js';
 import { redactCredentials, stripPromptControlChars } from '../shared/redactor.js';
+import { evaluateContextPressure } from './contextPressure.js';
 import { resolveGitWorkspaceFast, type FastGitWorkspaceInfo } from './gitFast.js';
 import { logHookError } from './hookErrorLog.js';
 import {
@@ -1054,10 +1055,13 @@ export function processHookEvent(
       : '';
 
     const contextParts: string[] = [];
+    let didInjectCompactionBlock = false;
+    let currentCompactEpoch = 0;
 
     // Fast-path check: 0 folds / 0 tokenization when session has never compacted
     if (needsHotStateFoldForPrompt(navHome, harness, rawSessionId)) {
       const folded = foldHotSessionState(navHome, harness, rawSessionId, nowMs);
+      currentCompactEpoch = folded.cursor.compactEpoch;
       if (folded.cursor.compactEpoch > folded.cursor.injectedEpoch) {
         // Fallback compaction state delivery (mutually exclusive with Recall on this turn)
         const binding = readSessionBindingProjection(navHome, harness, rawSessionId);
@@ -1080,6 +1084,7 @@ export function processHookEvent(
         }
         if (rendered.block) {
           contextParts.push(rendered.block);
+          didInjectCompactionBlock = true;
         }
       } else if (
         folded.cursor.compactEpoch > 0 &&
@@ -1111,6 +1116,25 @@ export function processHookEvent(
             nowMs,
           );
         }
+      }
+    }
+
+    if (!didInjectCompactionBlock && transcriptPath) {
+      const binding = readSessionBindingProjection(navHome, harness, rawSessionId);
+      const { branchItem } = resolveCacheItemHint();
+      const pressureItemId =
+        mentionedItemId ?? binding?.boundItemId ?? branchItem?.id ?? cache?.activeItemId ?? null;
+      const pressure = evaluateContextPressure({
+        navmarkHome: navHome,
+        harness,
+        sessionId: rawSessionId,
+        transcriptPath,
+        compactEpoch: currentCompactEpoch,
+        activeItemId: pressureItemId,
+        nowMs,
+      });
+      if (pressure) {
+        contextParts.push(pressure.block);
       }
     }
 

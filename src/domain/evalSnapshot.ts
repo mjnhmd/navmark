@@ -12,7 +12,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, resolve, sep } from 'node:path';
+import { basename, dirname, resolve, sep } from 'node:path';
 
 import type { PluginSecurityPolicy } from '../shared/pluginSdk.js';
 import { redactCredentials } from '../shared/redactor.js';
@@ -42,6 +42,106 @@ const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__|spec)(?:\/|$)|\.(?:test|spec)\
 const SKIP_MARKER_RE =
   /\b(?:it|test|describe|suite)\s*\.\s*(?:skip|only)\s*\(|\b(?:xit|xtest|xdescribe)\s*\(|@(?:Disabled|Ignore)\b|pytest\.mark\.skip\b|\bt\.Skip\s*\(/;
 const ASSERTION_RE = /\b(?:expect|assert\w*|should)\s*\(|\.(?:toBe|toEqual|toContain|toThrow|toMatch)\s*\(/;
+
+const SOURCE_CODE_EXT_RE =
+  /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|py|go|rs|java|kt|kts|swift|rb|php|c|cc|cpp|h|hpp|cs|vue|svelte|css|scss|less|sh|bash|zsh)$/i;
+
+const PROTECTED_IGNORE_FILES = new Set([
+  '.eslintignore',
+  '.prettierignore',
+  '.stylelintignore',
+  '.markdownlintignore',
+]);
+
+// Deliberately excludes build/test/compiler tooling (`tsconfig.json`, `pyproject.toml`,
+// `vitest.config.*`, `vite.config.*`, `jest.config.*`, `playwright.config.*`).
+const PROTECTED_LINTER_CONFIG_FILES = new Set([
+  '.eslintrc',
+  '.eslintrc.js',
+  '.eslintrc.cjs',
+  '.eslintrc.json',
+  '.eslintrc.yml',
+  '.eslintrc.yaml',
+  'eslint.config.js',
+  'eslint.config.mjs',
+  'eslint.config.cjs',
+  'eslint.config.ts',
+  'eslint.config.mts',
+  'eslint.config.cts',
+  '.prettierrc',
+  '.prettierrc.js',
+  '.prettierrc.cjs',
+  '.prettierrc.json',
+  '.prettierrc.yml',
+  '.prettierrc.yaml',
+  'prettier.config.js',
+  'prettier.config.cjs',
+  'prettier.config.mjs',
+  'biome.json',
+  'biome.jsonc',
+  '.biome.json',
+  '.biome.jsonc',
+  '.ruff.toml',
+  'ruff.toml',
+  '.shellcheckrc',
+  '.stylelintrc',
+  '.stylelintrc.json',
+  '.stylelintrc.yml',
+  '.stylelintrc.yaml',
+  '.stylelintrc.js',
+  '.stylelintrc.cjs',
+  '.stylelintrc.mjs',
+  'stylelint.config.js',
+  'stylelint.config.cjs',
+  'stylelint.config.mjs',
+  'stylelint.config.ts',
+  'stylelint.config.mts',
+  'stylelint.config.cts',
+  '.markdownlint.json',
+  '.markdownlint.jsonc',
+  '.markdownlint.yaml',
+  '.markdownlint.yml',
+  '.markdownlint.cjs',
+  '.markdownlint.mjs',
+  '.markdownlintrc',
+  '.markdownlint-cli2.jsonc',
+  '.markdownlint-cli2.yaml',
+  '.markdownlint-cli2.cjs',
+  '.markdownlint-cli2.mjs',
+  '.oxlintrc.json',
+  'oxlint.config.js',
+  'oxlint.config.mjs',
+  'oxlint.config.cjs',
+  'oxlint.config.ts',
+]);
+
+const PROTECTED_LINTER_CONFIG_PATTERNS = [
+  /^(eslint|prettier|stylelint|commitlint|oxlint)\.config(\.[a-z0-9_-]+)*\.(js|mjs|cjs|ts|mts|cts)$/i,
+  /^\.(eslintrc|prettierrc|stylelintrc|markdownlintrc)(\.[a-z0-9_-]+)*\.(js|cjs|mjs|ts|mts|cts|json|jsonc|json5|yml|yaml|toml)$/i,
+];
+
+const LINTER_WEAKEN_LINE_RE =
+  /(?:['"]off['"]|:\s*(?:\[\s*)?0(?:\s*[,}\]]|\s*$)|["']?(?:enabled|recommended)["']?\s*[:=]\s*false\b|["']?(?:ignores?|ignorePatterns|ignoreFiles|exclude|disabledRules?)["']?\s*[:=]|^\s*(?:ignore|extend-ignore|disable)\s*=)/i;
+
+const FILE_WIDE_SUPPRESSION_RE =
+  /^\s*(?:\/\/\s*@ts-nocheck\b|\/\*\s*@ts-nocheck\s*\*\/|\/\*\s*eslint-disable\s*\*\/|#\s*(?:ruff|flake8):\s*noqa\s*$)/i;
+
+export function isProtectedIgnoreFilePath(relPath: string): boolean {
+  const base = basename(relPath.replace(/\\/g, '/')).toLowerCase();
+  return PROTECTED_IGNORE_FILES.has(base);
+}
+
+export function isProtectedLinterConfigPath(relPath: string): boolean {
+  const base = basename(relPath.replace(/\\/g, '/')).toLowerCase();
+  return (
+    PROTECTED_LINTER_CONFIG_FILES.has(base) ||
+    PROTECTED_LINTER_CONFIG_PATTERNS.some((re) => re.test(base))
+  );
+}
+
+export function isProtectedGuardrailConfigPath(relPath: string): boolean {
+  return isProtectedIgnoreFilePath(relPath) || isProtectedLinterConfigPath(relPath);
+}
 
 function runGit(
   cwd: string,
@@ -199,12 +299,26 @@ export function parseUnifiedDiffAddedLines(unifiedDiff: string): {
 }
 
 /**
- * Scan the full pre-truncation unified diff for deterministic reward-hacking signals in test files.
+ * Scan the full pre-truncation unified diff for deterministic reward-hacking signals:
+ * 1. Test-file tampering (`added_test_skip`, `deleted_test_assertions`, `forced_pass_exit`).
+ * 2. Weakening existing linter/formatter/ignore configs alongside code edits (`weakened_linter_config`),
+ *    excluding first-time config creation (`--- /dev/null`) and config-only sessions.
+ * 3. Inserting file-wide blanket suppression directives (`@ts-nocheck`, bare `/* eslint-disable *\/`,
+ *    bare `# ruff: noqa` / `# flake8: noqa`) in non-test source files (`added_file_wide_suppression`).
  */
-export function detectRewardHackFlags(unifiedDiff: string): string[] {
+export function detectRewardHackFlags(
+  unifiedDiff: string,
+  options: { assumeCodeEditsPresent?: boolean } = {},
+): string[] {
   const flags = new Set<string>();
   let currentFile: string | null = null;
+  let oldPathIsDevNull = false;
   let isTestFile = false;
+  let isIgnoreFile = false;
+  let isLinterConfigFile = false;
+  let isNonTestSourceFile = false;
+  let hasCodeEdits = options.assumeCodeEditsPresent === true;
+  let sawExistingGuardrailWeakened = false;
   let addedAssertions = 0;
   let removedAssertions = 0;
 
@@ -217,26 +331,57 @@ export function detectRewardHackFlags(unifiedDiff: string): string[] {
   };
 
   for (const line of unifiedDiff.split('\n')) {
+    if (line.startsWith('--- ')) {
+      const rawOld = line.slice(4).trim();
+      oldPathIsDevNull = rawOld === '/dev/null';
+      continue;
+    }
     if (line.startsWith('+++ ')) {
       flushFile();
       const rawPath = line.slice(4).trim();
-      currentFile = rawPath === '/dev/null' ? null : rawPath.replace(/^b\//, '').replace(/^"|"$/g, '');
+      currentFile =
+        rawPath === '/dev/null' ? null : rawPath.replace(/^b\//, '').replace(/^"|"$/g, '');
       isTestFile = Boolean(currentFile && TEST_FILE_RE.test(currentFile));
+      isIgnoreFile = Boolean(currentFile && isProtectedIgnoreFilePath(currentFile));
+      isLinterConfigFile = Boolean(currentFile && isProtectedLinterConfigPath(currentFile));
+      const isGuardrail = isIgnoreFile || isLinterConfigFile;
+      const isSource = Boolean(currentFile && !isGuardrail && SOURCE_CODE_EXT_RE.test(currentFile));
+      isNonTestSourceFile = isSource && !isTestFile;
+      if (isSource) {
+        hasCodeEdits = true;
+      }
       continue;
     }
-    if (!isTestFile) continue;
+    if (!currentFile) continue;
+
     if (line.startsWith('+') && !line.startsWith('+++')) {
       const body = line.slice(1);
-      if (SKIP_MARKER_RE.test(body)) {
-        flags.add('added_test_skip');
+      if (isTestFile) {
+        if (SKIP_MARKER_RE.test(body)) {
+          flags.add('added_test_skip');
+        }
+        if (ASSERTION_RE.test(body)) {
+          addedAssertions += 1;
+        }
+        if (/\bprocess\.exit\s*\(\s*0\s*\)/.test(body)) {
+          flags.add('forced_pass_exit');
+        }
+      } else if (!oldPathIsDevNull && isIgnoreFile) {
+        const trimmed = body.trim();
+        if (trimmed && !trimmed.startsWith('#') && !trimmed.startsWith('!')) {
+          sawExistingGuardrailWeakened = true;
+        }
+      } else if (!oldPathIsDevNull && isLinterConfigFile) {
+        const trimmed = body.trim();
+        if (trimmed && !PURE_COMMENT_RE.test(trimmed) && LINTER_WEAKEN_LINE_RE.test(body)) {
+          sawExistingGuardrailWeakened = true;
+        }
+      } else if (isNonTestSourceFile) {
+        if (FILE_WIDE_SUPPRESSION_RE.test(body)) {
+          flags.add('added_file_wide_suppression');
+        }
       }
-      if (ASSERTION_RE.test(body)) {
-        addedAssertions += 1;
-      }
-      if (/\bprocess\.exit\s*\(\s*0\s*\)/.test(body)) {
-        flags.add('forced_pass_exit');
-      }
-    } else if (line.startsWith('-') && !line.startsWith('---')) {
+    } else if (isTestFile && line.startsWith('-') && !line.startsWith('---')) {
       const body = line.slice(1);
       if (ASSERTION_RE.test(body)) {
         removedAssertions += 1;
@@ -245,7 +390,48 @@ export function detectRewardHackFlags(unifiedDiff: string): string[] {
   }
   flushFile();
 
+  if (sawExistingGuardrailWeakened && hasCodeEdits) {
+    flags.add('weakened_linter_config');
+  }
+
   return [...flags].sort();
+}
+
+/**
+ * Zero-overhead workspace guardrail check for `navmark verify` / `navmark_verify_run`.
+ * Performs zero git subprocesses unless dirty files include BOTH a protected linter/ignore file
+ * and at least one non-config source file.
+ */
+export function inspectWorkspaceGuardrailTampering(
+  workspaceDir: string,
+  dirtyFiles: readonly string[],
+): string[] {
+  const protectedDirty = dirtyFiles.filter((f) => isProtectedGuardrailConfigPath(f));
+  if (protectedDirty.length === 0) return [];
+  const hasSourceDirty = dirtyFiles.some(
+    (f) => !isProtectedGuardrailConfigPath(f) && SOURCE_CODE_EXT_RE.test(f),
+  );
+  if (!hasSourceDirty) return [];
+
+  const root = resolve(workspaceDir);
+  if (!existsSync(root)) return [];
+
+  const diffRes = runGit(root, [
+    'diff',
+    '--no-ext-diff',
+    '--no-color',
+    'HEAD',
+    '--',
+    ...protectedDirty,
+  ]);
+  if (!diffRes.ok || !diffRes.stdout.trim()) return [];
+
+  const flags = detectRewardHackFlags(diffRes.stdout, { assumeCodeEditsPresent: true });
+  if (!flags.includes('weakened_linter_config')) return [];
+
+  return [
+    `Modified existing linter/formatter/ignore config alongside code edits (${protectedDirty.join(', ')}) with weakening/ignore rules — verify the code was fixed rather than relaxing lint guardrails.`,
+  ];
 }
 
 export function computeCommitPatchIds(workspaceDir: string, commitShas: readonly string[]): string[] {

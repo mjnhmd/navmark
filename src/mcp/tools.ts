@@ -22,6 +22,7 @@ import { agentHome } from '../domain/agentIntegration.js';
 import { listAgentSessions } from '../domain/agentSessions.js';
 import { recordImplicitNegativeSample } from '../domain/correctionLoop.js';
 import { NotFoundError, ValidationError } from '../domain/errors.js';
+import { inspectWorkspaceGuardrailTampering } from '../domain/evalSnapshot.js';
 import { graphItemDetail } from '../domain/graph.js';
 import { nowIso } from '../domain/ids.js';
 import { navmarkHome } from '../domain/installation.js';
@@ -1334,6 +1335,10 @@ export async function executeMcpTool(
     }
 
     const postRm = captureWorkspaceRunmark(checkoutRoot);
+    const guardrailWarnings = inspectWorkspaceGuardrailTampering(
+      checkoutRoot,
+      Object.keys(postRm.dirtyFileHashes),
+    );
     const recordedCount = results.filter((r) => r.recorded === true).length;
     return {
       projectKey: proj.projectKey,
@@ -1342,6 +1347,7 @@ export async function executeMcpTool(
       allPassed,
       codeFingerprint: postRm.codeFingerprint,
       headSha: postRm.headSha,
+      ...(guardrailWarnings.length > 0 ? { guardrailWarnings } : {}),
       ...(recordedCount === 0
         ? {
             attestationWarning:

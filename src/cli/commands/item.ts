@@ -10,6 +10,7 @@ import { resolve } from 'node:path';
 import { openDb } from '../../db/index.js';
 import { deleteItem } from '../../domain/deleteItem.js';
 import { ValidationError } from '../../domain/errors.js';
+import { inspectWorkspaceGuardrailTampering } from '../../domain/evalSnapshot.js';
 import { buildHandoff, writeHandoff } from '../../domain/handoff.js';
 import { nowIso } from '../../domain/ids.js';
 import { configuredDbPath } from '../../domain/installation.js';
@@ -185,17 +186,30 @@ export async function runVerifySubcommand(
       checks.push(recorded);
     }
 
+    const postRm = captureWorkspaceRunmark(checkout.path);
+    const guardrailWarnings = inspectWorkspaceGuardrailTampering(
+      checkout.path,
+      Object.keys(postRm.dirtyFileHashes),
+    );
+
     emitOutput(
       io,
       jsonMode,
-      { itemId: detail.id, projectKey: project.projectKey, allPassed: !anyFailed, checks },
+      {
+        itemId: detail.id,
+        projectKey: project.projectKey,
+        allPassed: !anyFailed,
+        checks,
+        ...(guardrailWarnings.length > 0 ? { guardrailWarnings } : {}),
+      },
       () =>
-        checks
-          .map(
+        [
+          ...checks.map(
             (c) =>
               `[${c.result.toUpperCase()} · ${c.attestationTier}] ${c.checkName} (sha=${c.runmarkSha?.slice(0, 8) ?? 'n/a'})`,
-          )
-          .join('\n'),
+          ),
+          ...guardrailWarnings.map((w) => `[GUARDRAIL WARNING] ${w}`),
+        ].join('\n'),
     );
     return anyFailed ? 1 : 0;
   } finally {

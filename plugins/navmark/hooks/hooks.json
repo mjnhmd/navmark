@@ -61,6 +61,16 @@
           }
         ]
       }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/dist/hook-entry.mjs\" SessionEnd"
+          }
+        ]
+      }
     ]
   }
 }

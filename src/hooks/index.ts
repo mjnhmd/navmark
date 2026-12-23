@@ -5,6 +5,18 @@
 export const HOOKS_MODULE_READY = true;
 
 export {
+  evaluateContextPressure,
+  readLatestTranscriptUsage,
+  resolveContextGateConfig,
+  resolveContextWindow,
+  type ContextGateMode,
+  type ContextPressureEvaluation,
+  type ContextPressureTier,
+  type ResolvedContextWindow,
+  type TranscriptUsageSnapshot,
+} from './contextPressure.js';
+
+export {
   resolveGitWorkspaceFast,
   type FastGitWorkspaceInfo,
 } from './gitFast.js';
