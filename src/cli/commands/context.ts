@@ -11,6 +11,7 @@ import { listItems } from '../../domain/items.js';
 import { searchProjectKnowledge } from '../../domain/knowledgeSearch.js';
 import { resolveProject } from '../../domain/projects.js';
 import { getResumeReport } from '../../domain/resume.js';
+import { drainPendingHookSpoolIfAny } from '../../server/wave2Bridge.js';
 import { getNumberFlag, getStringFlag, hasFlag, type ParsedArgs } from '../args.js';
 import { emitOutput, type CliIo } from '../output.js';
 
@@ -18,6 +19,7 @@ export async function runResumeCommand(parsed: ParsedArgs, io: CliIo): Promise<n
   const jsonMode = hasFlag(parsed, 'json');
   const db = openDb(configuredDbPath());
   try {
+    await drainPendingHookSpoolIfAny(db);
     const report = getResumeReport(db);
     emitOutput(io, jsonMode, report, () => {
       if (report.isEmpty || !report.focus) {
@@ -50,6 +52,7 @@ export async function runContextCommand(parsed: ParsedArgs, io: CliIo): Promise<
 
   const db = openDb(configuredDbPath());
   try {
+    await drainPendingHookSpoolIfAny(db);
     const resolvedProj = rawProject ? resolveProject(db, rawProject) : null;
     const projectKey = resolvedProj?.projectKey ?? rawProject;
 

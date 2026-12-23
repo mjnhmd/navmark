@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 import { openDb, openHistoryDb, type Db } from '../db/index.js';
 import { NotFoundError } from '../domain/errors.js';
+import { drainPendingSpoolIfAny } from '../hooks/spoolDrainer.js';
 import { redactText } from '../shared/redactor.js';
 import {
   executeMcpTool,
@@ -53,6 +54,8 @@ export interface NavmarkMcpServerOptions {
 export class NavmarkMcpServer {
   readonly windowManager: McpObservationWindowManager;
   private readonly env: McpExecutionEnv;
+  private spoolTimer: ReturnType<typeof setInterval> | null = null;
+  private spoolDrainInFlight = false;
 
   constructor(options: NavmarkMcpServerOptions) {
     const defaultCwd = options.cwd ?? process.cwd();
@@ -74,11 +77,36 @@ export class NavmarkMcpServer {
     };
   }
 
+  private triggerSpoolDrain(): void {
+    if (this.spoolDrainInFlight) return;
+    this.spoolDrainInFlight = true;
+    void drainPendingSpoolIfAny(this.env.db, {
+      navmarkHome: this.env.navmarkHome,
+      userHome: this.env.userHome,
+    })
+      .catch(() => {
+        // non-fatal: fail-open if DB is busy or spool locked by `serve`
+      })
+      .finally(() => {
+        this.spoolDrainInFlight = false;
+      });
+  }
+
   start(): void {
     this.windowManager.startBackgroundMonitor();
+    // Consume pending hook spool events even when `navmark serve` is not running.
+    this.triggerSpoolDrain();
+    if (!this.spoolTimer) {
+      this.spoolTimer = setInterval(() => this.triggerSpoolDrain(), 15_000);
+      this.spoolTimer.unref?.();
+    }
   }
 
   async close(): Promise<void> {
+    if (this.spoolTimer) {
+      clearInterval(this.spoolTimer);
+      this.spoolTimer = null;
+    }
     this.windowManager.stopBackgroundMonitor();
     await this.windowManager.settleActiveWindow();
   }

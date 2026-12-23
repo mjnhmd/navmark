@@ -26,9 +26,12 @@ import {
 import { getSessionHarvest } from '../../src/domain/sessionHarvest.js';
 import { runAgentSurfaceDoctor } from '../../src/domain/surfaceDoctor.js';
 import {
+  acquireDrainLock,
   connectAgentHooks,
   disconnectAgentHooks,
+  drainPendingSpoolIfAny,
   drainSpoolEvents,
+  hasPendingSpoolEvents,
   inspectAgentHooks,
   resolveGitWorkspaceFast,
   spoolEventsDir,
@@ -600,5 +603,57 @@ describe('Zero-Prompt Passive Lifecycle Hooks (<50ms Standalone Bundle & Anti-Ha
     await drainSpoolEvents(db, { navmarkHome: navHome, settleAbandonedAfterMs: 0 });
     expect(getAgentSession(db, 'sess-no-fallback')?.settled).toBe(false);
     expect(project.projectKey).toBeTruthy();
+  });
+
+  it('never steals a live PID drain lock after 15s, reclaims dead PIDs, and supports fast-path spool drain (A3)', async () => {
+    const lockPath = join(navHome, 'spool', 'drain.lock');
+    mkdirSync(join(navHome, 'spool'), { recursive: true });
+
+    // Simulate a live drainer holding the lock for 30s (previously stolen at 15s)
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: process.pid, token: 'holder-a', acquiredAtMs: Date.now() - 30_000 }),
+      'utf8',
+    );
+    expect(acquireDrainLock(lockPath)).toBeNull();
+    // Existing lock file must still belong to holder-a
+    const stillHeld = JSON.parse(readFileSync(lockPath, 'utf8')) as { token: string };
+    expect(stillHeld.token).toBe('holder-a');
+
+    // Simulate a dead PID lock — must be reclaimed cleanly
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: 999_999_999, token: 'dead-holder', acquiredAtMs: Date.now() - 1000 }),
+      'utf8',
+    );
+    const release = acquireDrainLock(lockPath);
+    expect(release).not.toBeNull();
+
+    // If another lock file replaces it before release, releasing stale closure must NOT unlink the new owner's lock
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: process.pid, token: 'other-owner', acquiredAtMs: Date.now() }),
+      'utf8',
+    );
+    release?.();
+    expect(existsSync(lockPath)).toBe(true);
+    rmSync(lockPath, { force: true });
+
+    // Fast-path spool check returns false/0 when empty, and drains when a spool event arrives
+    expect(hasPendingSpoolEvents({ navmarkHome: navHome })).toBe(false);
+    expect(await drainPendingSpoolIfAny(db, { navmarkHome: navHome })).toBe(0);
+
+    const repoDir = join(tempDir, 'repos', 'a3-spool-repo');
+    initTestGitRepo(repoDir, { 'src/index.ts': 'export const a = 1;\n' });
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/a3-spool.git');
+    registerCheckoutRow(db, project.id, repoDir);
+    syncFastProjectCache(db, project.projectKey);
+
+    runHookProcess('SessionStart', { session_id: 'sess-a3-drain', cwd: repoDir });
+    expect(hasPendingSpoolEvents({ navmarkHome: navHome })).toBe(true);
+    const processed = await drainPendingSpoolIfAny(db, { navmarkHome: navHome });
+    expect(processed).toBeGreaterThanOrEqual(1);
+    expect(hasPendingSpoolEvents({ navmarkHome: navHome })).toBe(false);
+    expect(getAgentSession(db, 'sess-a3-drain')).not.toBeNull();
   });
 });

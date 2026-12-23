@@ -53,13 +53,17 @@ export function openHistoryDb(
 }
 
 export function migrate(db: Db): void {
-  const fresh = !tableExists(db, 'schema_meta');
-  if (fresh) {
-    db.exec(SCHEMA_SQL);
-    writeMeta(db, 'schema_version', String(SCHEMA_VERSION));
-    writeMeta(db, 'doc_fts_v4_backfilled', '1');
-    writeMeta(db, 'schema_updated_at', new Date().toISOString());
-    return;
+  if (!tableExists(db, 'schema_meta')) {
+    let initialized = false;
+    withTx(db, () => {
+      if (tableExists(db, 'schema_meta')) return;
+      db.exec(SCHEMA_SQL);
+      writeMeta(db, 'schema_version', String(SCHEMA_VERSION));
+      writeMeta(db, 'doc_fts_v4_backfilled', '1');
+      writeMeta(db, 'schema_updated_at', new Date().toISOString());
+      initialized = true;
+    });
+    if (initialized) return;
   }
 
   const current = Number(readMeta(db, 'schema_version') ?? 1);
@@ -373,13 +377,17 @@ export function backfillHistoryFtsV2(historyDb: Db, batchSize = 500): number {
 }
 
 export function migrateHistoryDb(db: Db): void {
-  const fresh = !tableExists(db, 'history_meta');
-  if (fresh) {
-    db.exec(HISTORY_SCHEMA_SQL);
-    writeHistoryMeta(db, 'schema_version', String(HISTORY_SCHEMA_VERSION));
-    writeHistoryMeta(db, 'fts_v2_backfilled', '1');
-    writeHistoryMeta(db, 'schema_updated_at', new Date().toISOString());
-    return;
+  if (!tableExists(db, 'history_meta')) {
+    let initialized = false;
+    withTx(db, () => {
+      if (tableExists(db, 'history_meta')) return;
+      db.exec(HISTORY_SCHEMA_SQL);
+      writeHistoryMeta(db, 'schema_version', String(HISTORY_SCHEMA_VERSION));
+      writeHistoryMeta(db, 'fts_v2_backfilled', '1');
+      writeHistoryMeta(db, 'schema_updated_at', new Date().toISOString());
+      initialized = true;
+    });
+    if (initialized) return;
   }
 
   const current = Number(readHistoryMeta(db, 'schema_version') ?? 1);

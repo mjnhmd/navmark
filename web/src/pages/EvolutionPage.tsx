@@ -21,6 +21,7 @@ import {
   listNegativeSamplesApi,
   listTuningNotesApi,
   listWorktreesApi,
+  mergeWorktreeApi,
   openRuntimeAppApi,
   retireCandidateRulesApi,
   retireRuleApi,
@@ -1433,22 +1434,62 @@ export function EvolutionPage({
                         {pick(`${wt.dirtyCount} dirty`, `脏文件 ${wt.dirtyCount}`)}
                       </span>
                     ) : null}
-                    <button
-                      type="button"
-                      className="btn btn-quiet"
-                      onClick={() =>
-                        void cleanupWorktreeApi(wt.id, { force: false })
-                          .then(() => {
-                            onNotice?.(
-                              pick(`Cleaned worktree #${wt.id}`, `已清理 Worktree #${wt.id}`),
-                            );
-                            void loadAll();
-                          })
-                          .catch((err) => onNotice?.(describeError(err).text))
-                      }
-                    >
-                      {pick('Reclaim', '安全回收')}
-                    </button>
+                    <span className="evo-inline-btns">
+                      {wt.branch ? (
+                        <button
+                          type="button"
+                          className="btn btn-quiet"
+                          disabled={busyKey === `wt:merge:${wt.id}` || wt.dirtyCount > 0}
+                          title={
+                            wt.dirtyCount > 0
+                              ? pick(
+                                  'Commit or discard dirty files before merging locally',
+                                  '请先提交或清理脏文件再执行本地合并',
+                                )
+                              : pick(
+                                  `Merge ${wt.branch} into ${wt.baseBranch ?? 'base branch'} locally (never pushes)`,
+                                  `将 ${wt.branch} 合并到本地 ${wt.baseBranch ?? '基线分支'}（不推送远端）`,
+                                )
+                          }
+                          onClick={() => {
+                            setBusyKey(`wt:merge:${wt.id}`);
+                            void mergeWorktreeApi(wt.id, { cleanupAfterMerge: true })
+                              .then((res) => {
+                                onNotice?.(
+                                  pick(
+                                    `Merged ${res.sourceBranch} locally into ${res.targetBranch} (${res.mergedCommitSha.slice(0, 8)})`,
+                                    `已将 ${res.sourceBranch} 合并到本地 ${res.targetBranch}（${res.mergedCommitSha.slice(0, 8)}）`,
+                                  ),
+                                );
+                                void loadAll();
+                              })
+                              .catch((err) => onNotice?.(describeError(err).text))
+                              .finally(() => setBusyKey(null));
+                          }}
+                        >
+                          {busyKey === `wt:merge:${wt.id}`
+                            ? pick('Merging...', '合并中…')
+                            : pick('Merge Locally', '本地合并')}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="btn btn-quiet"
+                        disabled={busyKey === `wt:merge:${wt.id}`}
+                        onClick={() =>
+                          void cleanupWorktreeApi(wt.id, { force: false })
+                            .then(() => {
+                              onNotice?.(
+                                pick(`Cleaned worktree #${wt.id}`, `已清理 Worktree #${wt.id}`),
+                              );
+                              void loadAll();
+                            })
+                            .catch((err) => onNotice?.(describeError(err).text))
+                        }
+                      >
+                        {pick('Reclaim', '安全回收')}
+                      </button>
+                    </span>
                   </li>
                 ))}
               </ul>

@@ -29,6 +29,8 @@ import {
   type WorktreePolicy,
 } from '../domain/agentSessions.js';
 import { recordAutomationStep } from '../domain/automationAudit.js';
+import { NotFoundError, ValidationError } from '../domain/errors.js';
+import { nowIso } from '../domain/ids.js';
 import { installationHome } from '../domain/installation.js';
 import type { ManagedWorktreeRecord } from '../domain/types.js';
 import { resolveGitWorkspaceFast } from '../hooks/gitFast.js';
@@ -444,5 +446,210 @@ export async function acquireExecutionWorkspace(
     downgradeReason: null,
     dirtyCheckoutFiles,
     managedWorktree,
+  };
+}
+
+export interface MergeManagedWorktreeOptions {
+  /** Local target branch to merge into. Defaults to the worktree's recorded base branch. */
+  targetBranch?: string;
+  /** Remove the managed worktree and its merged branch after a clean local merge (default: true). */
+  cleanupAfterMerge?: boolean;
+  runId?: string | null;
+}
+
+export interface MergeManagedWorktreeResult {
+  worktree: ManagedWorktreeRecord;
+  sourceBranch: string;
+  targetBranch: string;
+  mergedCommitSha: string;
+  commitsMerged: number;
+  fastForward: boolean;
+  cleanedUp: boolean;
+}
+
+/**
+ * Strictly LOCAL merge of a managed worktree's committed changes back into its target local branch.
+ *
+ * Hard Safety Invariants:
+ * - Never runs `git push` or touches any remote ref.
+ * - Refuses if either the managed worktree or the target repository checkout has uncommitted changes.
+ * - Refuses to silently switch branches in the user's primary checkout.
+ * - Immediately runs `git merge --abort` on conflict so the target checkout is never left half-merged.
+ */
+export async function mergeManagedWorktree(
+  db: Db,
+  idOrPath: number | string,
+  options: MergeManagedWorktreeOptions = {},
+): Promise<MergeManagedWorktreeResult> {
+  const candidates = listManagedWorktrees(db, { status: 'all' });
+  const record =
+    typeof idOrPath === 'number'
+      ? candidates.find((w) => w.id === idOrPath)
+      : candidates.find((w) => resolve(w.worktreePath) === resolve(idOrPath));
+  if (!record) {
+    throw new NotFoundError('Managed worktree not found');
+  }
+  if (record.status === 'cleaned' || record.status === 'missing') {
+    throw new ValidationError(`Worktree #${record.id} is already ${record.status}`);
+  }
+  if (!existsSync(record.worktreePath)) {
+    throw new ValidationError(`Worktree directory no longer exists: ${record.worktreePath}`);
+  }
+  const sourceBranch = record.branch?.trim();
+  if (!sourceBranch) {
+    throw new ValidationError(`Worktree #${record.id} has no recorded branch to merge`);
+  }
+
+  const wtDirty = await listDirtyFiles(record.worktreePath);
+  if (wtDirty.length > 0) {
+    const now = nowIso();
+    db.prepare(
+      `UPDATE managed_worktree
+          SET status = 'stale_dirty', dirty_count = ?, dirty_files_json = ?, last_checked_at = ?, updated_at = ?
+        WHERE id = ?`,
+    ).run(wtDirty.length, JSON.stringify(wtDirty.slice(0, 50)), now, now, record.id);
+    throw new ValidationError(
+      `Worktree has ${wtDirty.length} uncommitted file(s). Commit or discard them before merging locally.`,
+    );
+  }
+
+  const mainDirty = await listDirtyFiles(record.repoRoot);
+  if (mainDirty.length > 0) {
+    throw new ValidationError(
+      `Main repository checkout has ${mainDirty.length} uncommitted file(s); commit or stash them before merging worktree.`,
+    );
+  }
+
+  const mainBranchRes = await execGitAsync(
+    record.repoRoot,
+    ['rev-parse', '--abbrev-ref', 'HEAD'],
+    5_000,
+  );
+  const currentMainBranch = mainBranchRes.ok ? mainBranchRes.stdout.trim() : '';
+  const rawTarget = (options.targetBranch?.trim() || record.baseBranch?.trim() || '').replace(
+    /^origin\//,
+    '',
+  );
+  const targetBranch =
+    rawTarget && rawTarget !== 'HEAD' ? rawTarget : currentMainBranch;
+  if (!targetBranch || targetBranch === 'HEAD') {
+    throw new ValidationError(
+      'Unable to determine local target branch (repository is on detached HEAD); pass targetBranch explicitly.',
+    );
+  }
+  if (targetBranch === sourceBranch) {
+    throw new ValidationError(`Source and target branch are identical ('${sourceBranch}').`);
+  }
+
+  const targetRefCheck = await execGitAsync(
+    record.repoRoot,
+    ['show-ref', '--verify', '--quiet', `refs/heads/${targetBranch}`],
+    4_000,
+  );
+  if (!targetRefCheck.ok) {
+    throw new ValidationError(`Local target branch '${targetBranch}' does not exist.`);
+  }
+  if (currentMainBranch !== targetBranch) {
+    throw new ValidationError(
+      `Main repository is currently on '${currentMainBranch || 'detached HEAD'}', not '${targetBranch}'. Switch '${record.repoRoot}' to '${targetBranch}' or specify targetBranch='${currentMainBranch}'.`,
+    );
+  }
+
+  const aheadRes = await execGitAsync(
+    record.repoRoot,
+    ['rev-list', '--count', `${targetBranch}..${sourceBranch}`],
+    5_000,
+  );
+  const commitsMerged = aheadRes.ok ? Number.parseInt(aheadRes.stdout.trim(), 10) : 0;
+  if (!Number.isFinite(commitsMerged) || commitsMerged <= 0) {
+    throw new ValidationError(
+      `Worktree branch '${sourceBranch}' has 0 commits ahead of '${targetBranch}'; nothing to merge (use cleanup/reclaim instead).`,
+    );
+  }
+
+  const mergeRes = await execGitAsync(
+    record.repoRoot,
+    ['merge', '--no-edit', sourceBranch],
+    30_000,
+  );
+  if (!mergeRes.ok) {
+    await execGitAsync(record.repoRoot, ['merge', '--abort'], 10_000);
+    const reason = `Local merge of '${sourceBranch}' into '${targetBranch}' conflicted and was aborted cleanly. Run 'git -C "${record.repoRoot}" merge ${sourceBranch}' to resolve manually.`;
+    recordAutomationStep(db, {
+      runId: options.runId ?? null,
+      stage: 'guard',
+      module: 'agent_execution',
+      action: 'worktree_merge_conflict_aborted',
+      targetKind: record.itemId ? 'item' : 'project',
+      targetId: record.itemId ?? record.projectKey,
+      title: `Worktree #${record.id} merge conflict aborted`,
+      reason,
+      outputJson: {
+        worktreeId: record.id,
+        sourceBranch,
+        targetBranch,
+        stderr: mergeRes.stderr.slice(0, 400),
+      },
+      status: 'warning',
+    });
+    throw new ValidationError(reason);
+  }
+
+  const headRes = await execGitAsync(record.repoRoot, ['rev-parse', 'HEAD'], 4_000);
+  const mergedCommitSha = headRes.ok ? headRes.stdout.trim() : '';
+  const fastForward = /Fast-forward/i.test(mergeRes.stdout);
+
+  let updatedWorktree: ManagedWorktreeRecord = record;
+  let cleanedUp = false;
+  if (options.cleanupAfterMerge !== false) {
+    updatedWorktree = await cleanupManagedWorktree(db, record.id, {
+      force: false,
+      reason: `Merged locally into ${targetBranch} (${mergedCommitSha.slice(0, 12)})`,
+    });
+    cleanedUp = updatedWorktree.status === 'cleaned';
+    if (cleanedUp) {
+      // Safe delete (-d only deletes branches already merged into HEAD)
+      await execGitAsync(record.repoRoot, ['branch', '-d', sourceBranch], 5_000);
+    }
+  } else {
+    const now = nowIso();
+    db.prepare(
+      `UPDATE managed_worktree
+          SET status = 'ready_cleanup', clean_reason = ?, updated_at = ?
+        WHERE id = ?`,
+    ).run(`Merged locally into ${targetBranch} (${mergedCommitSha.slice(0, 12)})`, now, record.id);
+    const refreshed = listManagedWorktrees(db, { status: 'all' }).find((w) => w.id === record.id);
+    if (refreshed) updatedWorktree = refreshed;
+  }
+
+  recordAutomationStep(db, {
+    runId: options.runId ?? null,
+    stage: 'decide',
+    module: 'agent_execution',
+    action: 'worktree_merged_locally',
+    targetKind: record.itemId ? 'item' : 'project',
+    targetId: record.itemId ?? record.projectKey,
+    title: `Merged worktree #${record.id} (${sourceBranch}) into ${targetBranch}`,
+    reason: `Merged ${commitsMerged} commit(s) locally (${fastForward ? 'fast-forward' : 'merge commit'} ${mergedCommitSha.slice(0, 12)}); remote untouched.`,
+    outputJson: {
+      worktreeId: record.id,
+      sourceBranch,
+      targetBranch,
+      mergedCommitSha,
+      commitsMerged,
+      fastForward,
+      cleanedUp,
+    },
+    status: 'ok',
+  });
+
+  return {
+    worktree: updatedWorktree,
+    sourceBranch,
+    targetBranch,
+    mergedCommitSha,
+    commitsMerged,
+    fastForward,
+    cleanedUp,
   };
 }

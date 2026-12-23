@@ -47,6 +47,7 @@ import {
   revertSessionChanges,
 } from '../../domain/workspaceGitReview.js';
 import { abortManagedRuntimeSession } from '../../runtime/pipelineRunner.js';
+import { mergeManagedWorktree } from '../../runtime/worktreeManager.js';
 import { isOwnMachineRequest } from '../access.js';
 import {
   createPluginContext,
@@ -759,6 +760,24 @@ export function createSessionRoutes(db: Db): Hono {
       ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
     });
     return c.json({ worktree, quota: getWorktreeQuotaSummary(db) });
+  });
+
+  api.post('/worktrees/:id/merge', async (c) => {
+    if (!isOwnMachineRequest(c)) return localOnly(c);
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      throw new ValidationError('Worktree ID must be a positive integer');
+    }
+    const body = await readBody(c).catch(() => ({} as Body));
+    const result = await mergeManagedWorktree(db, id, {
+      ...(typeof body.targetBranch === 'string' && body.targetBranch.trim()
+        ? { targetBranch: body.targetBranch.trim() }
+        : {}),
+      ...(typeof body.cleanupAfterMerge === 'boolean'
+        ? { cleanupAfterMerge: body.cleanupAfterMerge }
+        : {}),
+    });
+    return c.json({ ...result, quota: getWorktreeQuotaSummary(db) });
   });
 
   return api;

@@ -18,8 +18,11 @@ export {
 } from './hookEntry.js';
 
 export {
+  acquireDrainLock,
   attachPassiveSessionEvidenceToItem,
+  drainPendingSpoolIfAny,
   drainSpoolEvents,
+  hasPendingSpoolEvents,
   spoolEventsDir,
   startSpoolDrainWorker,
   syncSessionBindingProjection,

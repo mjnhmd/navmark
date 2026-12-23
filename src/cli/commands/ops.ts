@@ -30,12 +30,26 @@ import {
   type PluginCheckReport,
 } from '../../plugins/scaffolder.js';
 import {
+  cleanupManagedWorktree,
+  getWorktreeQuotaSummary,
+  listManagedWorktrees,
+  mergeManagedWorktree,
+} from '../../runtime/worktreeManager.js';
+import {
   drainHookSpoolSafe,
+  drainPendingHookSpoolIfAny,
   getActivePluginSurface,
   listTrackerCommentHistoryViaPlugins,
   syncItemTrackerCommentViaPlugins,
 } from '../../server/wave2Bridge.js';
-import { getListFlag, getNumberFlag, getStringFlag, hasFlag, type ParsedArgs } from '../args.js';
+import {
+  flagIsFalse,
+  getListFlag,
+  getNumberFlag,
+  getStringFlag,
+  hasFlag,
+  type ParsedArgs,
+} from '../args.js';
 import { emitOutput, formatTable, type CliIo } from '../output.js';
 
 function summarizeCheckSlots(slots: PluginCheckReport['slots']): string {
@@ -295,6 +309,10 @@ export async function runDoctorCommand(parsed: ParsedArgs, io: CliIo): Promise<n
       return 0;
     }
 
+    if (db) {
+      await drainPendingHookSpoolIfAny(db);
+    }
+
     const driver =
       db?.driverKind ??
       (process.env.NAVMARK_SQLITE_DRIVER === 'node' ? 'node:sqlite' : 'better-sqlite3');
@@ -505,10 +523,7 @@ export async function runExportCommand(parsed: ParsedArgs, io: CliIo): Promise<n
   const outPath = getStringFlag(parsed, 'out');
   const db = openDb(configuredDbPath());
   try {
-    const content =
-      format === 'json'
-        ? `${JSON.stringify(exportJson(db), null, 2)}\n`
-        : exportMarkdown(db);
+    const content = format === 'json' ? exportJson(db) : exportMarkdown(db);
     if (outPath) {
       const abs = resolve(outPath);
       mkdirSync(dirname(abs), { recursive: true });
@@ -613,6 +628,98 @@ export async function runInternalDrainCommand(parsed: ParsedArgs, io: CliIo): Pr
       emitOutput(io, true, { ok: true, drained });
     }
     return 0;
+  } finally {
+    db.close();
+  }
+}
+
+export async function runWorktreeCommand(parsed: ParsedArgs, io: CliIo): Promise<number> {
+  const jsonMode = hasFlag(parsed, 'json');
+  const sub = (parsed.positionals[0] ?? 'list').toLowerCase();
+  const rest = parsed.positionals.slice(1);
+  const db = openDb(configuredDbPath());
+  try {
+    if (sub === 'list' || sub === 'ls') {
+      const projectKey = getStringFlag(parsed, 'project');
+      const includeAll = hasFlag(parsed, 'all');
+      const statusFlag = getStringFlag(parsed, 'status');
+      let worktrees = listManagedWorktrees(db, {
+        ...(projectKey ? { projectKey } : {}),
+        status: (statusFlag as 'active' | 'ready_cleanup' | 'stale_dirty' | 'cleaned' | 'missing' | 'all') ?? 'all',
+      });
+      if (!statusFlag && !includeAll) {
+        worktrees = worktrees.filter((w) => w.status !== 'cleaned' && w.status !== 'missing');
+      }
+      const quota = getWorktreeQuotaSummary(db);
+      emitOutput(io, jsonMode, { worktrees, quota }, () => {
+        if (worktrees.length === 0) {
+          return `No active managed worktrees (${quota.activeManagedWorktrees}/${quota.maxGlobalWorktrees} global quota).`;
+        }
+        return [
+          formatTable(
+            ['ID', 'Status', 'Project', 'Branch -> Base', 'Dirty', 'Path'],
+            worktrees.map((w) => [
+              String(w.id),
+              w.status,
+              w.projectKey,
+              `${w.branch ?? '-'} -> ${w.baseBranch ?? '-'}`,
+              String(w.dirtyCount),
+              w.worktreePath,
+            ]),
+          ),
+          `Quota: ${quota.activeManagedWorktrees}/${quota.maxGlobalWorktrees} active`,
+        ].join('\n');
+      });
+      return 0;
+    }
+
+    if (sub === 'merge') {
+      const rawId = rest[0];
+      if (!rawId) {
+        throw new ValidationError(
+          'Usage: navmark worktree merge <worktreeId> [--target <branch>] [--no-cleanup]',
+        );
+      }
+      const idOrPath = /^\d+$/.test(rawId) ? Number(rawId) : rawId;
+      const targetBranch = getStringFlag(parsed, 'target', 'base', 'branch');
+      const cleanupAfterMerge = !flagIsFalse(parsed, 'cleanup');
+      const result = await mergeManagedWorktree(db, idOrPath, {
+        ...(targetBranch ? { targetBranch } : {}),
+        cleanupAfterMerge,
+      });
+      const quota = getWorktreeQuotaSummary(db);
+      emitOutput(io, jsonMode, { ...result, quota }, () =>
+        [
+          `Merged worktree #${result.worktree.id} locally: ${result.sourceBranch} -> ${result.targetBranch} (${result.mergedCommitSha.slice(0, 12)})`,
+          `  Commits  : ${result.commitsMerged} (${result.fastForward ? 'fast-forward' : 'merge commit'}) · remote untouched`,
+          `  Cleanup  : ${result.cleanedUp ? 'removed worktree & merged branch' : 'kept (status=ready_cleanup)'}`,
+        ].join('\n'),
+      );
+      return 0;
+    }
+
+    if (sub === 'cleanup' || sub === 'reclaim') {
+      const rawId = rest[0];
+      if (!rawId) {
+        throw new ValidationError('Usage: navmark worktree cleanup <worktreeId> [--force]');
+      }
+      const idOrPath = /^\d+$/.test(rawId) ? Number(rawId) : rawId;
+      const force = hasFlag(parsed, 'force');
+      const reason = getStringFlag(parsed, 'reason');
+      const worktree = await cleanupManagedWorktree(db, idOrPath, {
+        force,
+        ...(reason ? { reason } : {}),
+      });
+      const quota = getWorktreeQuotaSummary(db);
+      emitOutput(io, jsonMode, { worktree, quota }, () =>
+        `Cleaned managed worktree #${worktree.id} (${worktree.status}).`,
+      );
+      return 0;
+    }
+
+    throw new ValidationError(
+      `Unknown worktree subcommand '${sub}' (expected: list, merge, cleanup)`,
+    );
   } finally {
     db.close();
   }

@@ -7,6 +7,54 @@ export interface ParsedArgs {
   flags: Map<string, string | boolean | string[]>;
 }
 
+/**
+ * Flags that never take a separate space-delimited argument token.
+ * Prevents `navmark --json item list` or `navmark handoff --html` from swallowing
+ * the next positional argument into the boolean flag.
+ */
+const BOOLEAN_FLAGS = new Set([
+  'active',
+  'adopt',
+  'all',
+  'allow-overwrite',
+  'api-key-stdin',
+  'apply',
+  'check-only',
+  'check-stale-push',
+  'clean-legacy-agent-blocks',
+  'clear-key',
+  'cleanup',
+  'connect',
+  'disconnect',
+  'doctor',
+  'dry-run',
+  'fast',
+  'fix',
+  'force',
+  'git',
+  'help',
+  'html',
+  'include-open',
+  'include-reviews',
+  'include-stale',
+  'json',
+  'judges',
+  'open',
+  'probe',
+  'probe-local',
+  'refresh',
+  'register',
+  'repair',
+  'serve',
+  'strict',
+  'tail',
+  'test',
+  'unblock',
+  'uninstall',
+  'version',
+  'with-instructions',
+]);
+
 export function parseArgs(argv: readonly string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string | boolean | string[]>();
@@ -46,6 +94,10 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       if (key.startsWith('no-') && key.length > 3) {
         pushFlag(key, true);
         pushFlag(key.slice(3), false);
+        continue;
+      }
+      if (BOOLEAN_FLAGS.has(key)) {
+        pushFlag(key, true);
         continue;
       }
       const next = argv[i + 1];

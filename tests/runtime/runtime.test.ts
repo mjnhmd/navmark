@@ -42,6 +42,7 @@ import {
   installReadOnlyGitHooksGuard,
   isManagedRuntimeSessionAbortable,
   listManagedWorktrees,
+  mergeManagedWorktree,
   runAgentPipeline,
   setWorktreePolicy,
   startManagedRuntimeSession,
@@ -1072,5 +1073,83 @@ describe('Host-Driven AgentRuntimePlugin SPI, Git Guards, Worktree Quotas & Mult
     expect(getAgentSession(db, sid)?.status).toBe('stopped');
     // The registry entry is cleaned up once the pipeline settles.
     expect(isManagedRuntimeSessionAbortable(sid)).toBe(false);
+  });
+
+  it('merges a managed worktree locally into its base branch, aborts cleanly on conflict, and never pushes', async () => {
+    const repoDir = join(tempDir, 'repos', 'wt-merge-repo');
+    initTestGitRepo(repoDir, { 'src/feature.ts': 'export const value = 1;\n' });
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/wt-merge.git');
+    registerCheckoutRow(db, project.id, repoDir);
+
+    const item1 = createItem(db, {
+      kind: 'requirement',
+      title: 'Merge worktree cleanly',
+      projects: [project.projectKey],
+    }).item;
+    const item2 = createItem(db, {
+      kind: 'requirement',
+      title: 'Handle worktree merge conflict',
+      projects: [project.projectKey],
+    }).item;
+
+    const ws = await acquireExecutionWorkspace(db, {
+      projectKey: project.projectKey,
+      repoRoot: repoDir,
+      baseBranch: 'main',
+      itemId: item1.id,
+      mode: 'always',
+      navmarkHome: join(tempDir, 'navmark-home'),
+    });
+    expect(ws.isManagedWorktree).toBe(true);
+    expect(ws.managedWorktree).not.toBeNull();
+    const wtId = ws.managedWorktree!.id;
+
+    // Uncommitted change in worktree -> must refuse merge
+    writeFileSync(join(ws.cwd, 'src/feature.ts'), 'export const value = 2;\n', 'utf8');
+    await expect(mergeManagedWorktree(db, wtId)).rejects.toThrow(/uncommitted file/i);
+
+    // Commit change in worktree
+    const runGit = (cwd: string, args: string[]) => {
+      const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+      if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`);
+      return r.stdout.trim();
+    };
+    runGit(ws.cwd, ['add', '.']);
+    runGit(ws.cwd, ['commit', '-m', 'feat: update value to 2']);
+
+    // Local merge succeeds, updates main, cleans worktree + branch
+    const merged = await mergeManagedWorktree(db, wtId, { cleanupAfterMerge: true });
+    expect(merged.targetBranch).toBe('main');
+    expect(merged.commitsMerged).toBe(1);
+    expect(merged.cleanedUp).toBe(true);
+    expect(merged.worktree.status).toBe('cleaned');
+    expect(readFileSync(join(repoDir, 'src/feature.ts'), 'utf8')).toContain('value = 2');
+    expect(existsSync(ws.cwd)).toBe(false);
+    const mergeSteps = listAutomationSteps(db, { module: 'agent_execution', limit: 20 });
+    expect(mergeSteps.some((s) => s.action === 'worktree_merged_locally')).toBe(true);
+
+    // Conflict scenario: edit same line on both main and new worktree -> merge aborts cleanly
+    const ws2 = await acquireExecutionWorkspace(db, {
+      projectKey: project.projectKey,
+      repoRoot: repoDir,
+      baseBranch: 'main',
+      itemId: item2.id,
+      mode: 'always',
+      navmarkHome: join(tempDir, 'navmark-home'),
+    });
+    writeFileSync(join(ws2.cwd, 'src/feature.ts'), 'export const value = 99;\n', 'utf8');
+    runGit(ws2.cwd, ['add', '.']);
+    runGit(ws2.cwd, ['commit', '-m', 'feat: branch edit 99']);
+
+    writeFileSync(join(repoDir, 'src/feature.ts'), 'export const value = 42;\n', 'utf8');
+    runGit(repoDir, ['add', '.']);
+    runGit(repoDir, ['commit', '-m', 'feat: main edit 42']);
+
+    await expect(mergeManagedWorktree(db, ws2.managedWorktree!.id)).rejects.toThrow(
+      /conflicted and was aborted cleanly/i,
+    );
+    // Main repo must be completely clean (no leftover MERGE_HEAD or conflict markers)
+    expect(runGit(repoDir, ['status', '--porcelain'])).toBe('');
+    expect(readFileSync(join(repoDir, 'src/feature.ts'), 'utf8')).toContain('value = 42');
   });
 });

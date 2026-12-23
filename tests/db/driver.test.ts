@@ -211,6 +211,37 @@ describe('Dual-Driver SQLite & Clean Schema v1', () => {
           historyDb.close();
         }
       });
+
+      it('initializes fresh schemas atomically and stays idempotent on concurrent re-open (A2)', () => {
+        const dbPath = join(tempDir, `atomic-${driver.replace(':', '-')}.db`);
+        const histPath = join(tempDir, `atomic-hist-${driver.replace(':', '-')}.db`);
+        const db1 = openDb(dbPath, { driver });
+        const db2 = openDb(dbPath, { driver });
+        const h1 = openHistoryDb(histPath, { driver });
+        const h2 = openHistoryDb(histPath, { driver });
+        try {
+          expect(readMeta(db1, 'schema_version')).toBe(String(SCHEMA_VERSION));
+          expect(readMeta(db2, 'schema_version')).toBe(String(SCHEMA_VERSION));
+          expect(readMeta(db1, 'doc_fts_v4_backfilled')).toBe('1');
+          const hv1 = h1
+            .prepare<{ value: string }>(
+              `SELECT value FROM history_meta WHERE key = 'schema_version'`,
+            )
+            .get();
+          const hv2 = h2
+            .prepare<{ value: string }>(
+              `SELECT value FROM history_meta WHERE key = 'schema_version'`,
+            )
+            .get();
+          expect(hv1?.value).toBe(String(HISTORY_SCHEMA_VERSION));
+          expect(hv2?.value).toBe(String(HISTORY_SCHEMA_VERSION));
+        } finally {
+          h2.close();
+          h1.close();
+          db2.close();
+          db1.close();
+        }
+      });
     });
   }
 

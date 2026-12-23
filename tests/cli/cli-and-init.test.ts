@@ -316,4 +316,76 @@ describe('src/cli cold-start init, item/verify/handoff workflow, doctor & migrat
     // Dry-run must not write target DB
     expect(existsSync(join(targetDir, 'data', 'navmark.db'))).toBe(false);
   });
+
+  it('fixes boolean flag arg parsing (A19), handoff <itemId> checkpointing, export --json (A20), and worktree CLI', async () => {
+    const cap = createCapturedIo();
+    expect(
+      await runCli(
+        ['init', repoRoot, '--no-connect', '--no-serve', '--no-open', '--json'],
+        cap.io,
+      ),
+    ).toBe(0);
+
+    // A19: `--json` placed BEFORE subcommand must NOT swallow `item`!
+    cap.reset();
+    expect(await runCli(['--json', 'item', 'list'], cap.io)).toBe(0);
+    const listRes = JSON.parse(cap.stdoutText()) as { items: unknown[] };
+    expect(Array.isArray(listRes.items)).toBe(true);
+
+    // Create item and test documented `navmark handoff <itemId> --progress ... --next ...`
+    cap.reset();
+    expect(
+      await runCli(
+        ['item', 'create', '--kind', 'bug', '--title', 'Fix CLI handoff checkpoint', '--json'],
+        cap.io,
+      ),
+    ).toBe(0);
+    const created = JSON.parse(cap.stdoutText()) as { item: { id: string } };
+    const itemId = created.item.id;
+
+    cap.reset();
+    expect(
+      await runCli(
+        [
+          'handoff',
+          itemId,
+          '--progress',
+          'Isolated mutex race',
+          '--next',
+          'Add regression test',
+          '--cwd',
+          repoDir,
+          '--json',
+        ],
+        cap.io,
+      ),
+    ).toBe(0);
+    const handoffRes = JSON.parse(cap.stdoutText()) as {
+      mode: string;
+      item: { id: string; latestProgress: string; nextStep: string };
+      runmark: { codeFingerprint: string; branch: string | null };
+    };
+    expect(handoffRes.mode).toBe('checkpoint');
+    expect(handoffRes.item.id).toBe(itemId);
+    expect(handoffRes.item.latestProgress).toBe('Isolated mutex race');
+    expect(handoffRes.item.nextStep).toBe('Add regression test');
+    expect(handoffRes.runmark.codeFingerprint).toBeTruthy();
+
+    // A20: `navmark export --json` must output a valid JSON object (NOT a double-encoded JSON string!)
+    cap.reset();
+    expect(await runCli(['export', '--json'], cap.io)).toBe(0);
+    const exported = JSON.parse(cap.stdoutText()) as unknown;
+    expect(typeof exported).toBe('object');
+    expect(exported).not.toBeNull();
+    const exportedObj = exported as { schemaVersion: number; tables: Record<string, unknown[]> };
+    expect(typeof exportedObj.schemaVersion).toBe('number');
+    expect(Array.isArray(exportedObj.tables.item)).toBe(true);
+
+    // Worktree CLI list
+    cap.reset();
+    expect(await runCli(['worktree', 'list', '--json'], cap.io)).toBe(0);
+    const wtRes = JSON.parse(cap.stdoutText()) as { worktrees: unknown[]; quota: { maxGlobalWorktrees: number } };
+    expect(Array.isArray(wtRes.worktrees)).toBe(true);
+    expect(wtRes.quota.maxGlobalWorktrees).toBeGreaterThan(0);
+  });
 });

@@ -2405,6 +2405,28 @@ export function cleanupWorktreeApi(
   });
 }
 
+export interface MergeWorktreeResult {
+  worktree: ManagedWorktreeRecord;
+  sourceBranch: string;
+  targetBranch: string;
+  mergedCommitSha: string;
+  commitsMerged: number;
+  fastForward: boolean;
+  cleanedUp: boolean;
+  quota: WorktreeQuotaSummary;
+}
+
+export function mergeWorktreeApi(
+  id: number,
+  input: { targetBranch?: string; cleanupAfterMerge?: boolean } = {},
+): Promise<MergeWorktreeResult> {
+  return request(`/api/worktrees/${id}/merge`, {
+    method: 'POST',
+    body: input,
+    timeoutMs: 30_000,
+  });
+}
+
 export interface AgentSessionDiffResult {
   sessionId: string;
   cwd: string;

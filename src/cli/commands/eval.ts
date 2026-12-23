@@ -25,6 +25,7 @@ import {
 } from '../../domain/sessionEval.js';
 import { updateSessionHumanOutcome } from '../../domain/sessionHarvest.js';
 import { HUMAN_OUTCOMES, type HumanOutcome } from '../../domain/types.js';
+import { drainPendingHookSpoolIfAny } from '../../server/wave2Bridge.js';
 import { getNumberFlag, getStringFlag, hasFlag, type ParsedArgs } from '../args.js';
 import { emitOutput, formatTable, type CliIo } from '../output.js';
 
@@ -50,6 +51,7 @@ export async function runEvalCommand(parsed: ParsedArgs, io: CliIo): Promise<num
 
   const db = openDb(configuredDbPath());
   try {
+    await drainPendingHookSpoolIfAny(db);
     if (sub === 'status') {
       const evalCfg = readInstallation().config?.eval ?? defaultEvalConfig();
       const tokens = getDualTokenSummary(db);

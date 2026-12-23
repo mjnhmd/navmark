@@ -11,6 +11,7 @@
  *   corroboration, and downgrades `passed` checks to `stale` (`superseded_by_edit`) on subsequent edits.
  */
 
+import { randomBytes } from 'node:crypto';
 import {
   closeSync,
   existsSync,
@@ -72,7 +73,11 @@ import type {
 import type { SpooledHookEvent } from './hookEntry.js';
 import { writeSessionBindingProjection } from './sessionHotState.js';
 
-const LOCK_STALE_MS = 15_000;
+/**
+ * Upper bound before assuming a lock held by an allegedly alive PID is orphaned
+ * (e.g. OS PID wraparound or wedged process). Live drainers taking >15s are NEVER stolen.
+ */
+const LOCK_HARD_STALE_MS = 10 * 60_000;
 const EPHEMERAL_RETENTION_MS = 24 * 60 * 60 * 1000;
 /**
  * How long a hook session may stay `settled = 0` with no activity before it is force-settled.
@@ -102,20 +107,30 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function acquireDrainLock(lockPath: string): (() => void) | null {
+export function acquireDrainLock(
+  lockPath: string,
+  hardStaleMs: number = LOCK_HARD_STALE_MS,
+): (() => void) | null {
   mkdirSync(resolve(lockPath, '..'), { recursive: true, mode: 0o700 });
+  const token = randomBytes(8).toString('hex');
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const fd = openSync(lockPath, 'wx', 0o600);
-      const body = JSON.stringify({ pid: process.pid, acquiredAtMs: Date.now() });
+      const body = JSON.stringify({ pid: process.pid, token, acquiredAtMs: Date.now() });
       writeSync(fd, body, 0, 'utf8');
       closeSync(fd);
       return () => {
         try {
-          unlinkSync(lockPath);
+          const cur = JSON.parse(readFileSync(lockPath, 'utf8')) as {
+            pid?: number;
+            token?: string;
+          };
+          if (cur.pid === process.pid && cur.token === token) {
+            unlinkSync(lockPath);
+          }
         } catch {
-          // ignore already cleaned
+          // ignore already cleaned or replaced
         }
       };
     } catch (err) {
@@ -130,7 +145,8 @@ function acquireDrainLock(lockPath: string): (() => void) | null {
           };
           const ageMs = Date.now() - Number(raw.acquiredAtMs ?? 0);
           const alive = typeof raw.pid === 'number' ? isPidAlive(raw.pid) : false;
-          if (!alive || ageMs > LOCK_STALE_MS) {
+          // Only reclaim lock if the owner process is dead, or if it exceeded the hard safety cap.
+          if (!alive || ageMs > hardStaleMs) {
             unlinkSync(lockPath);
             continue;
           }
@@ -535,6 +551,34 @@ export interface DrainSpoolResult {
 export function spoolEventsDir(options: { navmarkHome?: string; userHome?: string } = {}): string {
   const navHome = options.navmarkHome ?? installationHome(options.userHome);
   return join(navHome, 'spool', 'events');
+}
+
+/**
+ * Fast, non-blocking check for pending spooled hook JSON files (<0.2ms when empty).
+ */
+export function hasPendingSpoolEvents(
+  options: { navmarkHome?: string; userHome?: string } = {},
+): boolean {
+  try {
+    const dir = spoolEventsDir(options);
+    if (!existsSync(dir)) return false;
+    return readdirSync(dir).some((f) => f.endsWith('.json'));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Drain pending hook spool events only when `.json` files actually exist on disk.
+ * Used by CLI commands and stdio MCP so hook events still consume cleanly when `navmark serve` is stopped.
+ */
+export async function drainPendingSpoolIfAny(
+  db: Db,
+  options: DrainSpoolOptions = {},
+): Promise<number> {
+  if (!hasPendingSpoolEvents(options)) return 0;
+  const res = await drainSpoolEvents(db, options);
+  return res.processed;
 }
 
 /**

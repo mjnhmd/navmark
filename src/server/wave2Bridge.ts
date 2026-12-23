@@ -1663,6 +1663,22 @@ export async function drainHookSpoolSafe(db: Db): Promise<number> {
   return 0;
 }
 
+/**
+ * Fast-path spool drain for CLI & non-serve entrypoints: returns 0 in <0.2ms when no `.json`
+ * spool files exist on disk, avoiding plugin surface boot overhead on empty spools.
+ */
+export async function drainPendingHookSpoolIfAny(db: Db): Promise<number> {
+  try {
+    const mod = await import('../hooks/index.js');
+    if (typeof mod.hasPendingSpoolEvents === 'function' && !mod.hasPendingSpoolEvents()) {
+      return 0;
+    }
+    return await drainHookSpoolSafe(db);
+  } catch {
+    return 0;
+  }
+}
+
 const lastInboxPollAtByAdapter = new Map<string, string>();
 
 export function getLastInboxPollAt(sourceId: string): string | null {

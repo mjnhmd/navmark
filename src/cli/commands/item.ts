@@ -40,6 +40,8 @@ import {
   type TrustedCommandSpec,
 } from '../../domain/types.js';
 import { recordAttestedVerification } from '../../domain/worklinks.js';
+import { captureWorkspaceRunmark } from '../../domain/workspaceRunmark.js';
+import { drainPendingHookSpoolIfAny } from '../../server/wave2Bridge.js';
 import {
   getListFlag,
   getNumberFlag,
@@ -203,15 +205,79 @@ export async function runVerifySubcommand(
 
 export async function runHandoffCommand(parsed: ParsedArgs, io: CliIo): Promise<number> {
   const jsonMode = hasFlag(parsed, 'json');
-  const rawStatus = getStringFlag(parsed, 'status') ?? 'pending_test';
-  if (!(ITEM_STATUSES as readonly string[]).includes(rawStatus)) {
-    throw new ValidationError(`Invalid status '${rawStatus}'`);
-  }
+  const itemIdArg = parsed.positionals[0]?.trim() || null;
+  const progress = getStringFlag(parsed, 'progress', 'latest-progress');
+  const nextStep = getStringFlag(parsed, 'next', 'next-step');
+  const blockedReason = getStringFlag(parsed, 'blocked', 'blocked-reason');
+  const statusFlag = getStringFlag(parsed, 'status');
   const out = getStringFlag(parsed, 'out');
   const writeHtml = hasFlag(parsed, 'html') || Boolean(out);
 
+  if (
+    !itemIdArg &&
+    !writeHtml &&
+    (progress !== undefined || nextStep !== undefined || blockedReason !== undefined)
+  ) {
+    throw new ValidationError(
+      'Usage: navmark handoff <itemId> [--progress "..."] [--next "..."] [--status <status>]',
+    );
+  }
+
   const db = openDb(configuredDbPath());
   try {
+    await drainPendingHookSpoolIfAny(db);
+
+    if (itemIdArg && !writeHtml) {
+      if (statusFlag !== undefined && !(ITEM_STATUSES as readonly string[]).includes(statusFlag)) {
+        throw new ValidationError(`Invalid status '${statusFlag}'`);
+      }
+      const existing = getItem(db, itemIdArg);
+      const hasMutation =
+        progress !== undefined ||
+        nextStep !== undefined ||
+        blockedReason !== undefined ||
+        statusFlag !== undefined ||
+        hasFlag(parsed, 'unblock');
+
+      const updated = hasMutation
+        ? updateItem(
+            db,
+            existing.id,
+            {
+              ...(progress !== undefined ? { latestProgress: progress } : {}),
+              ...(nextStep !== undefined ? { nextStep } : {}),
+              ...(blockedReason !== undefined ? { blockedReason: blockedReason || null } : {}),
+              ...(hasFlag(parsed, 'unblock') ? { blockedReason: null } : {}),
+              ...(statusFlag !== undefined ? { status: statusFlag as ItemStatus } : {}),
+            },
+            { actor: 'cli', source: 'cli:handoff' },
+          )
+        : existing;
+
+      const workspaceDir = getStringFlag(parsed, 'cwd', 'repo') ?? process.cwd();
+      const runmark = captureWorkspaceRunmark(workspaceDir);
+      const dirtyCount = Object.keys(runmark.dirtyFileHashes).length;
+      const payload = {
+        mode: 'checkpoint' as const,
+        item: updated,
+        runmark,
+      };
+      emitOutput(io, jsonMode, payload, () =>
+        [
+          `Handoff checkpoint saved for ${updated.id} [${updated.status}] — ${updated.title}`,
+          ...(updated.latestProgress ? [`  Progress : ${updated.latestProgress}`] : []),
+          ...(updated.nextStep ? [`  Next     : ${updated.nextStep}`] : []),
+          ...(updated.blockedReason ? [`  Blocked  : ${updated.blockedReason}`] : []),
+          `  Runmark  : ${runmark.branch ?? '(no git branch)'} · head=${runmark.headSha ? runmark.headSha.slice(0, 12) : '-'} · dirty=${dirtyCount} · fp=${runmark.codeFingerprint}`,
+        ].join('\n'),
+      );
+      return 0;
+    }
+
+    const rawStatus = statusFlag ?? 'pending_test';
+    if (!(ITEM_STATUSES as readonly string[]).includes(rawStatus)) {
+      throw new ValidationError(`Invalid status '${rawStatus}'`);
+    }
     if (writeHtml) {
       const written = writeHandoff(db, {
         status: rawStatus as ItemStatus,
@@ -254,6 +320,9 @@ export async function runItemCommand(parsed: ParsedArgs, io: CliIo): Promise<num
 
   const db = openDb(configuredDbPath());
   try {
+    if (sub === 'list' || sub === 'ls' || sub === 'show' || sub === 'get' || sub === 'brief') {
+      await drainPendingHookSpoolIfAny(db);
+    }
     if (sub === 'list' || sub === 'ls') {
       const statusList = getListFlag(parsed, 'status').filter((s): s is ItemStatus =>
         (ITEM_STATUSES as readonly string[]).includes(s),

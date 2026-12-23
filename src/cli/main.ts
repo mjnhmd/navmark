@@ -31,6 +31,7 @@ import {
   runMigrateFromPpmCommand,
   runPluginsCommand,
   runTrackerCommand,
+  runWorktreeCommand,
 } from './commands/ops.js';
 import { runProjectCommand, runSyncCommand } from './commands/project.js';
 import { runRuleCommand, runExpCommand } from './commands/rule.js';
@@ -60,7 +61,8 @@ Daily Engineering Workflow:
   resume                  Instant startup recovery: focus item, checks, blockers, next steps
   item <subcommand>       Manage work items (list, show, brief, create, update, verify, copy, delete)
   verify <itemId>         Run human-configured trusted repo commands for host_attested verification
-  handoff [--html]        Build QA / release handoff report with compare links & verification checks
+  handoff [itemId]        Checkpoint item progress/runmark, or build QA handoff report (--html)
+  worktree <subcommand>   Manage isolated Git worktrees (list, merge <id>, cleanup <id>)
 
 Repositories, Knowledge & Session History:
   project <subcommand>    Manage repositories (list, show, add, sync, commands)
@@ -146,6 +148,9 @@ export async function runCli(
       }
       case 'handoff':
         return await runHandoffCommand(subParsed, io);
+      case 'worktree':
+      case 'wt':
+        return await runWorktreeCommand(subParsed, io);
       case 'project':
         return await runProjectCommand(subParsed, io);
       case 'sync':
