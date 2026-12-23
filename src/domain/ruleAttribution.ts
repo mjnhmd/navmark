@@ -886,10 +886,40 @@ export function enforceRuleDarwinism(
     const falseTriggers = rule.falseTriggerCount ?? 0;
     const inScopeNoEffect = rule.inScopeNoEffectCount ?? 0;
 
-    if (hurt >= 2 || (hurt >= 1 && helped === 0)) {
+    // Require >=2 hurt hits for automated signals, OR >=1 hurt with helped=0 backed by an
+    // explicit human rollback/rework/feedback record; never tombstone-lock so retired rules
+    // remain undoable/recoverable if misattributed.
+    const hasHumanBackedHurt =
+      hurt >= 1 &&
+      helped === 0 &&
+      Boolean(
+        db
+          .prepare<{ hit: number }>(
+            `SELECT 1 AS hit
+               FROM rule_evaluation re
+               LEFT JOIN session_harvest sh ON sh.session_id = re.session_id
+              WHERE re.rule_id = ?
+                AND re.verdict = 'hurt'
+                AND (
+                  sh.human_outcome IN ('rolled_back', 'reworked')
+                  OR re.session_id LIKE 'human:%'
+                  OR EXISTS (
+                    SELECT 1 FROM session_memory_eval sme
+                     WHERE sme.asset_kind = 'rule'
+                       AND sme.asset_id = CAST(re.rule_id AS TEXT)
+                       AND sme.session_id = re.session_id
+                       AND sme.eval_source = 'user_feedback'
+                  )
+                )
+              LIMIT 1`,
+          )
+          .get(rule.id),
+      );
+
+    if (hurt >= 2 || hasHumanBackedHurt) {
       const reason = `Empirical attribution showed negative impact (hurt=${hurt}, helped=${helped}); auto-retired`;
       const retired = retireRule(db, rule.id, 'ai', reason, {
-        lockTombstone: true,
+        lockTombstone: false,
         recordAudit: false,
       });
       autoRetired.push(retired);

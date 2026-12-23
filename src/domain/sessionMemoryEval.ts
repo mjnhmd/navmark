@@ -622,6 +622,9 @@ export function evaluateSessionMemoriesDeterministic(
     }
 
     if (asset.codeRefFresh === false) {
+      // Separate asset health (code reference drifted -> needs review) from effectiveness
+      // (whether the model was actually misled). Code drift alone must NEVER emit
+      // `misleading_stale`, increment rule `hurt_count`, or mark topics `conflicted`.
       return {
         assetKind: asset.assetKind,
         assetId: asset.assetId,
@@ -629,9 +632,9 @@ export function evaluateSessionMemoriesDeterministic(
         codeRefFresh: false,
         scopeOverlapped: true,
         modelComplied: null,
-        verdict: 'misleading_stale',
+        verdict: 'pending',
         evalSource: 'deterministic',
-        evidence: 'Referenced code file/digest drifted or was deleted from primary checkout',
+        evidence: 'Referenced code file/digest drifted (needs review); awaiting effectiveness verdict',
       };
     }
 
@@ -899,24 +902,48 @@ export function settleSessionMemoryVerdicts(
         } else if (entry.assetKind === 'topic' && nextVerdict === 'misleading_stale') {
           const topicId = Number(entry.assetId);
           if (Number.isInteger(topicId) && topicId > 0) {
-            db.prepare(
-              `UPDATE knowledge_topic
-                  SET verification = 'conflicted',
-                      conflict_note = ?,
-                      updated_at = ?
-                WHERE id = ?`,
-            ).run(
-              cleanEvidence?.slice(0, 300) ?? 'Marked misleading/stale by session memory evaluation',
-              now,
-              topicId,
+            // Require explicit user feedback OR >=2 distinct sessions confirming misleading_stale
+            // before flipping a compiled topic to `conflicted`.
+            const distinctMisleadingSessions = Number(
+              db
+                .prepare<{ n: number }>(
+                  `SELECT COUNT(DISTINCT session_id) AS n
+                     FROM session_memory_eval
+                    WHERE asset_kind = 'topic' AND asset_id = ? AND verdict = 'misleading_stale'`,
+                )
+                .get(String(topicId))?.n ?? 0,
             );
+            if (entry.evalSource === 'user_feedback' || distinctMisleadingSessions >= 2) {
+              db.prepare(
+                `UPDATE knowledge_topic
+                    SET verification = 'conflicted',
+                        conflict_note = ?,
+                        updated_at = ?
+                  WHERE id = ?`,
+              ).run(
+                cleanEvidence?.slice(0, 300) ?? 'Marked misleading/stale by session memory evaluation',
+                now,
+                topicId,
+              );
+            }
           }
         } else if (entry.assetKind === 'root_cause' && nextVerdict === 'misleading_stale') {
           const rcId = Number(entry.assetId);
           if (Number.isInteger(rcId) && rcId > 0) {
-            db.prepare(
-              `UPDATE root_cause SET state = 'draft', updated_at = ? WHERE id = ?`,
-            ).run(now, rcId);
+            const distinctMisleadingSessions = Number(
+              db
+                .prepare<{ n: number }>(
+                  `SELECT COUNT(DISTINCT session_id) AS n
+                     FROM session_memory_eval
+                    WHERE asset_kind = 'root_cause' AND asset_id = ? AND verdict = 'misleading_stale'`,
+                )
+                .get(String(rcId))?.n ?? 0,
+            );
+            if (entry.evalSource === 'user_feedback' || distinctMisleadingSessions >= 2) {
+              db.prepare(
+                `UPDATE root_cause SET state = 'draft', updated_at = ? WHERE id = ?`,
+              ).run(now, rcId);
+            }
           }
         }
       }

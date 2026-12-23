@@ -1381,6 +1381,8 @@ export interface Context3ShingleEntry {
 export interface EvalReviewFindingItem {
   findingId: string;
   severity: 'must_fix' | 'should_fix' | 'nit';
+  /** Per-finding confidence emitted by the blind judge (distinct from dimension confidence). */
+  confidence?: 'high' | 'medium' | 'low';
   /** Short plain-language summary headline (10-26 chars in zh-CN, 5-12 words in en). */
   title?: string;
   filePath: string;
@@ -1512,16 +1514,34 @@ export interface SessionEvalContextSummary {
   origin?: string | null;
 }
 
+export interface EvalDimensionAdjustment {
+  kind:
+    | 'finding_cap'
+    | 'reward_hack_cap'
+    | 'unverified_cap'
+    | 'revert_cap'
+    | 'ignored_valid_cap'
+    | 'caught_stale_boost';
+  label: string;
+  fromScore: number;
+  toScore: number;
+}
+
 export interface SessionEvalDetail {
   eval: SessionEvalRecord;
   humanOutcome: HumanOutcome;
   reviews: SessionEvalReviewRecord[];
   memories: SessionMemoryEvalRecord[];
   sessionContext?: SessionEvalContextSummary;
+  rubricVersion?: string;
   aggregatedDimensions: Record<
     EvalDimensionKey,
     {
       score: 1 | 3 | 5 | null;
+      /** Unmodified cross-family weighted judge base score (before deterministic guardrails). */
+      rawJudgeScore?: 1 | 3 | 5 | null;
+      /** Explicit breakdown of every guardrail that adjusted rawJudgeScore -> score. */
+      adjustments?: EvalDimensionAdjustment[];
       status: 'scored' | 'na' | 'no_judge';
       panelSize: number;
       sameFamilyOnly: boolean;
@@ -1558,6 +1578,8 @@ export interface EvalCandidateSnapshot {
   deliveredTopicIds?: number[];
   deliveredSourceIds?: number[];
   branch?: string | null;
+  /** Item status observed when this candidate was first staged (so `item_advanced` requires a real transition). */
+  observedItemStatus?: ItemStatus | null;
 }
 
 export interface EvalJudgeConfig {
@@ -1640,6 +1662,10 @@ export interface EvalSessionSummary {
   canMarkOutcome: boolean;
   judgeModels: string[];
   reviewCount: number;
+  crossFamilyReviewCount?: number;
+  sameFamilyReviewCount?: number;
+  sameFamilyOnly?: boolean;
+  panelSize?: number;
   findingCount: number;
   pendingFindingCount: number;
   activeFindingCount?: number;
@@ -1647,6 +1673,11 @@ export interface EvalSessionSummary {
   shouldFixCount?: number;
   escalatedItemIds?: string[];
   primarySummary?: string | null;
+  diffFilesCount?: number;
+  linesAdded?: number;
+  linesRemoved?: number;
+  preDirtyViolations?: number;
+  signalCoverage?: Record<string, SignalCoverageState>;
   survivalRate7d: number | null;
   reverted: boolean;
   dimensions: Record<
@@ -1751,6 +1782,8 @@ export interface EvalLeaderboardSummary {
   memoryGovernance: {
     topHelpful: EvalMemoryGovernanceItem[];
     staleMisleading: EvalMemoryGovernanceItem[];
+    /** Assets whose code references drifted (`codeRefFresh === false`) with zero misleading hits. */
+    staleNeedsReview?: EvalMemoryGovernanceItem[];
     noisyFalseTrigger: EvalMemoryGovernanceItem[];
   };
 }

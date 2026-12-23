@@ -421,6 +421,9 @@ export interface CodeSurvivalCheckResult {
   survivalMethod: EvalSurvivalMethod | null;
   survivalRate7d: number | null;
   survivalRate14d: number | null;
+  /** Computed live survival rate when `previewOnly` is true (never persisted as a frozen 7d sample). */
+  previewSurvivalRate?: number | null;
+  previewOnly?: boolean;
   reverted: boolean;
   followupFixCommits: number;
   fnPenalizedReviews: number;
@@ -434,7 +437,7 @@ export interface CodeSurvivalCheckResult {
 export function inspectSessionCodeSurvival(
   db: Db,
   evalId: number,
-  options: { now?: Date; ignoreAgeGate?: boolean; runId?: string | null } = {},
+  options: { now?: Date; ignoreAgeGate?: boolean; previewOnly?: boolean; runId?: string | null } = {},
 ): CodeSurvivalCheckResult {
   const evalRec = getSessionEvalById(db, evalId);
   if (!evalRec) {
@@ -484,6 +487,13 @@ export function inspectSessionCodeSurvival(
 
   const repoInfo = resolveRepoCheckoutForEval(db, evalRec);
   if (!repoInfo || !repoInfo.defaultBranch) {
+    if (!options.previewOnly && !options.ignoreAgeGate && ageDays >= 7) {
+      // Stamp survival_checked_at so permanently missing repos do not starve the patrol queue.
+      db.prepare('UPDATE session_eval SET survival_checked_at = ? WHERE id = ?').run(
+        now.toISOString(),
+        evalRec.id,
+      );
+    }
     return {
       evalId,
       sessionId: evalRec.sessionId,
@@ -634,10 +644,28 @@ export function inspectSessionCodeSurvival(
     }
   }
 
+  // `ignoreAgeGate` on a <7d session MUST run in preview-only mode so `--force` never writes
+  // and permanently freezes a fake `survival_rate_7d` for a 1-day-old session.
+  const isPreviewOnly = Boolean(options.previewOnly || (options.ignoreAgeGate && ageDays < 7));
+  if (isPreviewOnly) {
+    return {
+      evalId: evalRec.id,
+      sessionId: evalRec.sessionId,
+      survivalMethod,
+      survivalRate7d: evalRec.survivalRate7d,
+      survivalRate14d: evalRec.survivalRate14d,
+      previewSurvivalRate: computedRate,
+      previewOnly: true,
+      reverted,
+      followupFixCommits,
+      fnPenalizedReviews: 0,
+    };
+  }
+
   const nowStr = now.toISOString();
-  // Freeze `survival_rate_7d` once recorded, AND if the first patrol happens at `ageDays >= 14`
-  // (even with `ignoreAgeGate: true`), NEVER fabricate a historical 7d sample from a day-14+ observation!
-  const canRecord7dSample = ageDays < 14;
+  // Freeze `survival_rate_7d` once recorded, strictly requiring `7 <= ageDays < 14`.
+  // Never fabricate a 7d sample when `< 7` days old OR when first patrolled at `>= 14` days.
+  const canRecord7dSample = ageDays >= 7 && ageDays < 14;
   const nextRate7d =
     survivalMethod === 'unmerged_pending'
       ? evalRec.survivalRate7d
@@ -714,6 +742,7 @@ export function runCodeSurvivalPatrol(
 } {
   const now = options.now ?? new Date();
   const cutoff21d = new Date(now.getTime() - 21 * DAY_MS).toISOString();
+  const cutoff7d = new Date(now.getTime() - 7 * DAY_MS).toISOString();
   const recheckCutoff = new Date(now.getTime() - DAY_MS).toISOString();
   const limit = Math.min(Math.max(options.limit ?? 40, 1), 200);
 
@@ -734,12 +763,13 @@ export function runCodeSurvivalPatrol(
             WHERE task_kind = 'coding'
               AND reverted = 0
               AND evaluated_at >= ?
+              AND evaluated_at <= ?
               AND survival_rate_14d IS NULL
               AND (survival_checked_at IS NULL OR survival_checked_at < ?)
-            ORDER BY evaluated_at ASC
+            ORDER BY COALESCE(survival_checked_at, '') ASC, evaluated_at ASC
             LIMIT ?`,
         )
-        .all(cutoff21d, recheckCutoff, limit);
+        .all(cutoff21d, cutoff7d, recheckCutoff, limit);
 
   const results: CodeSurvivalCheckResult[] = [];
   let checked = 0;

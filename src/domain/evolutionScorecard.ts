@@ -265,32 +265,54 @@ export function computeEvolutionScorecard(
   let reworkedCount = 0;
   let rolledBackCount = 0;
   try {
-    const harvAgg = db
+    // Use the exact same objective auto-settlement formula as `evalLeaderboard.routineBoard` (#5)
+    // so Evolution Scorecard and Eval Leaderboard never report conflicting `firstPassRate` values.
+    const harvRows = db
       .prepare<{
-        total: number;
-        confirmed: number;
-        pending: number;
-        first_pass: number;
-        reworked: number;
-        rolled_back: number;
+        human_outcome: string;
+        rework_commits_count: number;
+        review_verdict: string | null;
+        reverted: number;
+        verification_tier: string | null;
+        survival_rate_7d: number | null;
       }>(
-        `SELECT COUNT(*) AS total,
-                COALESCE(SUM(CASE WHEN sh.human_outcome <> 'pending' THEN 1 ELSE 0 END), 0) AS confirmed,
-                COALESCE(SUM(CASE WHEN sh.human_outcome = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
-                COALESCE(SUM(CASE WHEN sh.human_outcome = 'accepted' AND sh.rework_commits_count = 0 AND COALESCE(sh.review_verdict, 'pass') <> 'block' AND COALESCE(se.reverted, 0) = 0 THEN 1 ELSE 0 END), 0) AS first_pass,
-                COALESCE(SUM(CASE WHEN sh.human_outcome = 'reworked' OR sh.rework_commits_count > 0 THEN 1 ELSE 0 END), 0) AS reworked,
-                COALESCE(SUM(CASE WHEN sh.human_outcome = 'rolled_back' OR COALESCE(se.reverted, 0) = 1 THEN 1 ELSE 0 END), 0) AS rolled_back
+        `SELECT sh.human_outcome,
+                sh.rework_commits_count,
+                sh.review_verdict,
+                COALESCE(se.reverted, 0) AS reverted,
+                se.verification_tier,
+                se.survival_rate_7d
            FROM session_harvest sh
            LEFT JOIN latest_session_eval se ON se.session_id = sh.session_id
           WHERE sh.created_at >= ?`,
       )
-      .get(since);
-    harvestedSessions = Number(harvAgg?.total ?? 0);
-    confirmedSessions = Number(harvAgg?.confirmed ?? 0);
-    pendingSessions = Number(harvAgg?.pending ?? 0);
-    firstPassReviewCount = Number(harvAgg?.first_pass ?? 0);
-    reworkedCount = Number(harvAgg?.reworked ?? 0);
-    rolledBackCount = Number(harvAgg?.rolled_back ?? 0);
+      .all(since);
+    harvestedSessions = harvRows.length;
+    for (const r of harvRows) {
+      const autoFailed =
+        r.reverted === 1 || r.rework_commits_count > 0 || r.review_verdict === 'block';
+      const autoVerified =
+        r.verification_tier === 'host_attested' ||
+        r.verification_tier === 'hook_attested' ||
+        (typeof r.survival_rate_7d === 'number' && r.survival_rate_7d >= 0.5);
+      if (r.human_outcome === 'reworked' || r.rework_commits_count > 0) reworkedCount += 1;
+      if (r.human_outcome === 'rolled_back' || r.reverted === 1) rolledBackCount += 1;
+      if (r.human_outcome === 'pending') {
+        if (autoFailed) {
+          confirmedSessions += 1;
+        } else if (autoVerified) {
+          confirmedSessions += 1;
+          firstPassReviewCount += 1;
+        } else {
+          pendingSessions += 1;
+        }
+      } else {
+        confirmedSessions += 1;
+        if (r.human_outcome === 'accepted' && !autoFailed) {
+          firstPassReviewCount += 1;
+        }
+      }
+    }
   } catch {
     // ignore
   }

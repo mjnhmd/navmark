@@ -190,14 +190,43 @@ function resolveSessionVerificationTier(
   itemId: string | null,
   commandsRan: readonly HarvestedCommandRun[],
   staleAfterPass: boolean,
+  scope: {
+    postCodeFingerprint?: string | null;
+    postHeadSha?: string | null;
+    sessionCreatedAt?: string | null;
+  } = {},
 ): EvalVerificationTier {
   if (staleAfterPass) return 'stale';
   if (itemId) {
-    const checks = db
-      .prepare<{ result: string; attestation_tier: string }>(
-        'SELECT result, attestation_tier FROM item_verification WHERE item_id = ?',
+    const rawChecks = db
+      .prepare<{
+        result: string;
+        attestation_tier: string;
+        code_fingerprint: string | null;
+        runmark_sha: string | null;
+        checked_at: string | null;
+        updated_at: string | null;
+      }>(
+        `SELECT result, attestation_tier, code_fingerprint, runmark_sha, checked_at, updated_at
+           FROM item_verification
+          WHERE item_id = ?`,
       )
       .all(itemId);
+    // Scope item_verification strictly to THIS session's code state so an earlier session's
+    // `host_attested` pass on the same item can never bleed onto a later session with different code.
+    const checks = rawChecks.filter((c) => {
+      if (c.code_fingerprint && scope.postCodeFingerprint) {
+        return c.code_fingerprint === scope.postCodeFingerprint;
+      }
+      if (c.runmark_sha && scope.postHeadSha) {
+        return c.runmark_sha === scope.postHeadSha;
+      }
+      if (scope.sessionCreatedAt) {
+        const ts = c.checked_at ?? c.updated_at;
+        if (ts && ts < scope.sessionCreatedAt) return false;
+      }
+      return true;
+    });
     if (checks.some((c) => c.result === 'passed' && c.attestation_tier === 'host_attested')) {
       return 'host_attested';
     }
@@ -297,13 +326,30 @@ export function commitStagedSessionEval(
         );
   const reusableEvalId = existingEval?.id ?? contentTwin?.id ?? null;
 
+  const changedFiles = harvest?.finalChangedFiles ?? session.changedFiles ?? [];
+  const candidateDiffFilesCount = candidate?.diffFilesCount ?? changedFiles.length;
+  const sigModelId = candidate?.signals?.modelId ?? session.model ?? null;
+
+  // Pre-commit gate (#4): passive MCP branch-cutover bulk diffs with no linked item, no user
+  // message, unknown model, and >=25 changed files are workspace branch switches, not AI sessions.
+  // Refuse to write them into `session_eval` at all rather than only skipping blind review later.
+  if (
+    reusableEvalId === null &&
+    endReason === 'window_cutover' &&
+    session.runtimePlugin === 'mcp-client' &&
+    !sigModelId &&
+    !session.itemId &&
+    candidateDiffFilesCount >= 25 &&
+    !session.lastUserMessage?.trim()
+  ) {
+    return null;
+  }
+
   const taskKind: EvalTaskKind =
     candidate?.taskKind ??
     (harvest && (harvest.finalChangedFiles.length > 0 || harvest.commitShas.length > 0)
       ? 'coding'
       : 'investigation');
-
-  const changedFiles = harvest?.finalChangedFiles ?? session.changedFiles ?? [];
   const priorFailedSessionsOnItem = session.itemId
     ? Number(
         db
@@ -744,9 +790,14 @@ export function flushReadySessionEvalGates(
     const quietMs = Math.max(0, nowMs - lastActivityMs);
 
     let endReason: EvalEndReason | null = null;
+    const itemTransitionedToAdvanced = Boolean(
+      row.item_status &&
+        ITEM_ADVANCED_STATUSES.has(row.item_status) &&
+        candidate.observedItemStatus !== row.item_status,
+    );
     if (row.status === 'archived') {
       endReason = 'archived';
-    } else if (row.item_status && ITEM_ADVANCED_STATUSES.has(row.item_status)) {
+    } else if (itemTransitionedToAdvanced) {
       endReason = 'item_advanced';
     } else if (
       row.settled === 1 &&
@@ -979,11 +1030,18 @@ export async function ingestSettledSessionTree(
     snapshotUnavailable ? null : (wsDiff.postRunmark.codeFingerprint ?? null),
   );
 
+  const postCodeFingerprint = snapshotUnavailable ? null : (wsDiff.postRunmark.codeFingerprint ?? null);
+  const postHeadSha = snapshotUnavailable ? null : wsDiff.postRunmark.headSha;
   const verificationTier = resolveSessionVerificationTier(
     db,
     session.itemId,
     commandsRan,
     Boolean(options.staleAfterPass),
+    {
+      postCodeFingerprint,
+      postHeadSha,
+      sessionCreatedAt: session.createdAt,
+    },
   );
 
   const signalCoverage: Record<string, SignalCoverageState> = {};
@@ -1009,13 +1067,26 @@ export async function ingestSettledSessionTree(
       ? prevCandidate.capturedAt
       : now;
 
+  // Record the item's status when first staged so `item_advanced` fires only on an actual
+  // transition into an advanced status, not repeatedly when the item was already in testing.
+  let observedItemStatus: EvalCandidateSnapshot['observedItemStatus'] =
+    prevCandidate && 'observedItemStatus' in prevCandidate
+      ? (prevCandidate.observedItemStatus ?? null)
+      : null;
+  if (session.itemId && !(prevCandidate && 'observedItemStatus' in prevCandidate)) {
+    const itemRow = db
+      .prepare<{ status: string }>('SELECT status FROM item WHERE id = ?')
+      .get(session.itemId);
+    observedItemStatus = (itemRow?.status as EvalCandidateSnapshot['observedItemStatus']) ?? null;
+  }
+
   const evalCandidate: EvalCandidateSnapshot = {
     evalEpoch,
     lastEventWatermark: stableWatermark,
     taskKind: effectiveTaskKind,
     capturedAt: stableCapturedAt,
-    postHeadSha: snapshotUnavailable ? null : wsDiff.postRunmark.headSha,
-    postCodeFingerprint: snapshotUnavailable ? null : (wsDiff.postRunmark.codeFingerprint ?? null),
+    postHeadSha,
+    postCodeFingerprint,
     commitCount: snapshotUnavailable ? 0 : wsDiff.commitShas.length,
     uncommittedDirtyCount: snapshotUnavailable ? 0 : wsDiff.sessionDirtyFiles.length,
     frozenDiffText: capturedSnapshot.frozenDiffText,
@@ -1041,6 +1112,7 @@ export async function ingestSettledSessionTree(
     deliveredTopicIds: topicIds,
     deliveredSourceIds,
     branch: wsDiff.postRunmark.branch ?? session.branch,
+    observedItemStatus,
   };
 
   const mergedHarvestMetadata: Record<string, unknown> = {

@@ -385,19 +385,16 @@ export function createSessionRoutes(db: Db): Hono {
         ? reqLocaleRaw
         : (install?.locale ?? 'en');
 
-    let localizing = isEvalReviewLocalizationInFlight(id);
-    if (
+    const localizing = isEvalReviewLocalizationInFlight(id);
+    // Keep GET strictly read-only (#13): never invoke Brain LLM or write to DB inside a GET handler.
+    // Callers that want translation invoke explicit `POST /sessions/:id/eval/localize`.
+    const needsLocalization = Boolean(
       evalDetail &&
-      !localizing &&
-      install?.ai?.mode === 'openai-compatible' &&
-      install.ai.baseUrl &&
-      needsEvalReviewLocalization(evalDetail, effectiveLocale)
-    ) {
-      localizing = true;
-      void localizeSessionEvalReviews(db, id, { locale: effectiveLocale }).catch(() => {
-        // non-blocking background translation
-      });
-    }
+        !localizing &&
+        install?.ai?.mode === 'openai-compatible' &&
+        install.ai.baseUrl &&
+        needsEvalReviewLocalization(evalDetail, effectiveLocale),
+    );
 
     return c.json({
       status: evalDetail ? 'evaluated' : stagedCandidate ? 'staged' : 'none',
@@ -409,6 +406,7 @@ export function createSessionRoutes(db: Db): Hono {
         : null,
       canMarkOutcome: Boolean(harvest),
       ...(localizing ? { localizing: true } : {}),
+      ...(needsLocalization ? { needsLocalization: true } : {}),
     });
   });
 

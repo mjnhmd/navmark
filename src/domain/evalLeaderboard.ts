@@ -258,7 +258,7 @@ export function computeEvalLeaderboard(
         survivalRate7d: mean(acc.survivals),
         survivalSamples: acc.survivals.length,
         avgScoreDelta:
-          routineBucketMean !== null && mScore !== null
+          routineBucketMean !== null && mScore !== null && acc.scores.length >= 3
             ? Number((mScore - routineBucketMean).toFixed(2))
             : null,
         scoreSamples: acc.scores.length,
@@ -372,6 +372,7 @@ export function computeEvalLeaderboard(
   const hardBoard: EvalLeaderboardHardRow[] = [...hardByModel.values()]
     .map((acc) => {
       const mScore = mean(acc.scores);
+      const settledCount = acc.passedCount + acc.failedCount;
       return {
         modelId: acc.modelId,
         modelFamily: acc.modelFamily,
@@ -380,13 +381,15 @@ export function computeEvalLeaderboard(
         awaitingVerificationCount: acc.awaitingVerificationCount,
         failedCount: acc.failedCount,
         abandonedCount: acc.abandonedCount,
+        // Exclude awaiting-verification and abandoned sessions from passRate denominator (#5)
+        // so "0 passed / 4 awaiting" reports `null` instead of a misleading `0%`.
         passRate:
-          acc.totalCount > 0 ? Number((acc.passedCount / acc.totalCount).toFixed(4)) : null,
+          settledCount > 0 ? Number((acc.passedCount / settledCount).toFixed(4)) : null,
         survivalRate7d: mean(acc.survivals),
         survivalSamples: acc.survivals.length,
         rescueWins: acc.rescueWins,
         avgScoreDelta:
-          hardBucketMean !== null && mScore !== null
+          hardBucketMean !== null && mScore !== null && acc.scores.length >= 3
             ? Number((mScore - hardBucketMean).toFixed(2))
             : null,
         scoreSamples: acc.scores.length,
@@ -677,9 +680,14 @@ export function computeEvalLeaderboard(
     .sort((a, b) => b.helpedCount - a.helpedCount || (b.avgSurvival7d ?? -1) - (a.avgSurvival7d ?? -1))
     .slice(0, 10);
 
+  // Separate confirmed/judge misleading assets from drifted-only assets needing review (#9 / #15).
   const staleMisleading = allGovItems
-    .filter((i) => i.misleadingStaleCount > 0 || i.codeRefFresh === false)
+    .filter((i) => i.misleadingStaleCount > 0)
     .sort((a, b) => b.misleadingStaleCount - a.misleadingStaleCount)
+    .slice(0, 10);
+
+  const staleNeedsReview = allGovItems
+    .filter((i) => i.codeRefFresh === false && i.misleadingStaleCount === 0)
     .slice(0, 10);
 
   const noisyFalseTrigger = allGovItems
@@ -697,6 +705,7 @@ export function computeEvalLeaderboard(
     memoryGovernance: {
       topHelpful,
       staleMisleading,
+      staleNeedsReview,
       noisyFalseTrigger,
     },
   };

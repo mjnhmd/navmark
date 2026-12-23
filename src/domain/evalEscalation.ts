@@ -48,7 +48,7 @@ import { saveItemRelation } from './itemRelations.js';
 import { createItem, findItem, updateItem } from './items.js';
 import { parseUnifiedDiffAddedLines } from './evalSnapshot.js';
 import { redactText } from './projectKey.js';
-import { getSessionEvalDetail, submitFindingFeedback } from './sessionEval.js';
+import { computeFindingIdentityKey, getSessionEvalDetail, submitFindingFeedback } from './sessionEval.js';
 import { getSessionEvalById } from './sessionHarvest.js';
 
 export const EVAL_AUTO_ESCALATE_CUTOVER_META_KEY = 'eval_auto_escalate_cutover_at';
@@ -194,29 +194,37 @@ export function isEvalEscalationDescendant(
 
 function isFindingHighConfidence(
   rev: SessionEvalReviewRecord,
-  findingId: string,
+  finding: EvalReviewFindingItem,
 ): boolean {
-  const linked = rev.dimensions.filter((d) => d.penalizedByFindingIds.includes(findingId));
-  if (linked.some((d) => d.confidence === 'high')) return true;
-  return rev.dimensions.some(
-    (d) =>
-      (d.dimension === 'problem_solving' || d.dimension === 'reasoning') &&
-      d.confidence === 'high',
-  );
+  // Prefer explicit per-finding confidence emitted by the blind judge (#3).
+  if (finding.confidence) {
+    return finding.confidence === 'high';
+  }
+  // Legacy reviews without per-finding confidence: only check dimensions explicitly linked to
+  // THIS findingId (never fall back to unrelated `problem_solving` / `reasoning` confidence).
+  const linked = rev.dimensions.filter((d) => d.penalizedByFindingIds.includes(finding.findingId));
+  return linked.some((d) => d.confidence === 'high');
+}
+
+interface EscalationFindingRef {
+  reviewId: number;
+  findingId: string;
+  defectKey: string;
 }
 
 /**
  * Deduplicates findings pointing at overlapping code ranges in the same file (<=15 lines apart),
- * preserving all underlying `(reviewId, findingId)` references so every duplicate card gets linked.
+ * preserving all underlying `(reviewId, findingId, defectKey)` references so every duplicate card gets linked.
  */
 function deduplicateFindingEntries(entries: readonly EvalEscalationFindingEntry[]): {
   primaryEntries: EvalEscalationFindingEntry[];
-  allRefs: Array<{ reviewId: number; findingId: string }>;
+  allRefs: EscalationFindingRef[];
   fingerprintParts: string[];
 } {
-  const allRefs = entries.map((e) => ({
+  const allRefs: EscalationFindingRef[] = entries.map((e) => ({
     reviewId: e.reviewId,
     findingId: e.finding.findingId,
+    defectKey: computeFindingIdentityKey(e.finding),
   }));
   const primaryEntries: EvalEscalationFindingEntry[] = [];
   const buckets = new Set<string>();
@@ -323,7 +331,7 @@ export function selectAutoEscalationFindings(
         sameFamily: rev.sameFamily,
         reviewCreatedAt: rev.createdAt,
         finding,
-        highConfidence: isFindingHighConfidence(rev, finding.findingId),
+        highConfidence: isFindingHighConfidence(rev, finding),
       });
     }
   }
@@ -530,7 +538,7 @@ function findExistingOpenEscalatedItem(
   db: Db,
   evalId: number,
   fingerprint: string,
-  requestedRefs: ReadonlyArray<{ reviewId: number; findingId: string }>,
+  requestedRefs: ReadonlyArray<EscalationFindingRef>,
 ): { itemId: string; sessionId: string | null } | null {
   const evalRec = getSessionEvalById(db, evalId);
   const escalations =
@@ -541,19 +549,34 @@ function findExistingOpenEscalatedItem(
     !Array.isArray(evalRec.difficultyBasis.escalations)
       ? (evalRec.difficultyBasis.escalations as Record<string, unknown>)
       : null;
+  const escalationsByKey =
+    evalRec?.difficultyBasis &&
+    typeof evalRec.difficultyBasis === 'object' &&
+    evalRec.difficultyBasis.escalationsByKey &&
+    typeof evalRec.difficultyBasis.escalationsByKey === 'object' &&
+    !Array.isArray(evalRec.difficultyBasis.escalationsByKey)
+      ? (evalRec.difficultyBasis.escalationsByKey as Record<string, unknown>)
+      : null;
 
-  if (escalations) {
-    for (const ref of requestedRefs) {
-      const entry = escalations[`${ref.reviewId}:${ref.findingId}`];
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-      const rec = entry as Record<string, unknown>;
-      const itemId = typeof rec.itemId === 'string' ? rec.itemId : null;
-      if (itemId && findItem(db, itemId)) {
-        return {
-          itemId,
-          sessionId: typeof rec.sessionId === 'string' ? rec.sessionId : null,
-        };
+  for (const ref of requestedRefs) {
+    let entry: unknown = escalationsByKey?.[ref.defectKey];
+    if (!entry && escalations) {
+      const legacy = escalations[`${ref.reviewId}:${ref.findingId}`];
+      if (legacy && typeof legacy === 'object' && !Array.isArray(legacy)) {
+        const legacyKey = (legacy as Record<string, unknown>).defectKey;
+        if (typeof legacyKey !== 'string' || legacyKey === ref.defectKey) {
+          entry = legacy;
+        }
       }
+    }
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const itemId = typeof rec.itemId === 'string' ? rec.itemId : null;
+    if (itemId && findItem(db, itemId)) {
+      return {
+        itemId,
+        sessionId: typeof rec.sessionId === 'string' ? rec.sessionId : null,
+      };
     }
   }
 
@@ -710,7 +733,7 @@ function buildEscalationBugFields(params: {
 function recordEscalationLinksOnEval(
   db: Db,
   evalId: number,
-  refs: ReadonlyArray<{ reviewId: number; findingId: string }>,
+  refs: ReadonlyArray<EscalationFindingRef>,
   payload: { itemId: string; sessionId: string | null; mode: 'auto' | 'manual'; fingerprint: string; at: string },
 ): void {
   const evalRec = getSessionEvalById(db, evalId);
@@ -722,10 +745,34 @@ function recordEscalationLinksOnEval(
     !Array.isArray(basisObj.escalations)
       ? { ...(basisObj.escalations as Record<string, unknown>) }
       : {};
+  const existingByKey =
+    basisObj.escalationsByKey &&
+    typeof basisObj.escalationsByKey === 'object' &&
+    !Array.isArray(basisObj.escalationsByKey)
+      ? { ...(basisObj.escalationsByKey as Record<string, unknown>) }
+      : {};
   for (const ref of refs) {
-    existing[`${ref.reviewId}:${ref.findingId}`] = payload;
+    const entryWithKey = { ...payload, defectKey: ref.defectKey };
+    existing[`${ref.reviewId}:${ref.findingId}`] = entryWithKey;
+    existingByKey[ref.defectKey] = entryWithKey;
   }
   basisObj.escalations = existing;
+  basisObj.escalationsByKey = existingByKey;
+  db.prepare('UPDATE session_eval SET difficulty_basis_json = ? WHERE id = ?').run(
+    JSON.stringify(basisObj),
+    evalId,
+  );
+}
+
+function markAutoEscalateCheckedOnEval(
+  db: Db,
+  evalId: number,
+  state: { reviewCount: number; maxReviewUpdatedAt: string; reason: string; checkedAt: string },
+): void {
+  const evalRec = getSessionEvalById(db, evalId);
+  if (!evalRec) return;
+  const basisObj = { ...(evalRec.difficultyBasis ?? {}) } as Record<string, unknown>;
+  basisObj.autoEscalateChecked = state;
   db.prepare('UPDATE session_eval SET difficulty_basis_json = ? WHERE id = ?').run(
     JSON.stringify(basisObj),
     evalId,
@@ -896,7 +943,7 @@ export async function escalateEvalFindingsToBug(
           sameFamily: rev.sameFamily,
           reviewCreatedAt: rev.createdAt,
           finding,
-          highConfidence: isFindingHighConfidence(rev, finding.findingId),
+          highConfidence: isFindingHighConfidence(rev, finding),
         });
       }
     }
@@ -1104,8 +1151,11 @@ export async function drainPendingEvalEscalations(
   }
 
   const rows = db
-    .prepare<{ id: number; session_id: string }>(
-      `SELECT DISTINCT se.id, se.session_id
+    .prepare<{ id: number; session_id: string; review_count: number; max_review_updated_at: string }>(
+      `SELECT se.id,
+              se.session_id,
+              COUNT(r.id) AS review_count,
+              MAX(r.updated_at) AS max_review_updated_at
          FROM latest_session_eval se
          JOIN session_eval_review r ON r.eval_id = se.id
         WHERE se.task_kind = 'coding'
@@ -1119,6 +1169,11 @@ export async function drainPendingEvalEscalations(
                  WHERE s.module = 'session_eval'
                    AND s.action = 'eval_escalate_dispatched'
                    AND s.target_id = 'eval:' || se.id
+              )
+        GROUP BY se.id, se.session_id
+       HAVING NOT (
+                CAST(COALESCE(json_extract(se.difficulty_basis_json, '$.autoEscalateChecked.reviewCount'), -1) AS INTEGER) = COUNT(r.id)
+                AND COALESCE(json_extract(se.difficulty_basis_json, '$.autoEscalateChecked.maxReviewUpdatedAt'), '') = MAX(r.updated_at)
               )
         ORDER BY se.evaluated_at DESC, se.id DESC
         LIMIT 20`,
@@ -1143,6 +1198,21 @@ export async function drainPendingEvalEscalations(
       });
       if (res.escalated && res.item) {
         escalatedItemIds.push(res.item.id);
+      } else if (
+        res.skippedReason &&
+        res.skippedReason !== 'daily_limit_reached' &&
+        res.skippedReason !== 'daily_limit_disabled' &&
+        res.skippedReason !== 'agent_budget_exceeded'
+      ) {
+        // Persist terminal evaluation state for this exact review snapshot so permanently ineligible
+        // candidates do not starve newer evals out of the top-20 queue (#12). Any new judge review
+        // or finding verdict update changes `(review_count, max_review_updated_at)` and re-admits it.
+        markAutoEscalateCheckedOnEval(db, row.id, {
+          reviewCount: Number(row.review_count),
+          maxReviewUpdatedAt: String(row.max_review_updated_at),
+          reason: res.skippedReason,
+          checkedAt: now.toISOString(),
+        });
       }
     } catch (err) {
       recordAutomationStep(db, {

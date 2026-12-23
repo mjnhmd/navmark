@@ -29,16 +29,21 @@ import { confirmRule, createRule, listRules } from '../../src/domain/rules.js';
 import {
   drainPendingBlindEvaluations,
   getSessionEvalDetail,
+  listEvalSessionSummaries,
   localizeSessionEvalReviews,
   needsEvalReviewLocalization,
   runSessionEvaluation,
 } from '../../src/domain/sessionEval.js';
 import {
   commitStagedSessionEval,
+  flushReadySessionEvalGates,
   ingestSettledSessionTree,
   updateSessionHumanOutcome,
 } from '../../src/domain/sessionHarvest.js';
-import { settleSessionMemoryVerdicts } from '../../src/domain/sessionMemoryEval.js';
+import {
+  evaluateSessionMemoriesDeterministic,
+  settleSessionMemoryVerdicts,
+} from '../../src/domain/sessionMemoryEval.js';
 import {
   listTopics,
   proposeTopics,
@@ -241,7 +246,8 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
       git(repoDir, 'commit', '-m', 'feat: squash PR #42 large widget metrics');
       git(repoDir, 'branch', '-D', 'feat/squash-large');
 
-      const survivalRes = inspectSessionCodeSurvival(db, evalRec.id, { ignoreAgeGate: true });
+      const t8d = new Date(Date.now() + 8 * 24 * 60 * 60 * 1000);
+      const survivalRes = inspectSessionCodeSurvival(db, evalRec.id, { now: t8d });
       expect(survivalRes.survivalMethod).toBe('patch_or_line_match');
       expect(survivalRes.survivalRate7d).not.toBeNull();
       expect(survivalRes.survivalRate7d!).toBeGreaterThanOrEqual(0.95);
@@ -438,7 +444,9 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
       // Revert the commit on main!
       git(repoDir, 'revert', '--no-edit', committedSha);
 
-      const patrol = runCodeSurvivalPatrol(db, { ignoreAgeGate: true });
+      const patrol = runCodeSurvivalPatrol(db, {
+        now: new Date(Date.now() + 8 * 24 * 60 * 60 * 1000),
+      });
       expect(patrol.reverted).toBe(1);
       expect(patrol.fnPenalizedReviews).toBe(1);
 
@@ -2464,6 +2472,399 @@ describe('Phase 3: Squash/Rebase Code Survival Patrol, Revert Backfill & latest_
 
       // Idempotent: a second reconcile does nothing.
       expect(reconcileEscalationVerdicts(db).reconciled).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('enforces eval audit fixes #5/#8/#9/#10/#11/#12/#13/#14/#15 and #2/#4 tail guards', async () => {
+    const { repoDir, db } = setupEnv();
+    try {
+      const projectKey = 'github.com/local/eval-p3';
+      const nowMs = Date.now();
+      const isoAt = (offsetMs: number) => new Date(nowMs + offsetMs).toISOString();
+
+      // #8: Earlier session's `host_attested` item_verification on a DIFFERENT code_fingerprint
+      // must NEVER bleed onto a later session on the same item.
+      const { item } = createItem(db, {
+        kind: 'bug',
+        title: 'Scoped verification test',
+        projects: [projectKey],
+      });
+      db.prepare(
+        `INSERT INTO item_verification (
+           item_id, check_name, environment, round, result, attestation_tier,
+           code_fingerprint, actor, created_at, updated_at
+         ) VALUES (?, 'npm test', 'host_attested', 'r1', 'passed', 'host_attested', 'old-fp-abc', 'cli', ?, ?)`,
+      ).run(item.id, isoAt(-60_000), isoAt(-60_000));
+
+      const pre1 = captureWorkspaceRunmark(repoDir);
+      writeFileSync(join(repoDir, 'src', 'scoped.ts'), 'export const scopedVal = 42;\n', 'utf8');
+      git(repoDir, 'add', 'src/scoped.ts');
+      git(repoDir, 'commit', '-m', 'feat: add scoped value');
+
+      upsertAgentSession(db, {
+        sessionId: 'sess-scoped-ver',
+        runtimePlugin: 'claude-code',
+        origin: 'hook_passive',
+        projectKey,
+        cwd: repoDir,
+        branch: 'main',
+        itemId: item.id,
+        title: 'Unverified follow-up edit',
+        status: 'idle',
+        model: 'claude-sonnet-5-5',
+        settled: true,
+        preRunmark: pre1,
+      });
+      await ingestSettledSessionTree(db, {
+        mainSessionId: 'sess-scoped-ver',
+        runtimePlugin: 'claude-code',
+        harvestSource: 'hook_events',
+      });
+      const scopedEval = commitStagedSessionEval(db, 'sess-scoped-ver', 'manual')!;
+      expect(scopedEval.verificationTier).toBe('none');
+
+      // #10: `ignoreAgeGate: true` at ageDays < 7 runs preview-only and NEVER freezes survival_rate_7d in DB.
+      const preview = inspectSessionCodeSurvival(db, scopedEval.id, {
+        ignoreAgeGate: true,
+        now: new Date(nowMs + 24 * 60 * 60 * 1000),
+      });
+      expect(preview.previewOnly).toBe(true);
+      expect(preview.survivalRate7d).toBeNull();
+      const reloadedAfterPreview = getSessionEvalDetail(db, 'sess-scoped-ver')!;
+      expect(reloadedAfterPreview.eval.survivalRate7d).toBeNull();
+      expect(reloadedAfterPreview.eval.survivalCheckedAt).toBeNull();
+
+      // #9: Code reference drift (`codeRefFresh === false`) stays `pending`, does NOT increment
+      // rule.hurt_count or auto-retire the rule, and appears in `staleNeedsReview` (NOT `staleMisleading`).
+      const driftRule = confirmRule(
+        db,
+        createRule(db, {
+          projectKey,
+          title: 'Keep base exports stable',
+          cue: 'base',
+          cueGlobs: ['src/scoped.ts'],
+          codeRefs: [{ path: 'src/scoped.ts', line: 1, fileDigest: 'stale-old-digest-0000' }],
+          mechanism: 'Old digest drifted after refactor',
+          action: 'Review rule before retiring',
+        }).id,
+        'human',
+      );
+      recordRuleInjections(db, {
+        sessionId: 'sess-scoped-ver',
+        inlineRules: [driftRule.id],
+      });
+      const mems = evaluateSessionMemoriesDeterministic(db, {
+        evalId: scopedEval.id,
+        sessionId: 'sess-scoped-ver',
+        projectKey,
+        itemId: item.id,
+        changedFiles: ['src/scoped.ts'],
+        preHeadSha: pre1.headSha,
+      });
+      const driftMem = mems.find((m) => m.assetKind === 'rule' && m.assetId === String(driftRule.id));
+      expect(driftMem?.codeRefFresh).toBe(false);
+      expect(driftMem?.verdict).toBe('pending');
+      const driftRuleAfter = listRules(db, { status: 'all' }).find((r) => r.id === driftRule.id);
+      expect(driftRuleAfter?.hurtCount).toBe(0);
+      expect(driftRuleAfter?.status).toBe('active');
+
+      const lbAfterDrift = computeEvalLeaderboard(db, { windowDays: 30 });
+      expect(
+        lbAfterDrift.memoryGovernance.staleMisleading.some((m) => m.assetId === String(driftRule.id)),
+      ).toBe(false);
+      expect(
+        (lbAfterDrift.memoryGovernance.staleNeedsReview ?? []).some(
+          (m) => m.assetId === String(driftRule.id),
+        ),
+      ).toBe(true);
+
+      // #5 + #15: hardBoard passRate excludes awaitingVerificationCount (returns null when 0 settled,
+      // not 0%), and avgScoreDelta is null when model has < 3 scored samples.
+      upsertAgentSession(db, {
+        sessionId: 'sess-hard-await',
+        runtimePlugin: 'codex-cli',
+        projectKey,
+        cwd: repoDir,
+        title: 'Hard pending session',
+        status: 'idle',
+        model: 'gpt-await-only',
+        settled: true,
+      });
+      db.prepare(
+        `INSERT INTO session_eval (
+           session_id, eval_epoch, project_key, harness, model_id, model_family,
+           end_reason, difficulty_tier, snapshot_mode, diff_files_count, evaluated_at
+         ) VALUES ('sess-hard-await', 'ep-1', ?, 'codex-cli', 'gpt-await-only', 'openai',
+           'manual', 'L3', 'diff_only_snapshot', 3, ?)`,
+      ).run(projectKey, isoAt(0));
+      const lbHard = computeEvalLeaderboard(db, { windowDays: 30 });
+      const awaitRow = lbHard.hardBoard.find((r) => r.modelId === 'gpt-await-only');
+      expect(awaitRow?.awaitingVerificationCount).toBe(1);
+      expect(awaitRow?.passRate).toBeNull();
+      expect(awaitRow?.avgScoreDelta).toBeNull();
+
+      // #11: Escalation link bound by defect identity key — re-running review with a DIFFERENT
+      // defect occupying `F1` must NOT inherit the old `F1`'s `escalatedItemId`.
+      upsertAgentSession(db, {
+        sessionId: 'sess-rerun-esc',
+        runtimePlugin: 'claude-code',
+        projectKey,
+        cwd: repoDir,
+        title: 'Rerun escalation isolation',
+        status: 'idle',
+        model: 'claude-sonnet-5-5',
+        settled: true,
+      });
+      const rerunEvalId = Number(
+        db
+          .prepare(
+            `INSERT INTO session_eval (
+               session_id, eval_epoch, project_key, harness, model_id, model_family,
+               end_reason, difficulty_tier, snapshot_mode, diff_files_count, frozen_diff_text, evaluated_at
+             ) VALUES ('sess-rerun-esc', 'ep-1', ?, 'claude-code', 'claude-sonnet-5-5', 'anthropic',
+               'manual', 'L2', 'diff_only_snapshot', 1, 'diff --git a/src/scoped.ts b/src/scoped.ts\n@@ -0,0 +1,1 @@\n+export const scopedVal = 42;\n', ?)`,
+          )
+          .run(projectKey, isoAt(0)).lastInsertRowid,
+      );
+      const revId = Number(
+        db
+          .prepare(
+            `INSERT INTO session_eval_review (
+               eval_id, session_id, judge_id, judge_runtime, judge_model, judge_family,
+               same_family, panel_size, snapshot_mode, blind_packet_digest, proposed_difficulty,
+               dimensions_json, findings_json, filtered_no_triple_count, fn_penalized, created_at, updated_at
+             ) VALUES (?, 'sess-rerun-esc', 'j-1', 'api:openai-compatible', 'gpt-6.1-terra', 'openai',
+               0, 1, 'diff_only_snapshot', 'd1', 'L2', ?, ?, 0, 0, ?, ?)`,
+          )
+          .run(
+            rerunEvalId,
+            JSON.stringify([
+              { dimension: 'understanding', baseAnchorScore: 5, penalizedByFindingIds: [], confidence: 'high', evidenceRefs: [], rationale: 'ok' },
+              { dimension: 'tool_use', baseAnchorScore: 5, penalizedByFindingIds: [], confidence: 'high', evidenceRefs: [], rationale: 'ok' },
+              { dimension: 'reasoning', baseAnchorScore: 5, penalizedByFindingIds: [], confidence: 'high', evidenceRefs: [], rationale: 'ok' },
+              { dimension: 'problem_solving', baseAnchorScore: 5, penalizedByFindingIds: ['F1'], confidence: 'high', evidenceRefs: [], rationale: 'bad' },
+            ]),
+            JSON.stringify([
+              {
+                findingId: 'F1',
+                severity: 'must_fix',
+                confidence: 'high',
+                filePath: 'src/scoped.ts',
+                lineStart: 1,
+                trigger: 'Old defect trigger A',
+                consequence: 'Old defect crash A',
+              },
+            ]),
+            isoAt(0),
+            isoAt(0),
+          ).lastInsertRowid,
+      );
+      const manualEsc = await escalateEvalFindingsToBug(db, {
+        sessionId: 'sess-rerun-esc',
+        mode: 'manual',
+        findingRefs: [{ reviewId: revId, findingId: 'F1' }],
+      });
+      expect(manualEsc.escalated).toBe(true);
+      expect(getSessionEvalDetail(db, 'sess-rerun-esc')?.reviews[0]?.findings[0]?.escalatedItemId).toBe(
+        manualEsc.item!.id,
+      );
+      // Simulate re-run replacing F1 with a completely different defect at line 1:
+      db.prepare('UPDATE session_eval_review SET findings_json = ?, updated_at = ? WHERE id = ?').run(
+        JSON.stringify([
+          {
+            findingId: 'F1',
+            severity: 'must_fix',
+            confidence: 'high',
+            filePath: 'src/scoped.ts',
+            lineStart: 1,
+            trigger: 'Brand new unrelated trigger B',
+            consequence: 'Brand new unrelated crash B',
+          },
+        ]),
+        isoAt(5_000),
+        revId,
+      );
+      const afterRerun = getSessionEvalDetail(db, 'sess-rerun-esc')!;
+      expect(afterRerun.reviews[0]?.findings[0]?.escalatedItemId).toBeUndefined();
+      // #5: rawJudgeScore vs derived score & adjustments exposed on aggregatedDimensions
+      expect(afterRerun.aggregatedDimensions.problem_solving.rawJudgeScore).toBe(5);
+      expect(afterRerun.aggregatedDimensions.problem_solving.score).toBe(1);
+      expect(afterRerun.aggregatedDimensions.problem_solving.adjustments?.length).toBeGreaterThan(0);
+
+      // #13: GET /api/sessions/:id/eval?locale=zh-CN stays read-only (reports needsLocalization, no DB mutation)
+      const app = createApp(db);
+      const getRes = await app.request('/api/sessions/sess-rerun-esc/eval?locale=zh-CN');
+      expect(getRes.status).toBe(200);
+      const getJson = (await getRes.json()) as { localizing?: boolean };
+      expect(getJson.localizing).toBeUndefined();
+
+      // #14 + same-source counts: model filter scopes counts/health to that model
+      const sumModel = listEvalSessionSummaries(db, {
+        windowDays: 30,
+        modelId: 'gpt-await-only',
+        filter: 'all',
+      });
+      expect(sumModel.counts.evaluated).toBe(1);
+      expect(sumModel.total).toBe(1);
+
+      // #12: Anti-starvation — 22 ineligible single-judge evals ahead of 1 eligible consensus eval
+      // must NOT starve the queue across ticks.
+      for (let i = 0; i < 22; i += 1) {
+        const sid = `sess-inelig-${i}`;
+        upsertAgentSession(db, {
+          sessionId: sid,
+          runtimePlugin: 'claude-code',
+          projectKey,
+          cwd: repoDir,
+          title: `Ineligible ${i}`,
+          status: 'idle',
+          model: 'claude-sonnet-5-5',
+          settled: true,
+        });
+        const eid = Number(
+          db
+            .prepare(
+              `INSERT INTO session_eval (
+                 session_id, eval_epoch, project_key, harness, model_id, model_family,
+                 end_reason, difficulty_tier, snapshot_mode, diff_files_count, frozen_diff_text, evaluated_at
+               ) VALUES (?, 'ep-1', ?, 'claude-code', 'claude-sonnet-5-5', 'anthropic',
+                 'manual', 'L2', 'diff_only_snapshot', 1, 'diff --git a/src/scoped.ts b/src/scoped.ts\n@@ -0,0 +1,1 @@\n+export const scopedVal = 42;\n', ?)`,
+            )
+            .run(sid, projectKey, isoAt(10_000 + i * 100)).lastInsertRowid,
+        );
+        db.prepare(
+          `INSERT INTO session_eval_review (
+             eval_id, session_id, judge_id, judge_runtime, judge_model, judge_family,
+             same_family, panel_size, snapshot_mode, blind_packet_digest, proposed_difficulty,
+             dimensions_json, findings_json, filtered_no_triple_count, fn_penalized, created_at, updated_at
+           ) VALUES (?, ?, 'j-single', 'api:openai-compatible', 'gpt-6.1-terra', 'openai',
+             0, 1, 'diff_only_snapshot', 'd-single', 'L2', '[]', ?, 0, 0, ?, ?)`,
+        ).run(
+          eid,
+          sid,
+          JSON.stringify([
+            {
+              findingId: 'F1',
+              severity: 'must_fix',
+              filePath: 'src/scoped.ts',
+              lineStart: 1,
+              trigger: 'single judge only',
+              consequence: 'needs consensus',
+            },
+          ]),
+          isoAt(10_000 + i * 100),
+          isoAt(10_000 + i * 100),
+        );
+      }
+      // Older eligible consensus eval behind the 22 ineligible ones:
+      upsertAgentSession(db, {
+        sessionId: 'sess-starved-eligible',
+        runtimePlugin: 'claude-code',
+        projectKey,
+        cwd: repoDir,
+        title: 'Eligible behind queue',
+        status: 'idle',
+        model: 'claude-sonnet-5-5',
+        settled: true,
+      });
+      const eligEvalId = Number(
+        db
+          .prepare(
+            `INSERT INTO session_eval (
+               session_id, eval_epoch, project_key, harness, model_id, model_family,
+               end_reason, difficulty_tier, snapshot_mode, diff_files_count, frozen_diff_text, evaluated_at
+             ) VALUES ('sess-starved-eligible', 'ep-1', ?, 'claude-code', 'claude-sonnet-5-5', 'anthropic',
+               'manual', 'L2', 'diff_only_snapshot', 1, 'diff --git a/src/starved.ts b/src/starved.ts\n@@ -0,0 +1,1 @@\n+export const starvedVal = 99;\n', ?)`,
+          )
+          .run(projectKey, isoAt(-50_000)).lastInsertRowid,
+      );
+      for (const [jid, jmodel, jfam] of [
+        ['j-oai', 'gpt-6.1-terra', 'openai'],
+        ['j-gem', 'gemini-4-neon', 'google'],
+      ] as const) {
+        db.prepare(
+          `INSERT INTO session_eval_review (
+             eval_id, session_id, judge_id, judge_runtime, judge_model, judge_family,
+             same_family, panel_size, snapshot_mode, blind_packet_digest, proposed_difficulty,
+             dimensions_json, findings_json, filtered_no_triple_count, fn_penalized, created_at, updated_at
+           ) VALUES (?, 'sess-starved-eligible', ?, 'api:openai-compatible', ?, ?,
+             0, 2, 'diff_only_snapshot', 'd-elig', 'L2', '[]', ?, 0, 0, ?, ?)`,
+        ).run(
+          eligEvalId,
+          jid,
+          jmodel,
+          jfam,
+          JSON.stringify([
+            {
+              findingId: 'F1',
+              severity: 'must_fix',
+              confidence: 'high',
+              filePath: 'src/starved.ts',
+              lineStart: 1,
+              trigger: 'Consensus real bug',
+              consequence: 'Real outage',
+            },
+          ]),
+          isoAt(5_000),
+          isoAt(5_000),
+        );
+      }
+
+      const tick1 = await drainPendingEvalEscalations(db, {
+        ignoreCutover: true,
+        evalConfigOverride: { enabled: true, autoEscalateMustFix: true, autoEscalateDailyLimit: 2 },
+        now: new Date(nowMs + 20_000),
+      });
+      expect(tick1.scanned).toBe(20);
+      // Tick 2 skips the 20 marked-ineligible rows and immediately reaches `sess-starved-eligible`!
+      const tick2 = await drainPendingEvalEscalations(db, {
+        ignoreCutover: true,
+        evalConfigOverride: { enabled: true, autoEscalateMustFix: true, autoEscalateDailyLimit: 2 },
+        now: new Date(nowMs + 21_000),
+      });
+      expect(tick2.escalatedCount).toBe(1);
+
+      // #2: `item_advanced` requires an actual status transition (already-testing item does NOT auto-flush)
+      const { item: testingItem } = createItem(db, {
+        kind: 'bug',
+        title: 'Already in testing',
+        status: 'testing',
+        projects: [projectKey],
+      });
+      upsertAgentSession(db, {
+        sessionId: 'sess-already-testing',
+        runtimePlugin: 'claude-code',
+        projectKey,
+        cwd: repoDir,
+        itemId: testingItem.id,
+        title: 'Edit on already testing item',
+        status: 'running',
+        model: 'claude-sonnet-5-5',
+        settled: false,
+      });
+      await ingestSettledSessionTree(db, {
+        mainSessionId: 'sess-already-testing',
+        runtimePlugin: 'claude-code',
+        harvestSource: 'hook_events',
+      });
+      const flushedAlreadyTesting = flushReadySessionEvalGates(db, { nowMs: nowMs + 1000 });
+      expect(flushedAlreadyTesting.some((e) => e.sessionId === 'sess-already-testing')).toBe(false);
+
+      // #4: Uncontextualized MCP window_cutover with >=25 files is refused pre-commit (returns null)
+      upsertAgentSession(db, {
+        sessionId: 'mcp:99999:1',
+        runtimePlugin: 'mcp-client',
+        projectKey,
+        cwd: repoDir,
+        title: 'MCP bulk cutover',
+        status: 'idle',
+        model: null,
+        settled: true,
+        changedFiles: Array.from({ length: 30 }, (_, idx) => `src/file-${idx}.ts`),
+      });
+      expect(commitStagedSessionEval(db, 'mcp:99999:1', 'window_cutover')).toBeNull();
     } finally {
       db.close();
     }
