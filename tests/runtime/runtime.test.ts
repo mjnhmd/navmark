@@ -1171,12 +1171,15 @@ describe('Host-Driven AgentRuntimePlugin SPI, Git Guards, Worktree Quotas & Mult
       displayName: 'Kettu',
       capabilities: {
         structuredOutput: 'cli_json_schema',
-        readOnlyMode: false,
+        supportsResume: true,
         enforcesReadOnlySandbox: false,
         externalSessionSync: true,
-        sessionArchiving: true,
-        streamingEvents: false,
+        archiveQuotaRelease: true,
+        subSessionRoles: false,
         openDesktopApp: false,
+      },
+      async probeStatus() {
+        return { installed: true, reachable: true };
       },
       async executeStage() {
         throw new Error('runtime should not be invoked when preflight validation fails');
@@ -1249,12 +1252,15 @@ describe('Host-Driven AgentRuntimePlugin SPI, Git Guards, Worktree Quotas & Mult
       displayName: 'Kettu',
       capabilities: {
         structuredOutput: 'cli_json_schema',
-        readOnlyMode: false,
+        supportsResume: true,
         enforcesReadOnlySandbox: false,
         externalSessionSync: true,
-        sessionArchiving: true,
-        streamingEvents: false,
+        archiveQuotaRelease: true,
+        subSessionRoles: false,
         openDesktopApp: false,
+      },
+      async probeStatus() {
+        return { installed: true, reachable: true };
       },
       async executeStage<T>(req: StageExecutionRequest) {
         stageInvocations += 1;

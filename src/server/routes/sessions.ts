@@ -673,14 +673,19 @@ export function createSessionRoutes(db: Db): Hono {
       undefined;
 
     const surface = await getActivePluginSurface();
-    const targetRuntimeId =
+    const explicitRuntimeId =
       (typeof body.runtimeId === 'string' && body.runtimeId.trim()) ||
       existing?.runtimePlugin ||
-      readInstallation().config?.defaultRuntime;
-    const entry =
-      surface.agentRuntimes.find(
-        (r) => r.adapter.id === targetRuntimeId && r.adapter.capabilities.openDesktopApp,
-      ) ?? surface.agentRuntimes.find((r) => r.adapter.capabilities.openDesktopApp);
+      null;
+    const targetRuntimeId =
+      explicitRuntimeId ?? readInstallation().config?.defaultRuntime;
+    const entry = explicitRuntimeId
+      ? surface.agentRuntimes.find(
+          (r) => r.adapter.id === explicitRuntimeId && r.adapter.capabilities.openDesktopApp,
+        )
+      : (surface.agentRuntimes.find(
+          (r) => r.adapter.id === targetRuntimeId && r.adapter.capabilities.openDesktopApp,
+        ) ?? surface.agentRuntimes.find((r) => r.adapter.capabilities.openDesktopApp));
     const resolvedRuntimeId =
       entry?.adapter.id ??
       targetRuntimeId ??

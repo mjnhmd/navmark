@@ -1482,12 +1482,15 @@ describe('src/server HTTP API, plugin boundary fault-isolation & SPA serving', (
           displayName: 'Kettu',
           capabilities: {
             structuredOutput: 'cli_json_schema',
-            readOnlyMode: false,
+            supportsResume: true,
             enforcesReadOnlySandbox: false,
             externalSessionSync: true,
-            sessionArchiving: true,
-            streamingEvents: false,
+            archiveQuotaRelease: true,
+            subSessionRoles: false,
             openDesktopApp: false,
+          },
+          async probeStatus() {
+            return { installed: true, reachable: true };
           },
           async executeStage<T>(req: { cwd: string }) {
             seenCwds.push(req.cwd);

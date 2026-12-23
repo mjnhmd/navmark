@@ -33,7 +33,7 @@ function makeRuntimeCtx(): RuntimeContext {
       list: () => [],
     },
     audit: {
-      recordStep: () => 1,
+      recordStep: () => ({ id: 1 }),
       hasStepForTarget: () => false,
     },
     llm: {
@@ -41,6 +41,14 @@ function makeRuntimeCtx(): RuntimeContext {
       complete: async () => {
         throw new Error('unused');
       },
+    },
+    inbox: {
+      queryRecentSignals: () => [],
+      getCursor: () => null,
+      setCursor: () => {},
+    },
+    git: {
+      collectProjectSignals: async () => [],
     },
   };
 }

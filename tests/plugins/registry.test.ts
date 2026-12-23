@@ -121,6 +121,7 @@ describe('Plugin SDK, Dynamic Registry, Built-in OSS Connectors & Fault-Isolated
     expect(registry.getAgentRuntimes().map((r) => r.adapter.id)).toEqual([
       'claude-cli',
       'codex-cli',
+      'orca',
     ]);
 
     const pollRes = await registry.pollAllInboxSources(db, { userHome });
