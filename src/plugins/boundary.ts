@@ -26,6 +26,7 @@ export const PLUGIN_TIMEOUT_DEFAULTS = {
   handleWebhook: 10_000,
   fetchIssue: 10_000,
   probeStatus: 5_000,
+  listRecentSessions: 6_000,
   executeStage: 1_200_000,
   archiveSession: 10_000,
   syncExternalSessions: 30_000,

@@ -1136,8 +1136,9 @@ export async function triagePendingInboxEvents(
         project_key: string | null;
         status: string;
         title: string;
+        last_assistant_message: string | null;
       }>(
-        "SELECT session_id, item_id, project_key, status, title FROM agent_session WHERE session_role = 'main' ORDER BY updated_at DESC LIMIT 25",
+        "SELECT session_id, item_id, project_key, status, title, last_assistant_message FROM agent_session WHERE session_role = 'main' ORDER BY updated_at DESC LIMIT 25",
       )
       .all();
     const projects = db
@@ -1507,10 +1508,12 @@ export async function triagePendingInboxEvents(
                   '',
                   '### Active & Recent Agent Sessions',
                   recentSessions
-                    .map(
-                      (s) =>
-                        `- ${s.session_id} [${s.status}]${s.item_id ? ` item=${s.item_id}` : ''}${s.project_key ? ` project=${s.project_key}` : ''}: ${redactText(s.title)}`,
-                    )
+                    .map((s) => {
+                      const replySnippet = s.last_assistant_message?.trim()
+                        ? ` | latest: ${redactText(s.last_assistant_message.replace(/\s+/g, ' ').trim()).slice(0, 220)}`
+                        : '';
+                      return `- ${s.session_id} [${s.status}]${s.item_id ? ` item=${s.item_id}` : ''}${s.project_key ? ` project=${s.project_key}` : ''}: ${redactText(s.title)}${replySnippet}`;
+                    })
                     .join('\n') || '(none)',
                   ...(negBlock ? ['', negBlock] : []),
                   ...(tuningBlock ? ['', tuningBlock] : []),

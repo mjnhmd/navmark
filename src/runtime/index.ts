@@ -109,11 +109,31 @@ export {
   type TrustedCommandExecResult,
 } from './pipelineRunner.js';
 
+export {
+  checkPreDispatchSessionDedup,
+  DEFAULT_DEDUP_LOOKBACK_HOURS,
+  evaluateSessionDedupCandidates,
+  extractBranchCandidates,
+  extractHighSignalAnchors,
+  isCandidateInProjectScope,
+  isSessionActiveStatus,
+  resolveRelatedProjectScope,
+  STRONG_DEDUP_SCORE_THRESHOLD,
+  WEAK_DEDUP_SCORE_THRESHOLD,
+  type AnchorKind,
+  type DedupCandidateSession,
+  type HighSignalAnchor,
+  type PreDispatchDedupMatch,
+  type PreDispatchDedupResult,
+} from './sessionDedup.js';
+
 export type {
   AgentRuntimePlugin,
+  ListRecentSessionsRequest,
   PipelineStageRole,
   RuntimeCapabilities,
   RuntimeContext,
+  RuntimeRecentSessionSnapshot,
   RuntimeStreamEvent,
   RuntimeSyncContext,
   StageExecutionRequest,

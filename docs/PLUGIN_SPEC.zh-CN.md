@@ -590,6 +590,10 @@ export interface AgentRuntimePlugin {
 
   getQuotaSummary?(ctx: RuntimeContext): Promise<RuntimeQuotaSummary>;
   reclaimQuota?(neededSlots: number, ctx: RuntimeContext): Promise<number>;
+  listRecentSessions?(
+    req: ListRecentSessionsRequest,
+    ctx: RuntimeContext,
+  ): Promise<RuntimeRecentSessionSnapshot[]>;
   syncExternalSessions?(
     ctx: RuntimeSyncContext,
   ): Promise<{ seen: number; updated: number; warnings: string[] }>;
@@ -1203,6 +1207,7 @@ NavMark 对每一次插件钩子调用均包裹 `withPluginBoundary` 与 `AbortC
 | `collectItemOrigins` | `1,800 ms` | 跳过慢速信号源卡片，绝不阻塞工作台抽屉打开 |
 | `rerank` | `2,500 ms` | 保留 SQLite FTS5 BM25 原始排序结果 |
 | `probeStatus` | `5,000 ms` | 将该运行时标记为当前不可达 |
+| `listRecentSessions` | `6,000 ms` | 安全降级为 `[]`，仅使用本地会话台账继续派发 |
 | `handleWebhook` | `10,000 ms` | 中止当前 Webhook 请求并记录失败计数 |
 | `fetchIssue` | `10,000 ms` | 安全返回 `null` / `[]` |
 | `archiveSession` | `10,000 ms` | 记录告警步骤，不阻塞本地会话状态更新 |

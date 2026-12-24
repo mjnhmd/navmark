@@ -117,6 +117,12 @@ import {
   acquireExecutionWorkspace,
   type AcquiredExecutionWorkspace,
 } from './worktreeManager.js';
+import {
+  checkPreDispatchSessionDedup,
+  extractBranchCandidates,
+  isSessionActiveStatus,
+  type PreDispatchDedupMatch,
+} from './sessionDedup.js';
 
 export interface TrustedCommandExecResult {
   exitCode: number;
@@ -178,6 +184,10 @@ export interface RunAgentPipelineOptions {
   triggerEvolution?: boolean;
   /** Automatically reassign & re-dispatch once if the agent proves this task belongs to another registered local repo. Default: true. */
   allowAutoReroute?: boolean;
+  /** Pre-dispatch session deduplication mode. Defaults to `'auto_only'` (enabled for `origin === 'navmark_auto'`). */
+  preDispatchDedup?: 'auto_only' | 'always' | 'off';
+  /** Lookback window (hours) for recently updated idle/completed sessions during pre-dispatch dedup. Default: 6. */
+  dedupLookbackHours?: number;
   /** Internal recursion guard preventing multi-hop reroute loops (hard cap: 1). */
   rerouteDepth?: number;
   abortSignal?: AbortSignal;
@@ -196,6 +206,7 @@ export interface PipelineRunResult {
     | 'review_blocked'
     | 'wrong_repo'
     | 'rerouted'
+    | 'dedup_skipped'
     | 'circuit_broken';
   sessionId: string | null;
   forensicSessionId: string | null;
@@ -215,6 +226,7 @@ export interface PipelineRunResult {
   commitSha: string | null;
   committedFiles: string[];
   harvest: SessionHarvest | null;
+  dedupMatch?: PreDispatchDedupMatch | null;
   wrongRepository?: WrongRepositoryReport | null;
   reroutedTo?: {
     projectKey: string;
@@ -328,6 +340,8 @@ export function resolveEffectiveBaseBranch(
     explicitBaseBranch?: string | null;
     itemId?: string | null;
     projectKey: string;
+    repoRoot?: string | null;
+    hintTexts?: readonly (string | null | undefined)[];
   },
 ): string | null {
   const explicit = params.explicitBaseBranch?.trim();
@@ -347,6 +361,18 @@ export function resolveEffectiveBaseBranch(
       }
     } catch {
       // ignore if item not found or minimal schema
+    }
+  }
+
+  // If task text explicitly cites a single non-generic branch that actually exists in repoRoot
+  // (local branch or origin/<branch>), prefer it over blindly falling back to defaultBranch.
+  if (params.repoRoot?.trim() && params.hintTexts?.length) {
+    const mentioned = extractBranchCandidates(params.hintTexts);
+    if (mentioned.length > 0) {
+      const existing = mentioned.filter((branch) => Boolean(resolveGitRefSha(params.repoRoot!, branch)));
+      if (existing.length === 1) {
+        return existing[0]!;
+      }
     }
   }
 
@@ -757,6 +783,177 @@ export async function runAgentPipeline(
   };
 
   try {
+    // Pre-dispatch session deduplication guard: runs BEFORE quota reclaim, worktree creation,
+    // and runtime stage execution so duplicate auto-dispatches never create useless worktrees
+    // or burn tokens when an active or recently updated session already covers the same anchors.
+    const dedupMode = options.preDispatchDedup ?? 'auto_only';
+    const shouldRunPreDispatchDedup =
+      (options.rerouteDepth ?? 0) === 0 &&
+      (dedupMode === 'always' || (dedupMode === 'auto_only' && origin === 'navmark_auto'));
+
+    const taskHintTexts: Array<string | null | undefined> = [
+      item?.id,
+      item?.title,
+      item?.description,
+      item?.trackerKey,
+      options.title,
+      options.rawPrompt,
+      options.triageSummary?.reason,
+      options.trackerSummary?.key,
+      options.trackerSummary?.title,
+      ...(options.untrustedBlocks ?? []).map((b) => b.content),
+    ];
+
+    if (shouldRunPreDispatchDedup) {
+      const dedupRes = await checkPreDispatchSessionDedup(db, {
+        runtime,
+        pluginId: effectivePluginId,
+        runtimeCtx,
+        projectKey: options.projectKey,
+        repoRoot: options.repoRoot,
+        targetTexts: taskHintTexts,
+        explicitTrackerKey: item?.trackerKey ?? options.trackerSummary?.key ?? null,
+        lookbackHours: options.dedupLookbackHours,
+        runId,
+      });
+
+      if (dedupRes.decision === 'skip' && dedupRes.strongMatch) {
+        const match = dedupRes.strongMatch;
+        const existingSession = getAgentSession(db, match.sessionId);
+        const matchedActive = isSessionActiveStatus(match.status);
+        upsertAgentSession(db, {
+          sessionId: match.sessionId,
+          runtimePlugin: existingSession?.runtimePlugin ?? runtime.id,
+          origin: existingSession?.origin ?? match.origin,
+          projectKey: existingSession?.projectKey ?? match.projectKey ?? options.projectKey,
+          cwd: existingSession?.cwd || match.cwd || options.repoRoot,
+          worktreePath: existingSession?.worktreePath ?? match.worktreePath,
+          branch: existingSession?.branch ?? match.branch,
+          // Link to this item only if the matched session does not already belong to another item.
+          itemId: existingSession?.itemId ?? match.itemId ?? item?.id ?? null,
+          title: match.title || existingSession?.title || match.sessionId,
+          status: match.status,
+          settled: !matchedActive,
+          lastAssistantMessage: match.lastAssistantMessage ?? existingSession?.lastAssistantMessage ?? null,
+          externalUpdatedAt: match.updatedAt ?? existingSession?.externalUpdatedAt ?? null,
+          ...(!existingSession
+            ? {
+                preRunmark: null,
+                metadata: {
+                  snapshotAvailability: 'unavailable',
+                  syncedByPreDispatchDedup: true,
+                },
+              }
+            : {}),
+        });
+
+        const anchorList = match.matchedAnchors.map((a) => a.raw).join(', ');
+        const dedupNote = redactText(
+          `自动派发去重跳过：检测到已有近期会话「${match.title}」（${match.sessionId}，状态 ${match.status}）已覆盖相同锚点（${anchorList}），未重复创建 worktree/会话。`,
+        ).slice(0, 480);
+
+        if (item) {
+          try {
+            updateItem(
+              db,
+              item.id,
+              {
+                latestProgress: dedupNote,
+                nextStep: `查看已有会话 ${match.sessionId}（「${match.title.slice(0, 60)}」）进展；如需独立重跑请手动发起会话。`,
+              },
+              { actor: 'ai', source: 'pre_dispatch_dedup' },
+            );
+          } catch {
+            // non-fatal if item update encounters edge-case state
+          }
+        }
+
+        recordAutomationStep(db, {
+          runId,
+          stage: 'guard',
+          module: 'agent_execution',
+          action: 'dispatch_dedup_skipped',
+          targetKind: item ? 'item' : options.inboxEventId ? 'inbox_event' : 'agent_runtime',
+          targetId: item?.id ?? options.inboxEventId ?? options.projectKey,
+          title: `Skipped duplicate mission dispatch — matched "${match.title.slice(0, 60)}" (${match.sessionId})`,
+          reason: dedupNote,
+          outputJson: {
+            matchedSessionId: match.sessionId,
+            matchedSessionTitle: match.title,
+            matchedSessionStatus: match.status,
+            matchedSessionOrigin: match.origin,
+            matchedSource: match.source,
+            confidence: match.confidence,
+            score: match.score,
+            matchedAnchors: match.matchedAnchors.map((a) => ({
+              kind: a.kind,
+              raw: a.raw,
+              weight: a.weight,
+            })),
+            extractedAnchorCount: dedupRes.extractedAnchors.length,
+            inspectedCount: dedupRes.inspectedCount,
+            liveQueryDegraded: dedupRes.liveQueryDegraded,
+            itemId: item?.id ?? null,
+            projectKey: options.projectKey,
+          },
+          status: 'skipped',
+        });
+
+        finishAutomationRun(db, runId, {
+          status: 'succeeded',
+          dispatchedCount: 0,
+          summary: `Pre-dispatch dedup skipped: matched existing session ${match.sessionId} ("${match.title.slice(0, 60)}") [score=${match.score}]`,
+        });
+        runFinished = true;
+
+        return {
+          runId,
+          status: 'dedup_skipped',
+          sessionId: null,
+          forensicSessionId: null,
+          reviewSessionId: null,
+          archivedChildSessionIds: [],
+          workspace: null,
+          runContextDir: null,
+          forensicBrief: null,
+          editSummary: dedupNote,
+          initialReviewVerdict: null,
+          finalReviewVerdict: null,
+          reviewFindings: [],
+          commandsRan: [],
+          allVerifyPassed: false,
+          reworkRoundsUsed: 0,
+          verifyRetriesUsed: 0,
+          commitSha: null,
+          committedFiles: [],
+          harvest: null,
+          dedupMatch: match,
+        };
+      }
+
+      if (dedupRes.weakMatch) {
+        const wm = dedupRes.weakMatch;
+        recordAutomationStep(db, {
+          runId,
+          stage: 'guard',
+          module: 'agent_execution',
+          action: 'dispatch_dedup_weak_match',
+          targetKind: item ? 'item' : options.inboxEventId ? 'inbox_event' : 'agent_runtime',
+          targetId: item?.id ?? options.inboxEventId ?? options.projectKey,
+          title: `Weak pre-dispatch session overlap (allowed): "${wm.title.slice(0, 60)}" (${wm.sessionId})`,
+          reason: wm.reason.slice(0, 300),
+          outputJson: {
+            matchedSessionId: wm.sessionId,
+            matchedSessionTitle: wm.title,
+            score: wm.score,
+            matchedAnchors: wm.matchedAnchors.map((a) => ({ kind: a.kind, raw: a.raw })),
+            liveQueryDegraded: dedupRes.liveQueryDegraded,
+          },
+          status: 'ok',
+        });
+      }
+    }
+
     // Reclaim external control-plane quota before dispatch when near cap
     if (runtime.getQuotaSummary && runtime.reclaimQuota) {
       const quota = await withPluginBoundary({
@@ -786,6 +983,8 @@ export async function runAgentPipeline(
       explicitBaseBranch: options.baseBranch ?? null,
       itemId: item?.id ?? null,
       projectKey: options.projectKey,
+      repoRoot: options.repoRoot,
+      hintTexts: taskHintTexts,
     });
 
     const workspace = await acquireExecutionWorkspace(db, {
@@ -2669,7 +2868,16 @@ export async function dispatchInboxEventToRuntime(
   });
 
   let finalEvent = promoted.event;
-  if (pipeline.sessionId) {
+  if (pipeline.status === 'dedup_skipped' && pipeline.dedupMatch) {
+    const match = pipeline.dedupMatch;
+    finalEvent = updateInboxEventStatus(db, existingEvent.id, {
+      handlingStatus: 'processed',
+      handlingSource: 'deterministic',
+      handlingReason: `自动派发去重跳过：命中已有会话「${match.title.slice(0, 80)}」（${match.sessionId}）`,
+      linkedItemId: promoted.item.id,
+      dispatchedSessionId: match.sessionId,
+    });
+  } else if (pipeline.sessionId) {
     finalEvent = updateInboxEventStatus(db, existingEvent.id, {
       handlingStatus: 'processed',
       handlingSource: origin === 'navmark_auto' ? 'ai' : 'human',
@@ -2840,6 +3048,8 @@ export interface StartManagedRuntimeSessionInput {
   inboxEventId?: string | null;
   inboxEventRef?: string | null;
   untrustedBlocks?: readonly UntrustedSourceBlock[];
+  preDispatchDedup?: 'auto_only' | 'always' | 'off';
+  dedupLookbackHours?: number;
   /** Override the 15s wait before returning a fallback `queued` session (primarily for tests). */
   startTimeoutMs?: number;
 }
@@ -2849,6 +3059,8 @@ export interface StartManagedRuntimeSessionResult {
   worktree?: ManagedWorktreeRecord | null;
   downgradedReadOnly?: boolean;
   downgradeReason?: string;
+  dedupSkipped?: boolean;
+  dedupMatch?: PreDispatchDedupMatch | null;
 }
 
 /**
@@ -3075,6 +3287,8 @@ export async function startManagedRuntimeSession(
     triageSummary: opts.triageSummary ?? null,
     trackerSummary: opts.trackerSummary ?? null,
     ...(opts.untrustedBlocks ? { untrustedBlocks: opts.untrustedBlocks } : {}),
+    ...(opts.preDispatchDedup !== undefined ? { preDispatchDedup: opts.preDispatchDedup } : {}),
+    ...(opts.dedupLookbackHours !== undefined ? { dedupLookbackHours: opts.dedupLookbackHours } : {}),
     worktreeMode: opts.useWorktree ?? 'auto',
     ...(enableForensic !== undefined ? { enableForensic } : {}),
     ...(enableReview !== undefined ? { enableReview } : {}),
@@ -3104,8 +3318,10 @@ export async function startManagedRuntimeSession(
       if (!fallbackQueuedSessionId) return;
       settleFallbackQueuedSession(
         res.status === 'circuit_broken' ? 'failed' : 'superseded',
-        res.editSummary ?? `Pipeline finished (${res.status})`,
-        res.sessionId ?? undefined,
+        res.dedupMatch
+          ? `Skipped duplicate dispatch: matched ${res.dedupMatch.sessionId}`
+          : (res.editSummary ?? `Pipeline finished (${res.status})`),
+        res.sessionId ?? res.dedupMatch?.sessionId ?? undefined,
       );
     })
     .catch((err) => {
@@ -3166,6 +3382,37 @@ export async function startManagedRuntimeSession(
 
     if (winner.kind === 'settled') {
       const res = winner.result;
+      if (res.status === 'dedup_skipped' && res.dedupMatch) {
+        const matchedSession =
+          getAgentSession(db, res.dedupMatch.sessionId) ??
+          upsertAgentSession(db, {
+            sessionId: res.dedupMatch.sessionId,
+            runtimePlugin: opts.runtime.id,
+            origin: res.dedupMatch.origin,
+            projectKey: res.dedupMatch.projectKey ?? projectKey,
+            cwd: res.dedupMatch.cwd ?? gitRoot,
+            worktreePath: res.dedupMatch.worktreePath,
+            branch: res.dedupMatch.branch,
+            itemId: res.dedupMatch.itemId ?? itemId,
+            title: res.dedupMatch.title,
+            status: res.dedupMatch.status,
+            settled: !isSessionActiveStatus(res.dedupMatch.status),
+            lastAssistantMessage: res.dedupMatch.lastAssistantMessage,
+            externalUpdatedAt: res.dedupMatch.updatedAt,
+            preRunmark: null,
+            metadata: {
+              snapshotAvailability: 'unavailable',
+              syncedByPreDispatchDedup: true,
+            },
+          });
+        return {
+          session: matchedSession,
+          worktree: null,
+          downgradedReadOnly: false,
+          dedupSkipped: true,
+          dedupMatch: res.dedupMatch,
+        };
+      }
       const sid =
         res.sessionId ??
         `${opts.runtime.id}:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;

@@ -74,6 +74,7 @@ import { resolvePluginImportTarget } from '../plugins/registry.js';
 import { redactText } from '../domain/projectKey.js';
 import { listCheckouts, requireProject } from '../domain/projects.js';
 import type { UntrustedSourceBlock } from '../domain/runContext.js';
+import type { PreDispatchDedupMatch } from '../runtime/sessionDedup.js';
 import {
   runSelfHealPatrol,
   type SelfHealOptions,
@@ -999,6 +1000,8 @@ export async function dispatchAgentSession(
     focusApp?: boolean;
     origin?: AgentSessionOrigin;
     runId?: string | null;
+    preDispatchDedup?: 'auto_only' | 'always' | 'off';
+    dedupLookbackHours?: number;
   },
 ): Promise<{
   session: AgentSessionRecord;
@@ -1011,6 +1014,8 @@ export async function dispatchAgentSession(
   downgradedReadOnly: boolean;
   downgradedToReadonly: boolean;
   downgradeReason?: string;
+  dedupSkipped?: boolean;
+  dedupMatch?: PreDispatchDedupMatch | null;
 }> {
   const surface = await getActivePluginSurface();
   const defaultId = readInstallation().config?.defaultRuntime ?? 'claude-cli';
@@ -1267,6 +1272,8 @@ export async function dispatchAgentSession(
   let managedWorktree: ManagedWorktreeRecord | null = null;
   let downgradedReadOnly = false;
   let downgradeReason: string | undefined;
+  let dedupSkipped = false;
+  let dedupMatch: PreDispatchDedupMatch | null = null;
 
   const peerDispatch = peerRuntimeMod.startManagedRuntimeSession ?? peerRuntimeMod.dispatchPipelineSession;
   if (typeof peerDispatch === 'function') {
@@ -1275,6 +1282,8 @@ export async function dispatchAgentSession(
       worktree?: ManagedWorktreeRecord | null;
       downgradedReadOnly?: boolean;
       downgradeReason?: string;
+      dedupSkipped?: boolean;
+      dedupMatch?: PreDispatchDedupMatch | null;
     }>)(db, {
       runtime: picked.adapter,
       pluginId: picked.pluginId,
@@ -1293,11 +1302,15 @@ export async function dispatchAgentSession(
       inboxEventId: inboxEvent?.id ?? null,
       inboxEventRef: inboxEvent ? `${inboxEvent.sourcePlugin}:${inboxEvent.externalEventId}` : null,
       untrustedBlocks,
+      ...(input.preDispatchDedup !== undefined ? { preDispatchDedup: input.preDispatchDedup } : {}),
+      ...(input.dedupLookbackHours !== undefined ? { dedupLookbackHours: input.dedupLookbackHours } : {}),
     }));
     session = res.session;
     managedWorktree = res.worktree ?? null;
     downgradedReadOnly = Boolean(res.downgradedReadOnly);
     downgradeReason = res.downgradeReason;
+    dedupSkipped = Boolean(res.dedupSkipped);
+    dedupMatch = res.dedupMatch ?? null;
   } else {
     const sessionId = `${picked.adapter.id}:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     session = upsertAgentSession(db, {
@@ -1316,48 +1329,63 @@ export async function dispatchAgentSession(
   }
 
   if (inboxEvent) {
-    inboxEvent = updateInboxEventStatus(db, inboxEvent.id, {
-      handlingStatus: 'processed',
-      handlingSource: origin === 'navmark_auto' ? 'ai' : 'human',
-      handlingReason: `Dispatched session ${session.sessionId}`,
-      linkedItemId: itemId,
-      dispatchedSessionId: session.sessionId,
-    });
+    if (dedupSkipped && dedupMatch) {
+      inboxEvent = updateInboxEventStatus(db, inboxEvent.id, {
+        handlingStatus: 'processed',
+        handlingSource: 'deterministic',
+        handlingReason: `自动派发去重跳过：命中已有会话「${dedupMatch.title.slice(0, 80)}」（${dedupMatch.sessionId}）`,
+        linkedItemId: itemId,
+        dispatchedSessionId: dedupMatch.sessionId,
+      });
+    } else {
+      inboxEvent = updateInboxEventStatus(db, inboxEvent.id, {
+        handlingStatus: 'processed',
+        handlingSource: origin === 'navmark_auto' ? 'ai' : 'human',
+        handlingReason: `Dispatched session ${session.sessionId}`,
+        linkedItemId: itemId,
+        dispatchedSessionId: session.sessionId,
+      });
 
-    // Post-commit side-effect: notify InboxSourceAdapter.onEventDispatched (both auto and manual!)
-    const sourceEntry = surface.inboxSources.find(
-      (s) => s.adapter.id === inboxEvent!.sourcePlugin || s.pluginId === inboxEvent!.sourcePlugin,
-    );
-    if (sourceEntry?.adapter.onEventDispatched) {
-      const evSnapshot = inboxEvent;
-      await withPluginBoundary(
-        db,
-        {
-          pluginId: sourceEntry.pluginId,
-          hookName: `inbox.${sourceEntry.adapter.id}.onEventDispatched`,
-          timeoutMs: 15_000,
-          fallback: undefined,
-          targetKind: 'inbox_event',
-          targetId: evSnapshot.id,
-          recordWarningOnFail: true,
-        },
-        (signal) =>
-          sourceEntry.adapter.onEventDispatched!(
-            createPluginContext(db, sourceEntry.pluginId, signal),
-            {
-              event: evSnapshot,
-              itemId,
-              sessionId: session.sessionId,
-              origin,
-              isBug: evSnapshot.kind === 'bug' || detail?.kind === 'bug',
-              runId: input.runId ?? null,
-            },
-          ),
+      // Post-commit side-effect: notify InboxSourceAdapter.onEventDispatched (both auto and manual!)
+      const sourceEntry = surface.inboxSources.find(
+        (s) => s.adapter.id === inboxEvent!.sourcePlugin || s.pluginId === inboxEvent!.sourcePlugin,
       );
+      if (sourceEntry?.adapter.onEventDispatched) {
+        const evSnapshot = inboxEvent;
+        await withPluginBoundary(
+          db,
+          {
+            pluginId: sourceEntry.pluginId,
+            hookName: `inbox.${sourceEntry.adapter.id}.onEventDispatched`,
+            timeoutMs: 15_000,
+            fallback: undefined,
+            targetKind: 'inbox_event',
+            targetId: evSnapshot.id,
+            recordWarningOnFail: true,
+          },
+          (signal) =>
+            sourceEntry.adapter.onEventDispatched!(
+              createPluginContext(db, sourceEntry.pluginId, signal),
+              {
+                event: evSnapshot,
+                itemId,
+                sessionId: session.sessionId,
+                origin,
+                isBug: evSnapshot.kind === 'bug' || detail?.kind === 'bug',
+                runId: input.runId ?? null,
+              },
+            ),
+        );
+      }
     }
   }
 
-  if (input.focusApp && picked.adapter.capabilities.openDesktopApp && picked.adapter.openDesktopApp) {
+  if (
+    !dedupSkipped &&
+    input.focusApp &&
+    picked.adapter.capabilities.openDesktopApp &&
+    picked.adapter.openDesktopApp
+  ) {
     await withPluginBoundary(
       db,
       {
@@ -1394,6 +1422,7 @@ export async function dispatchAgentSession(
     downgradedReadOnly,
     downgradedToReadonly: downgradedReadOnly,
     ...(downgradeReason ? { downgradeReason } : {}),
+    ...(dedupSkipped ? { dedupSkipped: true, dedupMatch } : {}),
   };
 }
 
@@ -1912,6 +1941,9 @@ export async function triageInboxWithPlugins(
         origin: 'navmark_auto',
         runId,
       });
+      if (launched.dedupSkipped) {
+        return null;
+      }
       return { sessionId: launched.session.sessionId };
     },
   });

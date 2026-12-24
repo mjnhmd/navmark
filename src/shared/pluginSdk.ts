@@ -442,6 +442,33 @@ export interface ExternalSessionUpsertInput {
   metadata?: Record<string, unknown>;
 }
 
+export interface ListRecentSessionsRequest {
+  projectKey?: string | null;
+  /** Target local repository paths (main repo + related repos) used to narrow live session lookups. */
+  projectPaths?: readonly string[];
+  /** Lookback window in hours for recently updated settled/idle sessions (active sessions are always included). */
+  lookbackHours?: number;
+  /** Maximum number of recent sessions to fetch in detail (including latest reply/summary). */
+  limit?: number;
+}
+
+export interface RuntimeRecentSessionSnapshot {
+  sessionId: string;
+  parentSessionId?: string | null;
+  sessionRole?: AgentSessionRole;
+  origin?: AgentSessionOrigin;
+  projectKey?: string | null;
+  cwd?: string | null;
+  worktreePath?: string | null;
+  branch?: string | null;
+  itemId?: string | null;
+  title: string;
+  status: string;
+  lastUserMessage?: string | null;
+  lastAssistantMessage?: string | null;
+  updatedAt?: string | null;
+}
+
 export interface RuntimeContext extends PluginContext {}
 
 export interface RuntimeSyncContext extends RuntimeContext {
@@ -468,6 +495,11 @@ export interface AgentRuntimePlugin {
 
   getQuotaSummary?(ctx: RuntimeContext): Promise<RuntimeQuotaSummary>;
   reclaimQuota?(neededSlots: number, ctx: RuntimeContext): Promise<number>;
+  /** Optional live read-only query of active and recently updated sessions (including latest reply) for pre-dispatch deduplication. */
+  listRecentSessions?(
+    req: ListRecentSessionsRequest,
+    ctx: RuntimeContext,
+  ): Promise<RuntimeRecentSessionSnapshot[]>;
   syncExternalSessions?(
     ctx: RuntimeSyncContext,
   ): Promise<{ seen: number; updated: number; warnings: string[] }>;

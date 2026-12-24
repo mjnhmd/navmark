@@ -592,6 +592,10 @@ export interface AgentRuntimePlugin {
 
   getQuotaSummary?(ctx: RuntimeContext): Promise<RuntimeQuotaSummary>;
   reclaimQuota?(neededSlots: number, ctx: RuntimeContext): Promise<number>;
+  listRecentSessions?(
+    req: ListRecentSessionsRequest,
+    ctx: RuntimeContext,
+  ): Promise<RuntimeRecentSessionSnapshot[]>;
   syncExternalSessions?(
     ctx: RuntimeSyncContext,
   ): Promise<{ seen: number; updated: number; warnings: string[] }>;
@@ -1192,6 +1196,7 @@ Every plugin hook is wrapped in `withPluginBoundary` with an `AbortController` t
 | `collectItemOrigins` | `1,800 ms` | Omits slow source threads without blocking item drawer |
 | `rerank` | `2,500 ms` | Preserves FTS5 BM25 ranking |
 | `probeStatus` | `5,000 ms` | Marks runtime unreachable |
+| `listRecentSessions` | `6,000 ms` | Degrades to `[]` and proceeds with local session ledger |
 | `handleWebhook` | `10,000 ms` | Aborts webhook request and records failure health |
 | `fetchIssue` | `10,000 ms` | Returns `null` / `[]` |
 | `archiveSession` | `10,000 ms` | Logs warning without blocking local session state |

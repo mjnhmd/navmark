@@ -1489,6 +1489,7 @@ export async function validatePluginManifest(
           'openDesktopApp',
           'getQuotaSummary',
           'reclaimQuota',
+          'listRecentSessions',
           'syncExternalSessions',
         ] as const) {
           if (rt[optFn] !== undefined && typeof rt[optFn] !== 'function') {

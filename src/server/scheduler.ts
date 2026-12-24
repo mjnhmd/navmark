@@ -243,6 +243,9 @@ export function startMaintenanceScheduler(
                     origin: escInput.origin,
                     runId: escInput.runId ?? null,
                   });
+                  if (launched.dedupSkipped) {
+                    return null;
+                  }
                   return {
                     sessionId: launched.session.sessionId,
                     runtimeId: launched.runtimeId,
