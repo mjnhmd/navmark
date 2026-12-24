@@ -55,7 +55,7 @@ import { listRules } from '../domain/rules.js';
 import { searchAll } from '../domain/search.js';
 import { getLatestItemHarvest } from '../domain/sessionHarvest.js';
 import { searchTopicKnowledge } from '../domain/topicSearch.js';
-import { listTopics, showTopic } from '../domain/topics.js';
+import { listTopics, showTopic, synthesizeDeterministicTopicOutline } from '../domain/topics.js';
 import { runAgentSurfaceDoctor } from '../domain/surfaceDoctor.js';
 import {
   changeItemLinks,
@@ -440,12 +440,35 @@ export async function executeMcpTool(
   const argCwd = typeof rawArgs.cwd === 'string' && rawArgs.cwd.trim() ? resolve(rawArgs.cwd.trim()) : env.defaultCwd;
   const itemHint = typeof rawArgs.itemId === 'string' && rawArgs.itemId.trim() ? rawArgs.itemId.trim() : null;
 
+  const isDoctorDrilldown =
+    toolName === 'navmark_drilldown' &&
+    typeof rawArgs.ref === 'string' &&
+    rawArgs.ref.trim() === 'doctor';
+
+  let resolvedItemHintId: string | null = null;
+  if (itemHint && toolName !== 'navmark_item_claim' && !isDoctorDrilldown) {
+    const foundHint =
+      findItem(env.db, itemHint) ??
+      (toolName === 'navmark_context'
+        ? (() => {
+            const row = env.db
+              .prepare<{ id: string }>('SELECT id FROM item WHERE lower(tracker_key) = lower(?) LIMIT 1')
+              .get(itemHint);
+            return row ? getItem(env.db, row.id) : null;
+          })()
+        : null);
+    if (!foundHint && (toolName === 'navmark_verify_run' || toolName === 'navmark_item_checkpoint' || toolName === 'navmark_context')) {
+      throw new NotFoundError(`Item not found: ${itemHint}`);
+    }
+    resolvedItemHintId = foundHint?.id ?? null;
+  }
+
   const activeWin =
-    toolName !== 'navmark_item_claim'
+    toolName !== 'navmark_item_claim' && !isDoctorDrilldown
       ? await env.windowManager.touchToolActivity({
           toolName,
           cwd: argCwd,
-          itemIdHint: itemHint,
+          itemIdHint: resolvedItemHintId,
         })
       : env.windowManager.getActiveWindow();
 
@@ -580,9 +603,12 @@ export async function executeMcpTool(
     }
 
     if (sources.has('knowledge')) {
-      const topics = projectKey
-        ? searchTopicKnowledge(env.db, { query, projectKey, limit: 4, maxChars: 4000 }).hits
-        : [];
+      const topics = searchTopicKnowledge(env.db, {
+        query,
+        ...(projectKey ? { projectKey } : {}),
+        limit: 4,
+        maxChars: 4000,
+      }).hits;
       const chunks = searchKnowledge(env.db, {
         query,
         limit: 5,
@@ -788,7 +814,11 @@ export async function executeMcpTool(
         throw new ValidationError(`Invalid topic ref: ${ref}`);
       }
       const full = showTopic(env.db, topicId);
-      const body = redactText(full.summary ?? '');
+      const rawSummary =
+        full.summary && full.summary.trim()
+          ? full.summary
+          : synthesizeDeterministicTopicOutline(env.db, full.id) ?? '';
+      const body = redactText(rawSummary);
       const offset = (page - 1) * maxChars;
       const slice = body.slice(offset, offset + maxChars);
       const winForTopic = activeWin ?? env.windowManager.getActiveWindow();
@@ -1099,7 +1129,12 @@ export async function executeMcpTool(
           : {}),
         ...(typeof rawArgs.nextStep === 'string' ? { nextStep: rawArgs.nextStep.trim() } : {}),
         ...(rawArgs.blockedReason === null || typeof rawArgs.blockedReason === 'string'
-          ? { blockedReason: rawArgs.blockedReason }
+          ? {
+              blockedReason:
+                typeof rawArgs.blockedReason === 'string'
+                  ? rawArgs.blockedReason.trim() || null
+                  : null,
+            }
           : {}),
         ...(typeof rawArgs.impact === 'string' ? { impact: rawArgs.impact.trim() } : {}),
         ...(typeof rawArgs.testFocus === 'string' ? { testFocus: rawArgs.testFocus.trim() } : {}),
@@ -1241,6 +1276,11 @@ export async function executeMcpTool(
         ? new Set(rawArgs.labels.map((l) => String(l).trim()))
         : null;
 
+    const verifyWin = env.windowManager.getActiveWindow();
+    const rawTargetItemId = itemHint ?? verifyWin?.itemId ?? null;
+    const targetItemId =
+      rawTargetItemId !== null ? getItem(env.db, rawTargetItemId).id : null;
+
     const allSpecs = getProjectTrustedCommands(env.db, proj.projectKey);
     const specs = allSpecs.filter(
       (s) => wantedKinds.has(s.kind) && (!wantedLabels || wantedLabels.has(s.label)),
@@ -1262,8 +1302,6 @@ export async function executeMcpTool(
         : 120_000;
     const runner = env.execCommandOverride ?? execTrustedCommandSpec;
 
-    const activeWin = env.windowManager.getActiveWindow();
-    const targetItemId = itemHint ?? activeWin?.itemId ?? null;
     const results: Array<Record<string, unknown>> = [];
     let allPassed = true;
 
@@ -1416,40 +1454,77 @@ export async function executeMcpTool(
       if (!Number.isInteger(topicId) || topicId <= 0) {
         throw new ValidationError(`Invalid topic targetRef: ${targetRef}`);
       }
+      if (!['helped', 'hurt', 'false_trigger', 'topic_stale', 'detour'].includes(signal)) {
+        throw new ValidationError(
+          `Unsupported signal '${signal}' for a topic target; expected helped | hurt | false_trigger | topic_stale | detour`,
+        );
+      }
+      const topic = showTopic(env.db, topicId);
       const helpful = signal === 'helped' ? 1 : 0;
       env.db
         .prepare(
           'INSERT INTO knowledge_topic_feedback (topic_id, helpful, note, actor, created_at) VALUES (?, ?, ?, \'ai\', ?)',
         )
-        .run(topicId, helpful, note, now);
+        .run(topic.id, helpful, note, now);
       if (signal === 'topic_stale') {
         recordImplicitNegativeSample(env.db, {
           module: 'knowledge',
-          projectKey: activeWin?.projectKey ?? null,
+          projectKey: activeWin?.projectKey ?? topic.projectKey ?? null,
           sourceKind: 'topic_thumbs_down',
-          sourceRef: `mcp-topic:${topicId}:${Date.now()}`,
+          sourceRef: `mcp-topic:${topic.id}:${Date.now()}`,
           targetKind: 'knowledge_topic',
-          targetId: String(topicId),
+          targetId: String(topic.id),
           aiWrongAction: 'Served stale or mismatched knowledge topic',
           humanRightAction: note,
-          counterExample: `Topic #${topicId} reported stale: ${note}`,
+          counterExample: `Topic #${topic.id} reported stale: ${note}`,
         });
+      } else if (signal === 'detour') {
+        env.windowManager.recordCommandRun(
+          {
+            cmd: 'feedback:detour',
+            matchedContract: null,
+            outputExcerpt: note,
+            corroborated: false,
+            passed: null,
+          },
+          { kind: 'wrong_hypothesis', detail: note },
+        );
       }
       return { recorded: true, targetRef, signal };
     }
 
-    if (targetRef.startsWith('item:') || signal === 'detour') {
-      env.windowManager.recordCommandRun(
-        {
-          cmd: 'feedback:detour',
+    if (targetRef.startsWith('item:')) {
+      const rawItemId = targetRef.slice('item:'.length).trim();
+      if (!rawItemId) {
+        throw new ValidationError(`Invalid item targetRef: ${targetRef}`);
+      }
+      getItem(env.db, rawItemId);
+      if (signal === 'helped') {
+        env.windowManager.recordCommandRun({
+          cmd: 'feedback:helped',
           matchedContract: null,
           outputExcerpt: note,
-          corroborated: false,
-          passed: null,
-        },
-        { kind: 'wrong_hypothesis', detail: note },
+          corroborated: true,
+          passed: true,
+        });
+        return { recorded: true, targetRef, signal };
+      }
+      if (signal === 'hurt' || signal === 'false_trigger' || signal === 'detour') {
+        env.windowManager.recordCommandRun(
+          {
+            cmd: `feedback:${signal}`,
+            matchedContract: null,
+            outputExcerpt: note,
+            corroborated: false,
+            passed: null,
+          },
+          { kind: 'wrong_hypothesis', detail: note },
+        );
+        return { recorded: true, targetRef, signal };
+      }
+      throw new ValidationError(
+        `Unsupported signal '${signal}' for an item target; expected helped | hurt | false_trigger | detour`,
       );
-      return { recorded: true, targetRef, signal };
     }
 
     throw new ValidationError(`Unsupported targetRef '${targetRef}'`);

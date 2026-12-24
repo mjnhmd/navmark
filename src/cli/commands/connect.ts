@@ -38,6 +38,7 @@ export async function runConnectCommand(parsed: ParsedArgs, io: CliIo): Promise<
     parsed.positionals[0] === 'disconnect';
   const doctorOnly = hasFlag(parsed, 'doctor') || parsed.positionals[0] === 'doctor';
   const withInstructions = hasFlag(parsed, 'with-instructions');
+  const onlyDetected = hasFlag(parsed, 'only-detected');
   const installGitHooks = hasFlag(parsed, 'git');
   const strictPrePush = hasFlag(parsed, 'strict');
   const gitRepoDir = installGitHooks
@@ -141,7 +142,7 @@ export async function runConnectCommand(parsed: ParsedArgs, io: CliIo): Promise<
   );
   const hookSummary = connectAgentHooks({
     agentHome: home,
-    ...(requestedHooks.length > 0 ? { targets: requestedHooks } : { onlyDetected: false }),
+    ...(requestedHooks.length > 0 ? { targets: requestedHooks, onlyDetected } : { onlyDetected }),
     ...(gitRepoDir ? { gitRepoDir, strictPrePush } : {}),
     dryRun,
   });
@@ -151,7 +152,7 @@ export async function runConnectCommand(parsed: ParsedArgs, io: CliIo): Promise<
   const targetsToConnect =
     requested.length > 0
       ? allTargets
-      : detected.length > 0
+      : detected.length > 0 || onlyDetected
         ? detected
         : agentTargets(home, ['claude-code', 'codex']);
   const results = withInstructions ? connectAgents(targetsToConnect, { dryRun }) : [];

@@ -72,12 +72,37 @@ async function probeServerHealth(url: string): Promise<boolean> {
   }
 }
 
+export function resolveBackgroundCliSpawn(
+  metaUrl: string = import.meta.url,
+  argv1: string | undefined = process.argv[1],
+  execArgv: readonly string[] = process.execArgv,
+): { command: string; argsPrefix: string[] } | null {
+  const cleanExecArgv = execArgv.filter((arg) => !arg.startsWith('--inspect'));
+  const cleanUrl = metaUrl.split('?')[0] ?? metaUrl;
+  const jsPath = resolve(fileURLToPath(new URL('../main.js', metaUrl)));
+  if (cleanUrl.endsWith('.js') && existsSync(jsPath)) {
+    return { command: process.execPath, argsPrefix: [...cleanExecArgv, jsPath] };
+  }
+  const tsPath = resolve(fileURLToPath(new URL('../main.ts', metaUrl)));
+  if (existsSync(tsPath)) {
+    return { command: process.execPath, argsPrefix: [...cleanExecArgv, tsPath] };
+  }
+  if (existsSync(jsPath)) {
+    return { command: process.execPath, argsPrefix: [...cleanExecArgv, jsPath] };
+  }
+  if (argv1 && existsSync(argv1)) {
+    return { command: process.execPath, argsPrefix: [...cleanExecArgv, resolve(argv1)] };
+  }
+  return null;
+}
+
 export async function runInitCommand(parsed: ParsedArgs, io: CliIo): Promise<number> {
   const startedMs = Date.now();
   const jsonMode = hasFlag(parsed, 'json');
   const noConnect = flagIsFalse(parsed, 'connect');
   const noServe = flagIsFalse(parsed, 'serve');
   const noOpen = flagIsFalse(parsed, 'open');
+  const existing = readInstallation().config;
 
   const rawRoots = [
     ...parsed.positionals,
@@ -86,13 +111,17 @@ export async function runInitCommand(parsed: ParsedArgs, io: CliIo): Promise<num
   const candidateRoots =
     rawRoots.length > 0
       ? rawRoots.map((r) => expandTilde(r))
-      : readInstallation().config?.projectRoots ?? detectDefaultProjectRoots();
+      : existing?.projectRoots ?? detectDefaultProjectRoots();
   const existingRoots = candidateRoots.filter((r) => existsSync(r));
   const rootsToStore = existingRoots.length > 0 ? existingRoots : candidateRoots;
 
   const rawLocale = getStringFlag(parsed, 'locale');
-  const locale = rawLocale ? normalizeLocale(rawLocale) : detectSystemLocale();
-  const port = getNumberFlag(parsed, 'port', DEFAULT_PORT) ?? DEFAULT_PORT;
+  const locale = rawLocale
+    ? normalizeLocale(rawLocale)
+    : existing?.locale ?? detectSystemLocale();
+  const port = getNumberFlag(parsed, 'port') ?? existing?.server.port ?? DEFAULT_PORT;
+  const rawHost = getStringFlag(parsed, 'host')?.trim();
+  const host = rawHost || existing?.server.host || DEFAULT_HOST;
 
   const requestedAgents: SupportedAgent[] = parseRequestedAgents(
     getListFlag(parsed, 'agents', 'agent'),
@@ -112,7 +141,8 @@ export async function runInitCommand(parsed: ParsedArgs, io: CliIo): Promise<num
     projectRoots: rootsToStore,
     agents: activeAgentNames,
     server: {
-      host: DEFAULT_HOST,
+      ...(existing?.server ?? {}),
+      host,
       port,
     },
   });
@@ -170,7 +200,11 @@ export async function runInitCommand(parsed: ParsedArgs, io: CliIo): Promise<num
         .map((a) => a.target);
     }
 
-    const serverUrl = `http://${DEFAULT_HOST}:${port}`;
+    const probeHost =
+      host === '0.0.0.0' || host === '::' || host === '::0' ? DEFAULT_HOST : host;
+    const formattedHost =
+      probeHost.includes(':') && !probeHost.startsWith('[') ? `[${probeHost}]` : probeHost;
+    const serverUrl = `http://${formattedHost}:${port}`;
     let serverRunning = false;
     if (!noServe) {
       serverRunning = await probeServerHealth(serverUrl);
@@ -181,11 +215,11 @@ export async function runInitCommand(parsed: ParsedArgs, io: CliIo): Promise<num
         !process.env.VITEST
       ) {
         try {
-          const cliMainPath = resolve(fileURLToPath(new URL('../main.js', import.meta.url)));
-          if (existsSync(cliMainPath)) {
+          const spawnSpec = resolveBackgroundCliSpawn();
+          if (spawnSpec) {
             const child = spawn(
-              process.execPath,
-              [cliMainPath, 'serve', '--port', String(port)],
+              spawnSpec.command,
+              [...spawnSpec.argsPrefix, 'serve', '--host', host, '--port', String(port)],
               {
                 detached: true,
                 stdio: 'ignore',

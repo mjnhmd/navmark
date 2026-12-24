@@ -90,7 +90,6 @@ async function withHistoryHandles<T>(
       try {
         const registry = await loadPluginRegistry({
           includeBuiltins: false,
-          userHome: opts?.homeDir,
         });
         const pluginAdapters = registry.getHistoryAdapters().map((entry) => entry.adapter);
         if (pluginAdapters.length > 0) {

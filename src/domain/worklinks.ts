@@ -375,6 +375,40 @@ export function invalidateStaleVerificationsOnEdit(
         )
         .run(now, params.itemId);
       changes = res.changes;
+    } else if (params.projectKey?.trim()) {
+      const pk = params.projectKey.trim();
+      affectedItems = db
+        .prepare<{ item_id: string }>(
+          `SELECT DISTINCT item_id
+             FROM item_verification
+            WHERE item_id IN (
+                    SELECT ip.item_id
+                      FROM item_project ip
+                      JOIN project p ON p.id = ip.project_id
+                     WHERE p.project_key = ?
+                  )
+              AND result = 'passed'
+              AND attestation_tier IN ('hook_attested', 'host_attested')`,
+        )
+        .all(pk)
+        .map((r) => r.item_id);
+      const res = db
+        .prepare(
+          `UPDATE item_verification
+              SET result = 'stale',
+                  invalidated_reason = 'superseded_by_edit',
+                  updated_at = ?
+            WHERE item_id IN (
+                    SELECT ip.item_id
+                      FROM item_project ip
+                      JOIN project p ON p.id = ip.project_id
+                     WHERE p.project_key = ?
+                  )
+              AND result = 'passed'
+              AND attestation_tier IN ('hook_attested', 'host_attested')`,
+        )
+        .run(now, pk);
+      changes = res.changes;
     } else {
       affectedItems = db
         .prepare<{ item_id: string }>(
@@ -427,6 +461,42 @@ export function invalidateStaleVerificationsOnEdit(
               AND code_fingerprint <> ?`,
         )
         .run(now, params.itemId, currentFp);
+      changes = res.changes;
+    } else if (params.projectKey?.trim()) {
+      const pk = params.projectKey.trim();
+      affectedItems = db
+        .prepare<{ item_id: string }>(
+          `SELECT DISTINCT item_id
+             FROM item_verification
+            WHERE item_id IN (
+                    SELECT ip.item_id
+                      FROM item_project ip
+                      JOIN project p ON p.id = ip.project_id
+                     WHERE p.project_key = ?
+                  )
+              AND result = 'passed'
+              AND code_fingerprint IS NOT NULL
+              AND code_fingerprint <> ?`,
+        )
+        .all(pk, currentFp)
+        .map((r) => r.item_id);
+      const res = db
+        .prepare(
+          `UPDATE item_verification
+              SET result = 'stale',
+                  invalidated_reason = 'superseded_by_edit',
+                  updated_at = ?
+            WHERE item_id IN (
+                    SELECT ip.item_id
+                      FROM item_project ip
+                      JOIN project p ON p.id = ip.project_id
+                     WHERE p.project_key = ?
+                  )
+              AND result = 'passed'
+              AND code_fingerprint IS NOT NULL
+              AND code_fingerprint <> ?`,
+        )
+        .run(now, pk, currentFp);
       changes = res.changes;
     } else {
       affectedItems = db

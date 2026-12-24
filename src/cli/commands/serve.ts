@@ -5,7 +5,7 @@
 import { openDb } from '../../db/index.js';
 import { configuredDbPath, readInstallation } from '../../domain/installation.js';
 import { DEFAULT_HOST, DEFAULT_PORT } from '../../domain/types.js';
-import { serve } from '../../server/serve.js';
+import { resolveServeAccessToken, serve } from '../../server/serve.js';
 import { getNumberFlag, getStringFlag, hasFlag, type ParsedArgs } from '../args.js';
 import type { CliIo } from '../output.js';
 
@@ -21,9 +21,18 @@ export async function runServeCommand(parsed: ParsedArgs, io: CliIo): Promise<nu
     install.config?.server.port ??
     DEFAULT_PORT;
   const onceCheck = hasFlag(parsed, 'check-only');
+  const accessToken = resolveServeAccessToken(
+    getStringFlag(parsed, 'access-token', 'token'),
+    install.config?.server.authTokenFile,
+  );
 
   const db = openDb(configuredDbPath());
-  const server = serve(db, { host, port, silent: true });
+  const server = serve(db, {
+    host,
+    port,
+    ...(accessToken ? { accessToken } : {}),
+    silent: true,
+  });
 
   await new Promise<void>((resolveReady, rejectReady) => {
     server.once('listening', () => resolveReady());

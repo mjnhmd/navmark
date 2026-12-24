@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   answerTuningNoteApi,
   archiveAgentSessionApi,
@@ -88,6 +88,39 @@ export interface EvolutionPageProps {
   initialSteps?: AutomationStep[];
 }
 
+export const EVOLUTION_LOG_DEBOUNCE_MS = 250;
+
+export function createEvolutionRequestGuard() {
+  let seq = 0;
+  return {
+    next(): number {
+      seq += 1;
+      return seq;
+    },
+    isCurrent(id: number): boolean {
+      return id === seq;
+    },
+    invalidate(): void {
+      seq += 1;
+    },
+  };
+}
+
+export function scheduleDebouncedEvolutionQuery(
+  value: string,
+  onCommit: (next: string) => void,
+  delayMs = EVOLUTION_LOG_DEBOUNCE_MS,
+): () => void {
+  if (!value.trim()) {
+    onCommit('');
+    return () => {};
+  }
+  const timer = setTimeout(() => {
+    onCommit(value);
+  }, delayMs);
+  return () => clearTimeout(timer);
+}
+
 export function EvolutionPage({
   tab,
   localLaunchEnabled = true,
@@ -126,6 +159,9 @@ export function EvolutionPage({
 
   const [stageFilter, setStageFilter] = useState<AutomationStepStageFilter>('actionable');
   const [logQuery, setLogQuery] = useState('');
+  const [debouncedLogQuery, setDebouncedLogQuery] = useState('');
+  const loadAllGuardRef = useRef(createEvolutionRequestGuard());
+  const stepsGuardRef = useRef(createEvolutionRequestGuard());
   const [undoingStepId, setUndoingStepId] = useState<number | null>(null);
   const [noteAnswers, setNoteAnswers] = useState<Record<number, string>>({});
 
@@ -152,19 +188,18 @@ export function EvolutionPage({
     undo: pick('Undo', '人工纠偏'),
   };
 
+  useEffect(() => {
+    return scheduleDebouncedEvolutionQuery(logQuery, setDebouncedLogQuery);
+  }, [logQuery]);
+
   const loadAll = useCallback(async () => {
+    const seq = loadAllGuardRef.current.next();
     setLoading(true);
     try {
-      const [sc, exp, ov, st, ns, tn, km, sh, ss, sess, wts, lb] = await Promise.all([
+      const [sc, exp, ov, ns, tn, km, sh, ss, sess, wts, lb] = await Promise.all([
         getEvolutionScorecardApi(days).catch(() => null),
         getExperience('all').catch(() => null),
         getAutomationOverview(days === 30 ? 30 : 7).catch(() => null),
-        listAutomationSteps({
-          days: days === 30 ? 30 : 7,
-          stage: stageFilter === 'all' ? undefined : stageFilter,
-          q: logQuery.trim() || undefined,
-          limit: 120,
-        }).catch(() => ({ steps: [] })),
         listNegativeSamplesApi({ limit: 40 }).catch(() => ({ samples: [] })),
         listTuningNotesApi({ status: 'all', limit: 80 }).catch(() => ({ notes: [] })),
         getKnowledgeMetrics(days).catch(() => null),
@@ -174,10 +209,10 @@ export function EvolutionPage({
         listWorktreesApi(false).catch(() => null),
         getEvalLeaderboardApi({ windowDays: days }).catch(() => null),
       ]);
+      if (!loadAllGuardRef.current.isCurrent(seq)) return;
       if (sc) setScorecard(sc);
       if (exp) setExperience(exp);
       if (ov) setOverview(ov);
-      setSteps(st.steps);
       setNegativeSamples(ns.samples);
       setTuningNotes(tn.notes);
       if (km) setKnowledge(km);
@@ -197,17 +232,57 @@ export function EvolutionPage({
       }
       setErrorText(null);
     } catch (err) {
+      if (!loadAllGuardRef.current.isCurrent(seq)) return;
       setErrorText(describeError(err).text);
     } finally {
-      setLoading(false);
+      if (loadAllGuardRef.current.isCurrent(seq)) {
+        setLoading(false);
+      }
     }
-  }, [days, stageFilter, logQuery]);
+  }, [days]);
+
+  const loadSteps = useCallback(async () => {
+    const seq = stepsGuardRef.current.next();
+    const res = await listAutomationSteps({
+      days: days === 30 ? 30 : 7,
+      stage: stageFilter === 'all' ? undefined : stageFilter,
+      q: debouncedLogQuery.trim() || undefined,
+      limit: 120,
+    }).catch(() => ({ steps: [] as AutomationStep[] }));
+    if (!stepsGuardRef.current.isCurrent(seq)) return;
+    setSteps(res.steps);
+  }, [days, stageFilter, debouncedLogQuery]);
 
   useEffect(() => {
     if (!initialScorecard && !initialExperience && initialSteps.length === 0) {
       void loadAll();
     }
   }, [loadAll, revision, initialScorecard, initialExperience, initialSteps.length]);
+
+  useEffect(() => {
+    if (!initialScorecard && !initialExperience && initialSteps.length === 0) {
+      void loadSteps();
+    }
+  }, [
+    loadSteps,
+    days,
+    stageFilter,
+    debouncedLogQuery,
+    manualRefreshTick,
+    revision,
+    initialScorecard,
+    initialExperience,
+    initialSteps.length,
+  ]);
+
+  useEffect(() => {
+    const loadGuard = loadAllGuardRef.current;
+    const stepsGuard = stepsGuardRef.current;
+    return () => {
+      loadGuard.invalidate();
+      stepsGuard.invalidate();
+    };
+  }, []);
 
   const switchTab = (nextTab: EvolutionTab) => {
     onNavigate(nextTab === 'rules' ? '/evolution' : `/evolution?tab=${nextTab}`);
@@ -324,7 +399,7 @@ export function EvolutionPage({
       } else {
         onNotice?.(pick(`Undid step #${step.id}`, `已撤销步骤 #${step.id}`));
       }
-      await loadAll();
+      await Promise.all([loadAll(), loadSteps()]);
     } catch (err) {
       onNotice?.(describeError(err).text);
     } finally {

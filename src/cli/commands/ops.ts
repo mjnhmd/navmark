@@ -374,7 +374,7 @@ export async function runDoctorCommand(parsed: ParsedArgs, io: CliIo): Promise<n
         id: 'fast_cache',
         status: cachedProjects > 0 ? 'PASS' : 'WARN',
         detail: `${cachedProjects} checkout fast-cache file(s)`,
-        ...(cachedProjects === 0 ? { fix: 'navmark scan' } : {}),
+        ...(cachedProjects === 0 ? { fix: 'navmark sync' } : {}),
       },
       {
         id: 'agent_surface',

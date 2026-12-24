@@ -266,18 +266,113 @@ function upsertCodexToml(
   cliEntry: string,
   navHome?: string,
 ): string {
-  const stripped = removeCodexTomlBlock(existingToml);
-  const hasFeaturesTable = /^\s*\[features\]\s*$/m.test(stripped);
-  const hasHooksTrue = /^\s*hooks\s*=\s*true\b/m.test(stripped);
+  const stripped = removeCodexTomlBlock(existingToml).replace(/\r\n/g, '\n');
+  const trimmedStripped = stripped.trimEnd();
+  const lines = trimmedStripped ? trimmedStripped.split('\n') : [];
+  let inFeatures = false;
+  let hasFeaturesTable = false;
+  let hasHooksTrueInFeatures = false;
+  let featuresHeaderIdx = -1;
+  let hooksLineIdxInFeatures = -1;
 
-  let updated = stripped.trimEnd();
-  if (hasFeaturesTable && !hasHooksTrue) {
-    updated = updated.replace(/^\s*\[features\]\s*$/m, '[features]\nhooks = true');
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let multilineDelim: '"""' | "'''" | null = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const atTopLevel = multilineDelim === null && bracketDepth === 0 && braceDepth === 0;
+
+    if (atTopLevel) {
+      if (/^\s*\[features\]\s*(?:#.*)?$/.test(line)) {
+        inFeatures = true;
+        hasFeaturesTable = true;
+        if (featuresHeaderIdx === -1) featuresHeaderIdx = i;
+      } else if (/^\s*\[\[?[^\]\n]+\]\]?\s*(?:#.*)?$/.test(line)) {
+        inFeatures = false;
+      } else if (inFeatures) {
+        const m = /^\s*hooks\s*=\s*(true|false)\b\s*(?:#.*)?$/.exec(line);
+        if (m) {
+          if (m[1] === 'true') {
+            hasHooksTrueInFeatures = true;
+          } else if (hooksLineIdxInFeatures === -1) {
+            hooksLineIdxInFeatures = i;
+          }
+        }
+      }
+    }
+
+    // Advance TOML string / bracket / brace state across the line
+    let inBasic = false;
+    let inLiteral = false;
+    for (let j = 0; j < line.length; j += 1) {
+      const ch = line[j]!;
+      if (multilineDelim === '"""') {
+        if (line.startsWith('"""', j)) {
+          multilineDelim = null;
+          j += 2;
+        } else if (ch === '\\') {
+          j += 1;
+        }
+        continue;
+      }
+      if (multilineDelim === "'''") {
+        if (line.startsWith("'''", j)) {
+          multilineDelim = null;
+          j += 2;
+        }
+        continue;
+      }
+      if (inBasic) {
+        if (ch === '\\') {
+          j += 1;
+        } else if (ch === '"') {
+          inBasic = false;
+        }
+        continue;
+      }
+      if (inLiteral) {
+        if (ch === "'") {
+          inLiteral = false;
+        }
+        continue;
+      }
+      if (ch === '#') break;
+      if (line.startsWith('"""', j)) {
+        multilineDelim = '"""';
+        j += 2;
+      } else if (line.startsWith("'''", j)) {
+        multilineDelim = "'''";
+        j += 2;
+      } else if (ch === '"') {
+        inBasic = true;
+      } else if (ch === "'") {
+        inLiteral = true;
+      } else if (ch === '[') {
+        bracketDepth += 1;
+      } else if (ch === ']') {
+        bracketDepth = Math.max(0, bracketDepth - 1);
+      } else if (ch === '{') {
+        braceDepth += 1;
+      } else if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+      }
+    }
   }
+
+  if (hasFeaturesTable && !hasHooksTrueInFeatures) {
+    if (hooksLineIdxInFeatures !== -1) {
+      lines[hooksLineIdxInFeatures] = 'hooks = true';
+    } else if (featuresHeaderIdx !== -1) {
+      lines.splice(featuresHeaderIdx + 1, 0, 'hooks = true');
+    }
+  }
+
+  const updated = trimmedStripped ? lines.join('\n') : '';
 
   const blockLines = [
     CODEX_TOML_BEGIN,
-    ...(!hasFeaturesTable && !hasHooksTrue ? ['[features]', 'hooks = true', ''] : []),
+    ...(!hasFeaturesTable ? ['[features]', 'hooks = true', ''] : []),
     '[mcp_servers.navmark]',
     `command = ${JSON.stringify(nodeExec)}`,
     `args = [${JSON.stringify(cliEntry)}, "mcp"]`,
@@ -401,11 +496,11 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
           command: buildHookCommand(nodeExec, hookScriptPath, 'UserPromptSubmit', navHome),
         },
         PostToolUse: {
-          matcher: 'Bash|Edit|Write|MultiEdit|Read|Grep|Glob|LS|mcp__context-mode__ctx_execute',
+          matcher: 'Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|LS|mcp__context-mode__ctx_execute',
           command: buildHookCommand(nodeExec, hookScriptPath, 'PostToolUse', navHome),
         },
         PostToolUseFailure: {
-          matcher: 'Bash|Edit|Write|MultiEdit',
+          matcher: 'Bash|Edit|Write|MultiEdit|NotebookEdit',
           command: buildHookCommand(nodeExec, hookScriptPath, 'PostToolUseFailure', navHome),
         },
         PreCompact: {
@@ -585,7 +680,7 @@ export function connectAgentHooks(options: ConnectAgentsOptions = {}): ConnectAg
         },
         AfterTool: {
           matcher:
-            'run_shell_command|write_file|replace|read_file|grep_search|glob|mcp_context-mode_ctx_execute|mcp__context-mode__ctx_execute',
+            'run_shell_command|write_file|replace|read_file|grep_search|glob|list_directory|mcp_context-mode_ctx_execute|mcp__context-mode__ctx_execute',
           command: buildHookCommand(nodeExec, hookScriptPath, 'AfterTool', navHome),
         },
         PreCompress: {

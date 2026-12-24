@@ -104,6 +104,20 @@ function statusFingerprint(s: SystemStatusResponse | null): string {
   ].join('|');
 }
 
+export function resolveSystemLocalUrl(
+  locationOrigin = typeof window !== 'undefined' ? window.location.origin : undefined,
+  fallbackPort?: number | null,
+): string {
+  const cleanOrigin =
+    locationOrigin && locationOrigin !== 'null' ? locationOrigin.replace(/\/+$/, '') : '';
+  if (cleanOrigin) return `${cleanOrigin}/system`;
+  const port =
+    typeof fallbackPort === 'number' && Number.isFinite(fallbackPort) && fallbackPort > 0
+      ? fallbackPort
+      : 4790;
+  return `http://127.0.0.1:${port}/system`;
+}
+
 export function SystemPage({
   onLaunchTargetsChanged,
   onWorkspacesChanged,
@@ -950,7 +964,7 @@ export function SystemPage({
             'Read-only LAN view. To modify settings or credentials, open ',
             '当前为局域网只读视图。修改配置或本地密钥请在宿主机本机打开 ',
           )}
-          <strong>http://127.0.0.1:4790/system</strong>.
+          <strong>{resolveSystemLocalUrl(undefined, data.installation.config?.server.port)}</strong>.
         </p>
       ) : null}
 

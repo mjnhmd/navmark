@@ -4,7 +4,7 @@
  * Driven completely by `/api/inbox/*` (`webhook`, `github-issues`, or any external `InboxSourceAdapter`
  * plugin). Zero hardcoded chat/ticket vendor logic.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   describeError,
   dispatchInboxEventApi,
@@ -107,6 +107,39 @@ export function extractPayloadMessages(event: InboxEventRecord): ExtractedInboxM
   ];
 }
 
+export const INBOX_SEARCH_DEBOUNCE_MS = 250;
+
+export function createInboxRequestGuard() {
+  let seq = 0;
+  return {
+    next(): number {
+      seq += 1;
+      return seq;
+    },
+    isCurrent(id: number): boolean {
+      return id === seq;
+    },
+    invalidate(): void {
+      seq += 1;
+    },
+  };
+}
+
+export function scheduleDebouncedInboxSearch(
+  value: string,
+  onCommit: (next: string) => void,
+  delayMs = INBOX_SEARCH_DEBOUNCE_MS,
+): () => void {
+  if (!value.trim()) {
+    onCommit('');
+    return () => {};
+  }
+  const timer = setTimeout(() => {
+    onCommit(value);
+  }, delayMs);
+  return () => clearTimeout(timer);
+}
+
 export function InboxPage({
   id,
   onNavigate,
@@ -120,6 +153,8 @@ export function InboxPage({
   const [kindFilter, setKindFilter] = useState<InboxEventKind | 'all'>('all');
   const [sourceFilter, setSourceFilter] = useState<string>('all');
   const [searchText, setSearchText] = useState('');
+  const [debouncedSearchText, setDebouncedSearchText] = useState('');
+  const requestGuardRef = useRef(createInboxRequestGuard());
 
   const [sources, setSources] = useState<InboxSourceSummaryView[]>([]);
   const [counts, setCounts] = useState<InboxCounts>({
@@ -141,7 +176,12 @@ export function InboxPage({
   const [quickTagState, setQuickTagState] = useState<QuickTagFeedback | null>(null);
   const [lightbox, setLightbox] = useState<OriginLightboxState | null>(null);
 
+  useEffect(() => {
+    return scheduleDebouncedInboxSearch(searchText, setDebouncedSearchText);
+  }, [searchText]);
+
   const loadInbox = useCallback(async (opts?: { silent?: boolean }) => {
+    const seq = requestGuardRef.current.next();
     if (!opts?.silent) setLoading(true);
     try {
       const [srcRes, evRes] = await Promise.all([
@@ -150,25 +190,32 @@ export function InboxPage({
           status: statusFilter,
           kind: kindFilter,
           sourcePlugin: sourceFilter !== 'all' ? sourceFilter : undefined,
-          q: searchText.trim() || undefined,
+          q: debouncedSearchText.trim() || undefined,
           limit: 120,
         }),
       ]);
+      if (!requestGuardRef.current.isCurrent(seq)) return;
       setSources(srcRes.sources);
       setEvents(evRes.events);
       setCounts(evRes.counts);
       onCounts(srcRes.totals.total > 0 || srcRes.sources.length > 0 ? srcRes.totals : evRes.counts);
       setError(null);
     } catch (err) {
+      if (!requestGuardRef.current.isCurrent(seq)) return;
       if (!opts?.silent) setError(describeError(err).text);
     } finally {
-      if (!opts?.silent) setLoading(false);
+      if (requestGuardRef.current.isCurrent(seq)) setLoading(false);
     }
-  }, [statusFilter, kindFilter, sourceFilter, searchText, onCounts]);
+  }, [statusFilter, kindFilter, sourceFilter, debouncedSearchText, onCounts]);
 
   useEffect(() => {
     void loadInbox();
   }, [loadInbox]);
+
+  useEffect(() => {
+    const guard = requestGuardRef.current;
+    return () => guard.invalidate();
+  }, []);
 
   useEffect(() => {
     const timer = window.setInterval(() => {

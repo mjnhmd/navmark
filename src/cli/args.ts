@@ -15,6 +15,7 @@ export interface ParsedArgs {
 const BOOLEAN_FLAGS = new Set([
   'active',
   'adopt',
+  'adopt-probed',
   'all',
   'allow-overwrite',
   'api-key-stdin',
@@ -39,6 +40,7 @@ const BOOLEAN_FLAGS = new Set([
   'include-stale',
   'json',
   'judges',
+  'only-detected',
   'open',
   'probe',
   'probe-local',

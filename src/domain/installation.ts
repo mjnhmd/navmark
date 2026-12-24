@@ -4,7 +4,8 @@
  * Strict isolation invariants:
  * - Default port: `4790` (`127.0.0.1:4790`), never `4780`.
  * - Respects `NAVMARK_HOME` (for `~/.navmark` override), `NAVMARK_AGENT_HOME` (for isolated
- *   test harnesses targeting `~/.claude` / `~/.codex` / `~/.gemini`), `NAVMARK_DB`, `NAVMARK_ROOTS`.
+ *   test harnesses targeting `~/.claude` / `~/.codex` / `~/.gemini`), `NAVMARK_DATA_DIR`,
+ *   `NAVMARK_DB`, `NAVMARK_HISTORY_DB`, `NAVMARK_EXPORT_DIR`, `NAVMARK_ROOTS`.
  * - Zero hardcoded company project directories; auto-detects existing standard developer roots
  *   (`~/code`, `~/projects`, `~/repos`, `~/workspace`, `~/dev`) or current working repo parent.
  */
@@ -15,12 +16,13 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 
 import { findAiPreset } from '../shared/aiPresets.js';
 import {
@@ -128,6 +130,64 @@ export function expandTilde(rawPath: string, home: string = homedir()): string {
   if (trimmed === '~') return resolve(home);
   if (trimmed.startsWith('~/')) return resolve(home, trimmed.slice(2));
   return resolve(trimmed);
+}
+
+function canonicalizePath(targetPath: string): string {
+  const abs = resolve(targetPath);
+  const tail: string[] = [];
+  let cur = abs;
+  while (true) {
+    if (existsSync(cur)) {
+      try {
+        const realBase = realpathSync(cur);
+        return tail.length > 0 ? join(realBase, ...tail) : realBase;
+      } catch {
+        return abs;
+      }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return abs;
+    tail.unshift(basename(cur));
+    cur = parent;
+  }
+}
+
+/**
+ * When `NAVMARK_HOME` is explicitly overridden to a directory other than `~/.navmark`,
+ * rebase any config path residing under the default `~/.navmark` prefix onto the active
+ * `NAVMARK_HOME`, while preserving explicit non-default custom paths.
+ */
+function rebaseHomePath(rawPath: string, userHome: string = homedir()): string {
+  const resolved = expandTilde(rawPath, userHome);
+  const envHome = process.env.NAVMARK_HOME?.trim();
+  if (!envHome) return resolved;
+
+  const activeHome = installationHome(userHome);
+  const canonicalActiveHome = canonicalizePath(activeHome);
+  const canonicalResolved = canonicalizePath(resolved);
+
+  const prefixes = [resolve(userHome, '.navmark')];
+  const osDefault = resolve(homedir(), '.navmark');
+  if (osDefault !== prefixes[0]) {
+    prefixes.push(osDefault);
+  }
+
+  for (const defaultHome of prefixes) {
+    const canonicalDefaultHome = canonicalizePath(defaultHome);
+    if (activeHome === defaultHome || canonicalActiveHome === canonicalDefaultHome) {
+      continue;
+    }
+    if (resolved === defaultHome || canonicalResolved === canonicalDefaultHome) {
+      return activeHome;
+    }
+    if (resolved.startsWith(`${defaultHome}${sep}`)) {
+      return join(activeHome, resolved.slice(defaultHome.length + 1));
+    }
+    if (canonicalResolved.startsWith(`${canonicalDefaultHome}${sep}`)) {
+      return join(activeHome, canonicalResolved.slice(canonicalDefaultHome.length + 1));
+    }
+  }
+  return resolved;
 }
 
 export function installationHome(userHome: string = homedir()): string {
@@ -289,7 +349,7 @@ export function normalizeEvalConfig(
           : preset?.envVar || undefined;
       const tokenFile =
         typeof rec.tokenFile === 'string' && rec.tokenFile.trim()
-          ? expandTilde(rec.tokenFile.trim(), userHome)
+          ? rebaseHomePath(rec.tokenFile.trim(), userHome)
           : undefined;
       const family =
         typeof rec.family === 'string' &&
@@ -334,7 +394,10 @@ export function isValidTimeZone(timeZone: string): boolean {
 
 export function defaultInstallationConfig(userHome: string = homedir()): InstallationConfig {
   const navHome = installationHome(userHome);
-  const dataDir = join(navHome, 'data');
+  const envDataDir = process.env.NAVMARK_DATA_DIR?.trim();
+  const dataDir = envDataDir ? expandTilde(envDataDir, userHome) : join(navHome, 'data');
+  const envExportDir = process.env.NAVMARK_EXPORT_DIR?.trim();
+  const exportDir = envExportDir ? expandTilde(envExportDir, userHome) : join(navHome, 'exports');
   let tz = 'UTC';
   try {
     tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -349,7 +412,7 @@ export function defaultInstallationConfig(userHome: string = homedir()): Install
     dataDir,
     dbPath: join(dataDir, 'navmark.db'),
     historyDbPath: join(dataDir, 'history.db'),
-    exportDir: join(navHome, 'exports'),
+    exportDir,
     agents: [],
     plugins: [],
     ai: { mode: 'disabled' },
@@ -379,21 +442,40 @@ function normalizeConfig(raw: Record<string, unknown>, userHome: string): Instal
         .map((r) => expandTilde(r, userHome))
     : base.projectRoots;
 
-  const dataDir =
-    typeof raw.dataDir === 'string' && raw.dataDir.trim()
-      ? expandTilde(raw.dataDir, userHome)
+  const envDataDir = process.env.NAVMARK_DATA_DIR?.trim();
+  const envDb = process.env.NAVMARK_DB?.trim();
+  const envHistDb = process.env.NAVMARK_HISTORY_DB?.trim();
+  const envExportDir = process.env.NAVMARK_EXPORT_DIR?.trim();
+
+  const dataDir = envDataDir
+    ? expandTilde(envDataDir, userHome)
+    : typeof raw.dataDir === 'string' && raw.dataDir.trim()
+      ? rebaseHomePath(raw.dataDir, userHome)
       : base.dataDir;
-  const dbPath =
-    typeof raw.dbPath === 'string' && raw.dbPath.trim()
-      ? expandTilde(raw.dbPath, userHome)
-      : join(dataDir, 'navmark.db');
-  const historyDbPath =
-    typeof raw.historyDbPath === 'string' && raw.historyDbPath.trim()
-      ? expandTilde(raw.historyDbPath, userHome)
-      : join(dirname(dbPath), 'history.db');
-  const exportDir =
-    typeof raw.exportDir === 'string' && raw.exportDir.trim()
-      ? expandTilde(raw.exportDir, userHome)
+  const dbPath = envDb
+    ? envDb === ':memory:'
+      ? ':memory:'
+      : expandTilde(envDb, userHome)
+    : envDataDir
+      ? join(dataDir, 'navmark.db')
+      : typeof raw.dbPath === 'string' && raw.dbPath.trim()
+        ? rebaseHomePath(raw.dbPath, userHome)
+        : join(dataDir, 'navmark.db');
+  const historyDbPath = envHistDb
+    ? envHistDb === ':memory:'
+      ? ':memory:'
+      : expandTilde(envHistDb, userHome)
+    : envDataDir
+      ? join(dataDir, 'history.db')
+      : typeof raw.historyDbPath === 'string' && raw.historyDbPath.trim()
+        ? rebaseHomePath(raw.historyDbPath, userHome)
+        : dbPath === ':memory:'
+          ? join(dataDir, 'history.db')
+          : join(dirname(dbPath), 'history.db');
+  const exportDir = envExportDir
+    ? expandTilde(envExportDir, userHome)
+    : typeof raw.exportDir === 'string' && raw.exportDir.trim()
+      ? rebaseHomePath(raw.exportDir, userHome)
       : base.exportDir;
 
   const agents = Array.isArray(raw.agents)
@@ -431,7 +513,7 @@ function normalizeConfig(raw: Record<string, unknown>, userHome: string): Instal
     ...(typeof rawAi.baseUrl === 'string' && rawAi.baseUrl.trim() ? { baseUrl: rawAi.baseUrl.trim() } : {}),
     ...(typeof rawAi.model === 'string' && rawAi.model.trim() ? { model: rawAi.model.trim() } : {}),
     ...(typeof rawAi.tokenFile === 'string' && rawAi.tokenFile.trim()
-      ? { tokenFile: expandTilde(rawAi.tokenFile, userHome) }
+      ? { tokenFile: rebaseHomePath(rawAi.tokenFile, userHome) }
       : {}),
   };
 
@@ -461,10 +543,10 @@ function normalizeConfig(raw: Record<string, unknown>, userHome: string): Instal
     host: typeof rawSrv.host === 'string' && rawSrv.host.trim() ? rawSrv.host.trim() : DEFAULT_HOST,
     port: portNum,
     ...(typeof rawSrv.authTokenFile === 'string' && rawSrv.authTokenFile.trim()
-      ? { authTokenFile: expandTilde(rawSrv.authTokenFile, userHome) }
+      ? { authTokenFile: rebaseHomePath(rawSrv.authTokenFile, userHome) }
       : {}),
     ...(typeof rawSrv.uploadTokenFile === 'string' && rawSrv.uploadTokenFile.trim()
-      ? { uploadTokenFile: expandTilde(rawSrv.uploadTokenFile, userHome) }
+      ? { uploadTokenFile: rebaseHomePath(rawSrv.uploadTokenFile, userHome) }
       : {}),
   };
 
@@ -647,6 +729,8 @@ export function clearManagedAiKey(
 export function configuredDbPath(_fallbackRoot?: string, userHome: string = homedir()): string {
   const envDb = process.env.NAVMARK_DB?.trim();
   if (envDb) return envDb === ':memory:' ? ':memory:' : expandTilde(envDb, userHome);
+  const envDataDir = process.env.NAVMARK_DATA_DIR?.trim();
+  if (envDataDir) return join(expandTilde(envDataDir, userHome), 'navmark.db');
   const inst = readInstallation(userHome);
   if (inst.config?.dbPath) return inst.config.dbPath;
   return join(installationHome(userHome), 'data', 'navmark.db');
@@ -655,6 +739,8 @@ export function configuredDbPath(_fallbackRoot?: string, userHome: string = home
 export function configuredHistoryDbPath(_fallbackRoot?: string, userHome: string = homedir()): string {
   const envHistDb = process.env.NAVMARK_HISTORY_DB?.trim();
   if (envHistDb) return envHistDb === ':memory:' ? ':memory:' : expandTilde(envHistDb, userHome);
+  const envDataDir = process.env.NAVMARK_DATA_DIR?.trim();
+  if (envDataDir) return join(expandTilde(envDataDir, userHome), 'history.db');
   const inst = readInstallation(userHome);
   if (inst.config?.historyDbPath) return inst.config.historyDbPath;
   const mainDb = configuredDbPath(_fallbackRoot, userHome);
@@ -663,6 +749,8 @@ export function configuredHistoryDbPath(_fallbackRoot?: string, userHome: string
 }
 
 export function configuredExportDir(userHome: string = homedir()): string {
+  const envExportDir = process.env.NAVMARK_EXPORT_DIR?.trim();
+  if (envExportDir) return expandTilde(envExportDir, userHome);
   const inst = readInstallation(userHome);
   if (inst.config?.exportDir) return inst.config.exportDir;
   return join(installationHome(userHome), 'exports');

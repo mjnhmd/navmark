@@ -111,7 +111,7 @@ export async function runCli(
   };
 
   try {
-    if (hasFlag(parsed, 'help') && cmd !== 'mcp') {
+    if (hasFlag(parsed, 'help')) {
       io.stdout(HELP_TEXT);
       return 0;
     }

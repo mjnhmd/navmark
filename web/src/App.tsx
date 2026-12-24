@@ -39,6 +39,19 @@ const empty: UniverseData = {
   attributions: [],
 };
 
+export function isReadingRouteView(route: Route): boolean {
+  return (
+    route.name === 'pipeline' ||
+    route.name === 'workbench' ||
+    route.name === 'inbox' ||
+    route.name === 'evolution' ||
+    route.name === 'system' ||
+    route.name === 'project' ||
+    route.name === 'item' ||
+    (route.name === 'atlas' && route.subview === 'directory')
+  );
+}
+
 export function App() {
   const { locale, setLocale, t, pick } = useI18n();
   const [path, setPath] = useState(() => window.location.pathname + window.location.search);
@@ -366,11 +379,7 @@ export function App() {
     isAtlas && (route.subview === 'architecture' || (route.subview === 'map' && overviewMode === 'architecture'));
   const showStarScene = isAtlasMap && overviewMode === 'stars';
   const atlasMode: OverviewMode = isAtlasArchitecture ? 'architecture' : overviewMode;
-  const isReadingRoute =
-    (route.name === 'workbench' && route.view === 'focus')
-    || route.name === 'inbox'
-    || route.name === 'evolution'
-    || route.name === 'system';
+  const isReadingRoute = isReadingRouteView(route);
   const zoomAction = (action: 'in' | 'out' | 'reset') =>
     setZoom((z) => ({ action, serial: z.serial + 1 }));
 

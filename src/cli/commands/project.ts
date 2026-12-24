@@ -140,7 +140,7 @@ export async function runProjectCommand(parsed: ParsedArgs, io: CliIo): Promise<
       }
       if (action === 'probe') {
         const candidates = probeProjectCandidateCommands(db, key);
-        if (hasFlag(parsed, 'apply') || hasFlag(parsed, 'adopt')) {
+        if (hasFlag(parsed, 'apply') || hasFlag(parsed, 'adopt') || hasFlag(parsed, 'adopt-probed')) {
           const saved = setProjectTrustedCommands(db, key, candidates, {
             actor: 'human',
             source: 'cli:commands.probe',

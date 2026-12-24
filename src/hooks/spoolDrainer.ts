@@ -1181,13 +1181,23 @@ export async function drainSpoolEvents(
             verificationsInvalidated += invalidateStaleVerificationsOnEdit(db, {
               itemId: targetItemId,
               workspaceDir: ev.checkoutRoot,
-              projectKey: ev.projectKey ?? session.projectKey ?? null,
+              projectKey: ev.projectKey ?? session.projectKey ?? proj.projectKey,
               forceInvalidate:
                 invalidatedLog ||
                 hadInBatchPass ||
                 peerInvalidatedItems.has(targetItemId) ||
                 targetItemId !== session.itemId,
             });
+          }
+          if (session.itemId === null) {
+            const effectiveProjectKey = ev.projectKey ?? session.projectKey ?? proj.projectKey;
+            if (effectiveProjectKey) {
+              verificationsInvalidated += invalidateStaleVerificationsOnEdit(db, {
+                workspaceDir: ev.checkoutRoot,
+                projectKey: effectiveProjectKey,
+                forceInvalidate: invalidatedLog || hadInBatchPass,
+              });
+            }
           }
           passedChecksInBatchByWorkspace.delete(wsKey);
 
@@ -1389,7 +1399,7 @@ export async function drainSpoolEvents(
         sessionsToSettle.push(abandoned);
       }
     }
-    verificationsInvalidated = await settleSessions(db, sessionsToSettle, options, userHome);
+    verificationsInvalidated += await settleSessions(db, sessionsToSettle, options, userHome);
 
     for (const pk of projectsToRefreshCache) {
       try {

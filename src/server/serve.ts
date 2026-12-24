@@ -23,7 +23,7 @@ import {
   recoverStaleAutomationRuns,
   seedInitialTuningNotes,
 } from '../domain/automationAudit.js';
-import { navmarkHome } from '../domain/installation.js';
+import { navmarkHome, readInstallation } from '../domain/installation.js';
 import { DEFAULT_HOST, DEFAULT_PORT } from '../domain/types.js';
 import { isLoopback } from './access.js';
 import { createApp } from './app.js';
@@ -62,15 +62,39 @@ export function serveRuntimeFilePath(): string {
   return join(navmarkHome(), 'run', 'serve.json');
 }
 
+function readReadableTokenFile(filePath: string | undefined): string | undefined {
+  const trimmed = filePath?.trim();
+  if (!trimmed) return undefined;
+  try {
+    const token = readFileSync(trimmed, 'utf8').trim();
+    return token.length > 0 ? token : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function resolveServeAccessToken(
+  explicitToken?: string,
+  configuredAuthTokenFile?: string,
+): string | undefined {
+  const optToken = explicitToken?.trim();
+  if (optToken) return optToken;
+  const envToken = process.env.NAVMARK_TOKEN?.trim();
+  if (envToken) return envToken;
+  const envTokenFile = process.env.NAVMARK_TOKEN_FILE?.trim();
+  if (envTokenFile) {
+    const token = readFileSync(envTokenFile, 'utf8').trim();
+    return token.length > 0 ? token : undefined;
+  }
+  const authTokenFile =
+    configuredAuthTokenFile ?? readInstallation().config?.server.authTokenFile;
+  return readReadableTokenFile(authTokenFile);
+}
+
 export function serve(db: Db, opts: ServeOptions = {}): ServedServer {
   const host = opts.host ?? DEFAULT_HOST;
   const port = resolvePort(opts.port);
-  const accessToken =
-    opts.accessToken ??
-    process.env.NAVMARK_TOKEN ??
-    (process.env.NAVMARK_TOKEN_FILE
-      ? readFileSync(process.env.NAVMARK_TOKEN_FILE, 'utf8').trim()
-      : undefined);
+  const accessToken = resolveServeAccessToken(opts.accessToken);
 
   if (!isLoopback(host) && (!accessToken || accessToken.length < 24)) {
     throw new Error(
