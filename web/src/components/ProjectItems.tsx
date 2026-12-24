@@ -1,15 +1,13 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { Item, ItemKind, ItemStatus } from '../api';
 import { writeBrowserClipboard } from '../clipboard';
 import { useI18n } from '../i18n';
-import { isBlocked, kindLabel, statusLabel } from '../labels';
+import { FILTER_STATUSES, isBlocked, kindLabel, statusLabel } from '../labels';
 import { resolveItemTrackerChips } from '../trackerLinks';
-import { PlanetAnchor } from '../universe/context';
-import { itemNodeId } from '../universe/model';
 import { Icon } from './Icon';
 import { BlockedBadge, StatusBadge } from './StatusBadge';
 
-export type ProjectItemsScope = 'active' | 'blocked' | 'released' | 'all';
+export type ProjectItemsScope = 'active' | 'blocked' | 'all' | ItemStatus;
 
 export interface ProjectItemsProps {
   items: Item[];
@@ -17,8 +15,7 @@ export interface ProjectItemsProps {
   itemBranches?: Record<string, string[]>;
   trackerBaseUrl?: string | null;
   repoUrl?: string | null;
-  stageFilter?: ItemStatus | 'blocked' | null;
-  onClearStageFilter?: () => void;
+  scopeRequest?: { scope: ProjectItemsScope; seq: number } | null;
   onNotice?: (message: string) => void;
 }
 
@@ -30,12 +27,11 @@ const STATUS_ORDER: Record<ItemStatus, number> = {
   released: 4,
 };
 
-function previewText(value: string): string {
-  const characters = Array.from(value.trim().replace(/\s+/gu, ' '));
-  return characters.length > 160 ? `${characters.slice(0, 160).join('')}…` : characters.join('');
+function compactText(value: string): string {
+  return value.trim().replace(/\s+/gu, ' ');
 }
 
-function ItemRows({
+function DenseItemRows({
   items,
   onOpen,
   itemBranches,
@@ -52,23 +48,51 @@ function ItemRows({
 }) {
   const { pick, resolveText } = useI18n();
 
-  const projectPreview = (item: Item): { label: string; text: string } => {
+  const pickSubline = (
+    item: Item,
+  ): { tag: string; tone: 'blocked' | 'next' | 'muted'; text: string } => {
+    if (isBlocked(item)) {
+      return {
+        tag: pick('Blocked', '阻塞'),
+        tone: 'blocked',
+        text: compactText(
+          item.blockedReason || pick('Waiting to be unblocked', '等待解阻'),
+        ),
+      };
+    }
+    if (item.nextStep?.trim()) {
+      return {
+        tag: pick('Next', '下一步'),
+        tone: 'next',
+        text: compactText(item.nextStep),
+      };
+    }
     if (item.latestProgress?.trim()) {
-      return { label: pick('Progress', '进展'), text: previewText(item.latestProgress) };
+      return {
+        tag: pick('Progress', '进展'),
+        tone: 'muted',
+        text: compactText(item.latestProgress),
+      };
     }
     if (item.description?.trim()) {
-      return { label: pick('Detail', '说明'), text: previewText(item.description) };
+      return {
+        tag: pick('Detail', '说明'),
+        tone: 'muted',
+        text: compactText(item.description),
+      };
     }
     return {
-      label: pick('Progress', '进展'),
+      tag: pick('Progress', '进展'),
+      tone: 'muted',
       text: pick('Awaiting progress update', '等待记录最新进展'),
     };
   };
 
   return (
-    <ul className="project-item-list">
+    <ul className="proj-item-list">
       {items.map((item) => {
-        const preview = projectPreview(item);
+        const blocked = isBlocked(item);
+        const subline = pickSubline(item);
         const trackerChips = resolveItemTrackerChips({
           trackerType: item.trackerType,
           trackerKey: item.trackerKey,
@@ -79,95 +103,77 @@ function ItemRows({
         });
         const primaryChip = trackerChips[0] ?? null;
         const branches = itemBranches?.[item.id] ?? [];
+        const primaryBranch = branches[0] ?? null;
+        const extraBranchCount = Math.max(0, branches.length - 1);
 
         return (
-          <li key={item.id}>
-            <div className={`project-item-card${isBlocked(item) ? ' is-blocked' : ''}`}>
-              <button
-                type="button"
-                className="project-item-row"
-                aria-label={`${kindLabel(item.kind)} ${item.id}: ${item.title}`}
-                aria-describedby={[
-                  `project-item-progress-${item.id}`,
-                  isBlocked(item) ? `project-item-blocked-${item.id}` : null,
-                  item.nextStep?.trim() ? `project-item-next-${item.id}` : null,
-                ]
-                  .filter(Boolean)
-                  .join(' ')}
-                onClick={() => onOpen(item.id)}
-              >
-                <span className="project-item-row-main">
-                  <span className="project-item-row-head">
-                    <PlanetAnchor id={itemNodeId(item.id)} size={22} />
-                    <StatusBadge status={item.status} />
-                    <BlockedBadge item={item} />
-                    <code className="mono">{item.id}</code>
-                    <strong>{item.title}</strong>
-                    <Icon name="arrow" size={14} />
-                  </span>
-                  <small id={`project-item-progress-${item.id}`}>
-                    <span>{preview.label}</span>
-                    <span className="project-item-preview">{preview.text}</span>
-                  </small>
-                  {isBlocked(item) ? (
-                    <small
-                      className="project-item-row-blocked"
-                      id={`project-item-blocked-${item.id}`}
-                    >
-                      <span>{pick('Blocked', '阻塞')}</span>
-                      <span>
-                        {item.blockedReason || pick('Reason not specified', '未填写原因')}
-                      </span>
-                    </small>
-                  ) : null}
-                  {item.nextStep?.trim() ? (
-                    <small id={`project-item-next-${item.id}`}>
-                      <span>{pick('Next', '下一步')}</span>
-                      <span className="project-item-preview">{previewText(item.nextStep)}</span>
-                    </small>
-                  ) : null}
-                </span>
-              </button>
+          <li
+            key={item.id}
+            className={`proj-item-row${blocked ? ' is-blocked' : ''}`}
+          >
+            <button
+              type="button"
+              className="proj-item-main-btn"
+              aria-label={`${kindLabel(item.kind)} ${item.id}: ${item.title}`}
+              onClick={() => onOpen(item.id)}
+            >
+              <span className="proj-item-top">
+                <StatusBadge status={item.status} />
+                <BlockedBadge item={item} />
+                <code className="mono proj-item-id">{item.id}</code>
+                <strong className="proj-item-title" title={item.title}>
+                  {item.title}
+                </strong>
+              </span>
+              <span className="proj-item-sub">
+                <span className={`proj-sub-tag is-${subline.tone}`}>{subline.tag}</span>
+                <span className={`proj-sub-text is-${subline.tone}`}>{subline.text}</span>
+              </span>
+            </button>
 
-              {primaryChip || branches.length > 0 ? (
-                <div className="project-item-tags">
-                  {primaryChip ? (
-                    primaryChip.url ? (
-                      <a
-                        className="project-item-chip project-item-chip-tracker mono"
-                        href={primaryChip.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        title={primaryChip.url}
-                      >
-                        {resolveText(primaryChip.label)} {primaryChip.key} ↗
-                      </a>
-                    ) : (
-                      <span className="project-item-chip project-item-chip-tracker mono">
-                        {resolveText(primaryChip.label)} {primaryChip.key}
-                      </span>
-                    )
-                  ) : null}
-                  {branches.map((branch) => (
-                    <button
-                      key={branch}
-                      type="button"
-                      className="project-item-chip project-item-chip-branch mono"
-                      title={branch}
-                      onClick={async () => {
-                        const ok = await writeBrowserClipboard(branch);
-                        onNotice?.(
-                          ok
-                            ? pick(`Copied branch ${branch}`, `已复制分支名 ${branch}`)
-                            : pick('Copy failed', '复制失败'),
-                        );
-                      }}
-                    >
-                      ⎇ {branch}
-                    </button>
-                  ))}
-                </div>
+            <div className="proj-item-side">
+              {primaryChip ? (
+                primaryChip.url ? (
+                  <a
+                    className="project-item-chip project-item-chip-tracker mono"
+                    href={primaryChip.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={primaryChip.url}
+                  >
+                    {primaryChip.label ? `${resolveText(primaryChip.label)} ` : ''}
+                    {primaryChip.key} ↗
+                  </a>
+                ) : (
+                  <span className="project-item-chip project-item-chip-tracker mono">
+                    {primaryChip.label ? `${resolveText(primaryChip.label)} ` : ''}
+                    {primaryChip.key}
+                  </span>
+                )
               ) : null}
+
+              {primaryBranch ? (
+                <button
+                  type="button"
+                  className="project-item-chip project-item-chip-branch mono"
+                  title={branches.join(', ')}
+                  onClick={async () => {
+                    const ok = await writeBrowserClipboard(primaryBranch);
+                    onNotice?.(
+                      ok
+                        ? pick(`Copied branch ${primaryBranch}`, `已复制分支名 ${primaryBranch}`)
+                        : pick('Copy failed', '复制失败'),
+                    );
+                  }}
+                >
+                  ⎇ {primaryBranch}
+                  {extraBranchCount > 0 ? ` +${extraBranchCount}` : ''}
+                </button>
+              ) : null}
+
+              <span className="proj-item-arrow" aria-hidden="true">
+                <Icon name="arrow" size={14} />
+              </span>
             </div>
           </li>
         );
@@ -182,14 +188,20 @@ export function ProjectItems({
   itemBranches,
   trackerBaseUrl,
   repoUrl,
-  stageFilter = null,
-  onClearStageFilter,
+  scopeRequest = null,
   onNotice,
 }: ProjectItemsProps) {
   const { pick } = useI18n();
   const [scope, setScope] = useState<ProjectItemsScope>('active');
   const [kindFilter, setKindFilter] = useState<'all' | ItemKind>('all');
   const [query, setQuery] = useState('');
+  const [archiveOpen, setArchiveOpen] = useState(false);
+
+  useEffect(() => {
+    if (!scopeRequest) return;
+    setScope(scopeRequest.scope);
+    setKindFilter('all');
+  }, [scopeRequest?.seq]);
 
   const sorted = useMemo(
     () =>
@@ -204,177 +216,192 @@ export function ProjectItems({
     [items],
   );
 
+  const stageCounts = useMemo(() => {
+    const counts: Record<ItemStatus, number> = {
+      developing: 0,
+      pending_test: 0,
+      testing: 0,
+      pending_release: 0,
+      released: 0,
+    };
+    for (const item of sorted) {
+      counts[item.status] += 1;
+    }
+    return counts;
+  }, [sorted]);
+
   const openCount = sorted.filter((i) => i.status !== 'released').length;
   const blockedCount = sorted.filter((i) => isBlocked(i)).length;
-  const releasedCount = sorted.filter((i) => i.status === 'released').length;
-  const totalReqs = sorted.filter((i) => i.kind === 'requirement').length;
-  const totalBugs = sorted.filter((i) => i.kind === 'bug').length;
+  const releasedCount = stageCounts.released;
 
   const effectiveScope: ProjectItemsScope =
-    stageFilter !== null
-      ? 'all'
-      : scope === 'active' && openCount === 0 && releasedCount > 0
-        ? 'all'
-        : scope;
+    scope === 'active' && openCount === 0 && releasedCount > 0 ? 'all' : scope;
 
   const needle = query.trim().toLowerCase();
 
-  const matchesBase = (item: Item): boolean => {
-    if (kindFilter !== 'all' && item.kind !== kindFilter) return false;
-    if (stageFilter === 'blocked' && !isBlocked(item)) return false;
-    if (stageFilter && stageFilter !== 'blocked' && item.status !== stageFilter) return false;
-    if (needle) {
-      const branches = (itemBranches?.[item.id] ?? []).join(' ');
-      const haystack = `${item.id} ${item.title} ${item.trackerKey ?? ''} ${item.latestProgress ?? ''} ${item.nextStep ?? ''} ${branches}`.toLowerCase();
-      if (!haystack.includes(needle)) return false;
-    }
-    return true;
+  const matchesSearch = (item: Item): boolean => {
+    if (!needle) return true;
+    const branches = (itemBranches?.[item.id] ?? []).join(' ');
+    const haystack =
+      `${item.id} ${item.title} ${item.trackerKey ?? ''} ${item.latestProgress ?? ''} ${item.nextStep ?? ''} ${item.blockedReason ?? ''} ${branches}`.toLowerCase();
+    return haystack.includes(needle);
   };
 
-  const filteredBySearchAndKind = sorted.filter(matchesBase);
-
-  const visibleItems = filteredBySearchAndKind.filter((item) => {
+  const matchesScope = (item: Item): boolean => {
     if (effectiveScope === 'active') return item.status !== 'released';
     if (effectiveScope === 'blocked') return isBlocked(item);
-    if (effectiveScope === 'released') return item.status === 'released';
-    return true;
-  });
+    if (effectiveScope === 'all') return true;
+    return item.status === effectiveScope;
+  };
+
+  // Scope + search first so kind counts always match the visible scope
+  const scopedItems = sorted.filter((item) => matchesScope(item) && matchesSearch(item));
+  const scopedReqCount = scopedItems.filter((i) => i.kind === 'requirement').length;
+  const scopedBugCount = scopedItems.filter((i) => i.kind === 'bug').length;
+
+  const visibleItems = scopedItems.filter(
+    (item) => kindFilter === 'all' || item.kind === kindFilter,
+  );
 
   const archivedReleased =
-    effectiveScope === 'active' && stageFilter === null
-      ? filteredBySearchAndKind.filter((item) => item.status === 'released')
+    effectiveScope === 'active'
+      ? sorted.filter(
+          (item) =>
+            item.status === 'released' &&
+            matchesSearch(item) &&
+            (kindFilter === 'all' || item.kind === kindFilter),
+        )
       : [];
 
   const requirements = visibleItems.filter((item) => item.kind === 'requirement');
   const bugs = visibleItems.filter((item) => item.kind === 'bug');
 
-  const showToolbar =
-    items.length > 0 &&
-    (releasedCount > 0 || blockedCount > 0 || items.length >= 5 || stageFilter !== null);
+  const activeStageButtons = FILTER_STATUSES.filter((st) => stageCounts[st] > 0);
 
   return (
     <section
-      className="project-items"
+      className="proj-work-panel"
       id="project-items"
       aria-label={pick('Linked Items', '关联事项')}
     >
-      <div className="section-heading">
-        <div>
-          <span className="eyebrow">RELATED WORK</span>
-          <h2>{pick('Linked Items', '关联事项')}</h2>
-        </div>
-        <span className="muted">
-          {items.length
-            ? pick(`${items.length} item(s)`, `共 ${items.length} 条 · 点击查看完整内容`)
-            : pick('No items yet', '暂无事项')}
-        </span>
-      </div>
-
-      {showToolbar ? (
+      {items.length > 0 ? (
         <div
-          className="project-items-toolbar"
+          className="proj-stage-bar"
+          role="img"
+          aria-label={pick('Stage distribution', '推进阶段分布')}
+        >
+          {FILTER_STATUSES.map((st) => {
+            const count = stageCounts[st];
+            if (count === 0) return null;
+            return (
+              <button
+                key={st}
+                type="button"
+                className={`proj-stage-seg proj-stage-seg-${st}${effectiveScope === st ? ' is-selected' : ''}`}
+                style={{ width: `${(count / items.length) * 100}%` }}
+                title={`${statusLabel(st)}: ${count}`}
+                aria-label={`${statusLabel(st)}: ${count}`}
+                onClick={() => setScope((prev) => (prev === st ? 'active' : st))}
+              />
+            );
+          })}
+        </div>
+      ) : null}
+
+      {items.length > 0 ? (
+        <div
+          className="proj-work-toolbar"
           role="region"
           aria-label={pick('Filter project items', '筛选项目事项')}
         >
-          <div
-            className="project-filter-group"
-            role="group"
-            aria-label={pick('Filter by status', '按推进状态筛选')}
-          >
-            {stageFilter ? (
+          <div className="proj-toolbar-row">
+            <div
+              className="project-filter-group"
+              role="group"
+              aria-label={pick('Filter by status', '按推进状态筛选')}
+            >
+              {openCount > 0 ? (
+                <button
+                  type="button"
+                  className={`project-filter-pill${effectiveScope === 'active' ? ' is-active' : ''}`}
+                  aria-pressed={effectiveScope === 'active'}
+                  onClick={() => setScope('active')}
+                >
+                  {pick('Active', '在办')} <span className="mono">{openCount}</span>
+                </button>
+              ) : null}
+              {blockedCount > 0 ? (
+                <button
+                  type="button"
+                  className={`project-filter-pill project-filter-pill-danger${effectiveScope === 'blocked' ? ' is-active' : ''}`}
+                  aria-pressed={effectiveScope === 'blocked'}
+                  onClick={() => setScope('blocked')}
+                >
+                  <i className="proj-dot proj-dot-danger" aria-hidden="true" />
+                  {pick('Blocked', '阻塞')} <span className="mono">{blockedCount}</span>
+                </button>
+              ) : null}
+              {activeStageButtons.map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  className={`project-filter-pill${effectiveScope === st ? ' is-active' : ''}`}
+                  aria-pressed={effectiveScope === st}
+                  onClick={() => setScope((prev) => (prev === st ? 'active' : st))}
+                >
+                  <i className={`proj-dot proj-dot-${st}`} aria-hidden="true" />
+                  {statusLabel(st)} <span className="mono">{stageCounts[st]}</span>
+                </button>
+              ))}
               <button
                 type="button"
-                className="project-filter-pill is-active is-stage-filter"
-                onClick={() => onClearStageFilter?.()}
+                className={`project-filter-pill${effectiveScope === 'all' ? ' is-active' : ''}`}
+                aria-pressed={effectiveScope === 'all'}
+                onClick={() => setScope('all')}
               >
-                {stageFilter === 'blocked'
-                  ? pick('Blocked only', '仅看阻塞项')
-                  : `${statusLabel(stageFilter)}`} ×
+                {pick('All', '全部')} <span className="mono">{items.length}</span>
               </button>
-            ) : (
-              <>
-                {openCount > 0 ? (
-                  <button
-                    type="button"
-                    className={`project-filter-pill${effectiveScope === 'active' ? ' is-active' : ''}`}
-                    aria-pressed={effectiveScope === 'active'}
-                    onClick={() => setScope('active')}
-                  >
-                    {pick('Active', '在办')} <span className="mono">{openCount}</span>
-                  </button>
-                ) : null}
-                {blockedCount > 0 ? (
-                  <button
-                    type="button"
-                    className={`project-filter-pill project-filter-pill-danger${effectiveScope === 'blocked' ? ' is-active' : ''}`}
-                    aria-pressed={effectiveScope === 'blocked'}
-                    onClick={() => setScope('blocked')}
-                  >
-                    {pick('Blocked', '阻塞')} <span className="mono">{blockedCount}</span>
-                  </button>
-                ) : null}
-                {releasedCount > 0 ? (
-                  <button
-                    type="button"
-                    className={`project-filter-pill${effectiveScope === 'released' ? ' is-active' : ''}`}
-                    aria-pressed={effectiveScope === 'released'}
-                    onClick={() => setScope('released')}
-                  >
-                    {pick('Released', '已上线')} <span className="mono">{releasedCount}</span>
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  className={`project-filter-pill${effectiveScope === 'all' ? ' is-active' : ''}`}
-                  aria-pressed={effectiveScope === 'all'}
-                  onClick={() => setScope('all')}
-                >
-                  {pick('All', '全部')} <span className="mono">{items.length}</span>
-                </button>
-              </>
-            )}
+            </div>
           </div>
 
-          <div className="project-filter-right">
-            {totalReqs > 0 && totalBugs > 0 ? (
-              <div
-                className="project-kind-switch"
-                role="group"
-                aria-label={pick('Filter by kind', '按事项类型筛选')}
+          <div className="proj-toolbar-row">
+            <div
+              className="project-kind-switch"
+              role="group"
+              aria-label={pick('Filter by kind', '按事项类型筛选')}
+            >
+              <button
+                type="button"
+                className={kindFilter === 'all' ? 'is-active' : ''}
+                onClick={() => setKindFilter('all')}
               >
-                <button
-                  type="button"
-                  className={kindFilter === 'all' ? 'is-active' : ''}
-                  onClick={() => setKindFilter('all')}
-                >
-                  {pick('All', '全部')}
-                </button>
-                <button
-                  type="button"
-                  className={kindFilter === 'requirement' ? 'is-active' : ''}
-                  onClick={() => setKindFilter('requirement')}
-                >
-                  {kindLabel('requirement')} {totalReqs}
-                </button>
-                <button
-                  type="button"
-                  className={kindFilter === 'bug' ? 'is-active' : ''}
-                  onClick={() => setKindFilter('bug')}
-                >
-                  Bug {totalBugs}
-                </button>
-              </div>
-            ) : null}
+                {pick('All', '全部')} <span className="mono">{scopedItems.length}</span>
+              </button>
+              <button
+                type="button"
+                className={kindFilter === 'requirement' ? 'is-active' : ''}
+                onClick={() => setKindFilter('requirement')}
+              >
+                {kindLabel('requirement')} <span className="mono">{scopedReqCount}</span>
+              </button>
+              <button
+                type="button"
+                className={kindFilter === 'bug' ? 'is-active' : ''}
+                onClick={() => setKindFilter('bug')}
+              >
+                Bug <span className="mono">{scopedBugCount}</span>
+              </button>
+            </div>
 
-            {items.length >= 5 ? (
+            {items.length >= 4 ? (
               <input
                 type="search"
                 className="project-items-search"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={pick(
-                  'Search title / ID / ticket / branch…',
-                  '搜标题 / 单号 / 工单 / 分支…',
+                  'Search ID, title, ticket, or branch…',
+                  '搜单号、标题、工单或分支…',
                 )}
                 aria-label={pick('Search project items', '搜索项目关联事项')}
               />
@@ -384,14 +411,16 @@ export function ProjectItems({
       ) : null}
 
       {items.length === 0 ? (
-        <p className="muted">
-          {pick(
-            'No requirements or bugs linked to this repository yet.',
-            '这个项目还没有登记需求或 Bug。',
-          )}
-        </p>
+        <div className="proj-work-empty">
+          <p className="muted">
+            {pick(
+              'No requirements or bugs linked to this repository yet.',
+              '这个项目还没有登记需求或 Bug。',
+            )}
+          </p>
+        </div>
       ) : visibleItems.length === 0 ? (
-        <div className="project-items-empty">
+        <div className="proj-work-empty">
           <p className="muted">
             {pick('No items match current filters.', '当前筛选条件下没有匹配事项。')}
           </p>
@@ -399,24 +428,25 @@ export function ProjectItems({
             type="button"
             className="btn btn-quiet"
             onClick={() => {
-              setScope('all');
+              setScope('active');
               setKindFilter('all');
               setQuery('');
-              onClearStageFilter?.();
             }}
           >
             {pick('Reset Filters', '重置筛选')}
           </button>
         </div>
       ) : (
-        <div className="project-item-groups">
-          {requirements.length ? (
-            <section className="project-item-group" aria-label={kindLabel('requirement')}>
-              <header>
-                <h3>{kindLabel('requirement')}</h3>
-                <span>{requirements.length}</span>
+        <div className="proj-item-groups">
+          {requirements.length > 0 ? (
+            <div className="proj-item-group" role="region" aria-label={kindLabel('requirement')}>
+              <header className="proj-group-divider">
+                <span>
+                  {kindLabel('requirement')} · REQUIREMENTS
+                </span>
+                <span className="mono">{requirements.length}</span>
               </header>
-              <ItemRows
+              <DenseItemRows
                 items={requirements}
                 onOpen={onOpen}
                 itemBranches={itemBranches}
@@ -424,18 +454,16 @@ export function ProjectItems({
                 repoUrl={repoUrl}
                 onNotice={onNotice}
               />
-            </section>
+            </div>
           ) : null}
-          {bugs.length ? (
-            <section
-              className="project-item-group project-item-group-bug"
-              aria-label="Bugs"
-            >
-              <header>
-                <h3>Bug</h3>
-                <span>{bugs.length}</span>
+
+          {bugs.length > 0 ? (
+            <div className="proj-item-group" role="region" aria-label="Bugs">
+              <header className="proj-group-divider">
+                <span>BUG · DEFECTS</span>
+                <span className="mono">{bugs.length}</span>
               </header>
-              <ItemRows
+              <DenseItemRows
                 items={bugs}
                 onOpen={onOpen}
                 itemBranches={itemBranches}
@@ -443,26 +471,33 @@ export function ProjectItems({
                 repoUrl={repoUrl}
                 onNotice={onNotice}
               />
-            </section>
+            </div>
           ) : null}
         </div>
       )}
 
       {archivedReleased.length > 0 ? (
-        <details className="project-released-disclosure">
-          <summary>
+        <div className="proj-archive-section">
+          <div className="proj-archive-bar">
             <span>
               {pick(
-                `Released Archive (${archivedReleased.length})`,
+                `Released archive (${archivedReleased.length})`,
                 `已上线历史归档（${archivedReleased.length} 条）`,
               )}
             </span>
-            <span className="muted">
-              {pick('Collapsed by default', '默认收起，保持在办视图聚焦')}
-            </span>
-          </summary>
-          <div className="project-released-body">
-            <ItemRows
+            <button
+              type="button"
+              className="hub-chip-btn"
+              aria-expanded={archiveOpen}
+              onClick={() => setArchiveOpen((v) => !v)}
+            >
+              {archiveOpen
+                ? pick('Collapse ▴', '收起归档 ▴')
+                : pick('Expand ▾', '展开查看 ▾')}
+            </button>
+          </div>
+          {archiveOpen ? (
+            <DenseItemRows
               items={archivedReleased}
               onOpen={onOpen}
               itemBranches={itemBranches}
@@ -470,8 +505,8 @@ export function ProjectItems({
               repoUrl={repoUrl}
               onNotice={onNotice}
             />
-          </div>
-        </details>
+          ) : null}
+        </div>
       ) : null}
     </section>
   );

@@ -5,14 +5,11 @@ import {
   describeError,
   getProject,
   getProjectKnowledge,
-  getProjectTopics,
   probeProjectTrustedCommandsApi,
   updateProjectTrustedCommandsApi,
-  type ItemStatus,
   type KnowledgeSourceSummary,
   type PluginLaunchTargetOption,
   type ProjectDetailResponse,
-  type TopicView,
 } from '../api';
 import { writeBrowserClipboard } from '../clipboard';
 import { DocReaderModal, type DocReaderTarget } from '../components/DocReaderModal';
@@ -20,20 +17,22 @@ import { EmptyState } from '../components/EmptyState';
 import { GitBrowser } from '../components/GitBrowser';
 import { Icon } from '../components/Icon';
 import { LaunchButtons } from '../components/LaunchButtons';
-import { ProjectItems } from '../components/ProjectItems';
-import { ProjectKnowledge } from '../components/ProjectKnowledge';
+import { ProjectItems, type ProjectItemsScope } from '../components/ProjectItems';
+import { ProjectKnowledge, type KnowledgeViewMode } from '../components/ProjectKnowledge';
 import { ProjectOverviewCard } from '../components/ProjectOverviewCard';
-import { ProjectRelations } from '../components/ProjectRelations';
+import { ProjectRelations, groupProjectRelations } from '../components/ProjectRelations';
 import { ProjectRepoLink } from '../components/ProjectRepoLink';
-import { formatTime, projectLabel, shortProjectKey } from '../format';
+import { formatTime, projectLabel } from '../format';
 import { useI18n } from '../i18n';
-import { FILTER_STATUSES, isBlocked, kindLabel, statusLabel } from '../labels';
+import { isBlocked } from '../labels';
+import type { ProjectTab } from '../route';
 import { PlanetAnchor, useSpace } from '../universe/context';
 import { projectNodeId } from '../universe/model';
 
 export interface ProjectPageProps {
   projectKey: string;
   docId?: number | null;
+  tab?: ProjectTab;
   activeItemId: string | null;
   onOpen: (id: string) => void;
   onNavigate: (to: string) => void;
@@ -61,12 +60,13 @@ function pickKeyProjectDocs(docs: KnowledgeSourceSummary[]): KnowledgeSourceSumm
       if (diff !== 0) return diff;
       return a.path.localeCompare(b.path);
     })
-    .slice(0, 6);
+    .slice(0, 4);
 }
 
 export function ProjectPage({
   projectKey,
   docId,
+  tab = 'work',
   onOpen,
   onNavigate,
   onNotice,
@@ -79,13 +79,24 @@ export function ProjectPage({
   const [error, setError] = useState<string | null>(null);
   const [keyDocs, setKeyDocs] = useState<KnowledgeSourceSummary[]>([]);
   const [totalDocsCount, setTotalDocsCount] = useState<number>(0);
-  const [topics, setTopics] = useState<TopicView[]>([]);
-  const [stageFilter, setStageFilter] = useState<ItemStatus | 'blocked' | null>(null);
-  const [gitOpen, setGitOpen] = useState(false);
-  const [gitInitialized, setGitInitialized] = useState(false);
   const [docTarget, setDocTarget] = useState<DocReaderTarget | null>(null);
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
   const [probingCommands, setProbingCommands] = useState(false);
+
+  // Cross-tab quick actions
+  const [itemScopeRequest, setItemScopeRequest] = useState<{
+    scope: ProjectItemsScope;
+    seq: number;
+  } | null>(null);
+  const [kbModeRequest, setKbModeRequest] = useState<{
+    mode: KnowledgeViewMode;
+    seq: number;
+  } | null>(null);
+
+  // Code tab local filters
+  const [branchQuery, setBranchQuery] = useState('');
+  const [branchLinkedOnly, setBranchLinkedOnly] = useState(false);
+  const [staleCheckoutsOpen, setStaleCheckoutsOpen] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -97,9 +108,13 @@ export function ProjectPage({
   }, [projectKey]);
 
   useEffect(() => {
-    setStageFilter(null);
     void load();
   }, [load, revision]);
+
+  useEffect(() => {
+    const scroller = document.querySelector('.route-surface-readable');
+    if (scroller instanceof HTMLElement) scroller.scrollTop = 0;
+  }, [tab]);
 
   useEffect(() => {
     let cancelled = false;
@@ -115,13 +130,6 @@ export function ProjectPage({
           setKeyDocs([]);
         }
       });
-    void getProjectTopics(projectKey)
-      .then((res) => {
-        if (!cancelled) setTopics(res.topics);
-      })
-      .catch(() => {
-        if (!cancelled) setTopics([]);
-      });
     return () => {
       cancelled = true;
     };
@@ -130,6 +138,19 @@ export function ProjectPage({
   const projectNameMap = useMemo(
     () => new Map(data.projects.map((entry) => [entry.projectKey, projectLabel(entry)])),
     [data.projects],
+  );
+
+  const groupedRelations = useMemo(
+    () => (project ? groupProjectRelations(project.relations, project.projectKey, projectNameMap) : []),
+    [project, projectNameMap],
+  );
+
+  const switchTab = useCallback(
+    (nextTab: ProjectTab) => {
+      const base = `/projects/${encodeURIComponent(projectKey)}`;
+      onNavigate(nextTab === 'work' ? base : `${base}?tab=${nextTab}`);
+    },
+    [onNavigate, projectKey],
   );
 
   const copyText = async (token: string, text: string, label: string) => {
@@ -161,8 +182,12 @@ export function ProjectPage({
       }
       const existing = project.trustedCommands ?? [];
       const mergedMap = new Map<string, TrustedCommandSpec>();
-      for (const c of existing) mergedMap.set(`${c.kind}:${c.executable}:${c.args.join(' ')}`, c);
-      for (const c of probed.candidates) mergedMap.set(`${c.kind}:${c.executable}:${c.args.join(' ')}`, c);
+      for (const c of existing) {
+        mergedMap.set(`${c.kind}:${c.cwdRel ?? ''}:${c.executable}:${c.args.join(' ')}`, c);
+      }
+      for (const c of probed.candidates) {
+        mergedMap.set(`${c.kind}:${c.cwdRel ?? ''}:${c.executable}:${c.args.join(' ')}`, c);
+      }
       const next = [...mergedMap.values()];
       await updateProjectTrustedCommandsApi(projectKey, next);
       await load();
@@ -199,21 +224,7 @@ export function ProjectPage({
 
   const requirements = project.items.filter((i) => i.kind === 'requirement');
   const bugs = project.items.filter((i) => i.kind === 'bug');
-  const openReqs = requirements.filter((i) => i.status !== 'released');
-  const openBugs = bugs.filter((i) => i.status !== 'released');
-  const blockedItems = project.items.filter((i) => isBlocked(i));
-  const releasedCount = project.items.filter((i) => i.status === 'released').length;
-
-  const stageCounts: Record<ItemStatus, number> = {
-    developing: 0,
-    pending_test: 0,
-    testing: 0,
-    pending_release: 0,
-    released: 0,
-  };
-  for (const item of project.items) {
-    stageCounts[item.status] += 1;
-  }
+  const blockedCount = project.items.filter((i) => isBlocked(i)).length;
 
   const launchCheckout = pickLaunchCheckout(project.checkouts);
   const activeCheckouts = project.checkouts.filter((c) => c.exists && c.state === 'ok');
@@ -228,682 +239,385 @@ export function ProjectPage({
     project.checkouts.find((c) => c.defaultBranch)?.defaultBranch ??
     null;
 
-  const labels = [...new Set(project.relations.map((r) => r.label))];
   const activeBranches = project.activeBranches ?? [];
   const activeRules = project.activeRules ?? [];
   const activeRuleCount = project.activeRuleCount ?? activeRules.length;
-  const compiledTopicsCount = topics.filter((t) => Boolean(t.summary?.trim())).length;
   const trustedCommands = project.trustedCommands ?? [];
 
-  const scrollTo = (id: string) => {
-    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  };
-
-  const toggleStageFilter = (next: ItemStatus | 'blocked') => {
-    setStageFilter((prev) => (prev === next ? null : next));
-    scrollTo('project-items');
-  };
+  const branchNeedle = branchQuery.trim().toLowerCase();
+  const filteredBranches = activeBranches.filter((br) => {
+    if (branchLinkedOnly && br.itemIds.length === 0) return false;
+    if (
+      branchNeedle &&
+      !`${br.branchName} ${br.itemIds.join(' ')}`.toLowerCase().includes(branchNeedle)
+    ) {
+      return false;
+    }
+    return true;
+  });
 
   const fallbackOverview = pick(
-    `${projectLabel(project)} tracks ${requirements.length} requirement(s) and ${bugs.length} bug(s), with ${project.relations.length} direct repository relation(s). ${
+    `${projectLabel(project)} tracks ${requirements.length} requirement(s) and ${bugs.length} bug(s), with ${groupedRelations.length} linked repo(s). ${
       project.itemOpen
-        ? `${project.itemOpen} item(s) currently active${project.itemBlocked ? ` (${project.itemBlocked} blocked)` : ''}.`
+        ? `${project.itemOpen} item(s) currently active${blockedCount ? ` (${blockedCount} blocked)` : ''}.`
         : 'No active items right now.'
     }`,
-    `${projectLabel(project)}已登记 ${requirements.length} 个需求、${bugs.length} 个 Bug，与 ${project.relations.length} 个项目直接关联。${
+    `${projectLabel(project)}已登记 ${requirements.length} 个需求、${bugs.length} 个 Bug，与 ${groupedRelations.length} 个仓库关联。${
       project.itemOpen
-        ? `目前有 ${project.itemOpen} 项工作在办${project.itemBlocked ? `，其中 ${project.itemBlocked} 项等待解阻` : ''}。`
+        ? `目前有 ${project.itemOpen} 项工作在办${blockedCount ? `，其中 ${blockedCount} 项等待解阻` : ''}。`
         : '当前没有进行中的事项。'
     }`,
   );
 
   return (
     <div className="page project-detail-page project-cockpit-page">
-      <div className="project-topbar">
-        <button type="button" className="back-link" onClick={() => onNavigate('/projects')}>
-          <Icon name="back" size={16} />
-          {t('atlas.directoryView')}
-        </button>
+      <header className="proj-header-card">
+        <div className="proj-header-main">
+          <div className="proj-header-top">
+            <PlanetAnchor id={projectNodeId(projectKey)} size={38} />
+
+            <div className="proj-header-identity">
+              <div className="proj-header-eyebrow">
+                <button
+                  type="button"
+                  className="proj-back-btn"
+                  onClick={() => onNavigate('/projects')}
+                >
+                  <Icon name="back" size={14} />
+                  {t('atlas.directoryView')}
+                </button>
+                <span className="proj-eyebrow-sep" aria-hidden="true">/</span>
+                <span className="eyebrow">PROJECT · {project.repo.toUpperCase()}</span>
+                {project.pinned ? (
+                  <span className="relationship-pill">{pick('Pinned', '置顶')}</span>
+                ) : null}
+                {project.archived ? (
+                  <span className="relationship-pill">{pick('Archived', '已归档')}</span>
+                ) : null}
+              </div>
+
+              <h1>{projectLabel(project)}</h1>
+
+              <div className="proj-header-meta">
+                {primaryCheckout ? (
+                  <span className="proj-meta-item proj-meta-path">
+                    <code className="mono proj-meta-code" title={primaryCheckout.path}>
+                      {primaryCheckout.path}
+                    </code>
+                    <button
+                      type="button"
+                      className="hub-chip-btn"
+                      onClick={() =>
+                        void copyText(
+                          'proj-path',
+                          primaryCheckout.path,
+                          pick('local path', '本地路径'),
+                        )
+                      }
+                    >
+                      {copiedToken === 'proj-path' ? t('common.copied') : t('common.copy')}
+                    </button>
+                  </span>
+                ) : (
+                  <span className="proj-meta-item muted">
+                    {pick('Remote record only (no local checkout)', '仅远端登记（本机无有效检出）')}
+                  </span>
+                )}
+
+                {defaultBranch ? (
+                  <span className="proj-meta-item">
+                    {pick('Branch', '默认分支')}{' '}
+                    <code className="mono project-ws-branch">{defaultBranch}</code>
+                  </span>
+                ) : null}
+
+                <span className="proj-meta-item">
+                  {pick('Checkouts', '有效检出')}{' '}
+                  <strong className="mono">{activeCheckouts.length}</strong>
+                </span>
+
+                <span className="proj-meta-item">
+                  {pick('Observed', '同步')}{' '}
+                  <span className="mono">{formatTime(project.refsObservedAt)}</span>
+                </span>
+              </div>
+            </div>
+
+            <div className="proj-header-actions">
+              <ProjectRepoLink repoUrl={project.repoUrl} />
+              <LaunchButtons
+                mode="menu"
+                targets={launchTargets}
+                pluginTargets={pluginLaunchTargets}
+                projectKey={projectKey}
+                instruction={projectLaunchInstruction(
+                  {
+                    projectKey,
+                    label: projectLabel(project),
+                    cwd: launchCheckout?.path ?? null,
+                  },
+                  locale,
+                )}
+                cwd={launchCheckout?.path ?? null}
+                subjectLabel={projectLabel(project)}
+                onNotice={onNotice}
+              />
+            </div>
+          </div>
+        </div>
+
         <nav
-          className="project-section-nav"
-          aria-label={pick('Quick section jump', '项目详情快速定位')}
+          className="proj-ws-tabs"
+          role="tablist"
+          aria-label={pick('Project workspace tabs', '项目工作区切换')}
         >
-          <span>{pick('Jump to', '快速定位')}</span>
-          <button type="button" onClick={() => scrollTo('project-overview')}>
-            {pick('Overview', '项目概况')}
-          </button>
-          <button type="button" onClick={() => scrollTo('project-items')}>
-            {pick('Items', '关联事项')} ({project.itemOpen})
-          </button>
-          <button type="button" onClick={() => scrollTo('project-knowledge')}>
-            {pick('Knowledge', '项目知识')}
-            {totalDocsCount ? ` (${totalDocsCount})` : ''}
-          </button>
-          <button type="button" onClick={() => scrollTo('project-relations')}>
-            {pick('Relations', '项目关系')}
-          </button>
           <button
             type="button"
-            onClick={() => {
-              setGitInitialized(true);
-              setGitOpen(true);
-              scrollTo('project-git');
-            }}
+            role="tab"
+            aria-selected={tab === 'work'}
+            className={`proj-ws-tab${tab === 'work' ? ' is-active' : ''}`}
+            onClick={() => switchTab('work')}
           >
-            {pick('Git History', 'Git 历史')}
+            <span>{pick('Work', '事项推进')}</span>
+            <span className="proj-tab-count mono">{project.itemOpen}</span>
+            {blockedCount > 0 ? (
+              <span
+                className="proj-tab-danger mono"
+                title={pick('Filter blocked items', '聚焦阻塞事项')}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (tab !== 'work') switchTab('work');
+                  setItemScopeRequest((prev) => ({ scope: 'blocked', seq: (prev?.seq ?? 0) + 1 }));
+                }}
+              >
+                {blockedCount} {t('status.blocked')}
+              </span>
+            ) : null}
           </button>
+
           <button
             type="button"
-            onClick={() => {
-              const checkouts = document.getElementById(
-                'project-checkouts',
-              ) as HTMLDetailsElement | null;
-              if (checkouts) checkouts.open = true;
-              scrollTo('project-checkouts');
-            }}
+            role="tab"
+            aria-selected={tab === 'knowledge'}
+            className={`proj-ws-tab${tab === 'knowledge' ? ' is-active' : ''}`}
+            onClick={() => switchTab('knowledge')}
           >
-            {pick('Checkouts', '本地检出')} ({activeCheckouts.length})
+            <span>{pick('Knowledge & Rules', '知识与规则')}</span>
+            <span className="proj-tab-count mono">{totalDocsCount}</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'code'}
+            className={`proj-ws-tab${tab === 'code' ? ' is-active' : ''}`}
+            onClick={() => switchTab('code')}
+          >
+            <span>{pick('Code & Env', '代码与环境')}</span>
+            <span className="proj-tab-count mono">
+              {activeBranches.length} {pick('branches', '分支')}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'relations'}
+            className={`proj-ws-tab${tab === 'relations' ? ' is-active' : ''}`}
+            onClick={() => switchTab('relations')}
+          >
+            <span>{pick('Relations & Profile', '关系与档案')}</span>
+            <span className="proj-tab-count mono">{groupedRelations.length}</span>
           </button>
         </nav>
-      </div>
+      </header>
 
-      <header className="project-hero-card">
-        <div className="project-hero-top">
-          <PlanetAnchor id={projectNodeId(projectKey)} size={48} />
-          <div className="project-hero-identity">
-            <div className="project-hero-eyebrow-row">
-              <span className="eyebrow">PROJECT / {project.repo.toUpperCase()}</span>
-              {project.pinned ? (
-                <span className="relationship-pill">{pick('Pinned', '置顶')}</span>
-              ) : null}
-              {project.archived ? (
-                <span className="relationship-pill">{pick('Archived', '已归档')}</span>
-              ) : null}
-              {labels.map((label) => (
-                <span className="relationship-pill" key={label}>
-                  {label}
-                </span>
-              ))}
-            </div>
-            <h1>{projectLabel(project)}</h1>
-            <code className="project-full-key mono">{project.projectKey}</code>
-          </div>
-          <div className="project-detail-actions">
-            <ProjectRepoLink repoUrl={project.repoUrl} />
-            <LaunchButtons
-              targets={launchTargets}
-              pluginTargets={pluginLaunchTargets}
-              projectKey={projectKey}
-              instruction={projectLaunchInstruction(
-                {
-                  projectKey,
-                  label: projectLabel(project),
-                  cwd: launchCheckout?.path ?? null,
-                },
-                locale,
-              )}
-              cwd={launchCheckout?.path ?? null}
-              subjectLabel={projectLabel(project)}
+      {tab === 'work' ? (
+        <div className="project-cockpit-grid">
+          <div className="project-main-col">
+            <ProjectOverviewCard overview={project.overview} fallbackText={fallbackOverview} />
+            <ProjectItems
+              items={project.items}
+              onOpen={onOpen}
+              itemBranches={project.itemBranches}
+              trackerBaseUrl={project.trackerBaseUrl}
+              repoUrl={project.repoUrl}
+              scopeRequest={itemScopeRequest}
               onNotice={onNotice}
             />
           </div>
-        </div>
 
-        <div className="project-workspace-strip">
-          {primaryCheckout ? (
-            <div className="project-ws-item project-ws-path">
-              <span className="project-ws-label">{pick('Local Path', '本地目录')}</span>
-              <code className="mono" title={primaryCheckout.path}>
-                {primaryCheckout.path}
-              </code>
-              <button
-                type="button"
-                className="hub-chip-btn"
-                onClick={() =>
-                  void copyText(
-                    'proj-path',
-                    primaryCheckout.path,
-                    pick('local path', '本地路径'),
-                  )
-                }
-              >
-                {copiedToken === 'proj-path' ? t('common.copied') : t('common.copy')}
-              </button>
-            </div>
-          ) : (
-            <div className="project-ws-item">
-              <span className="project-ws-label">{pick('Local Path', '本地目录')}</span>
-              <span className="muted">
-                {pick('Remote record only (no local checkout)', '仅远端登记（本机无有效检出）')}
-              </span>
-            </div>
-          )}
-
-          {defaultBranch ? (
-            <div className="project-ws-item">
-              <span className="project-ws-label">{pick('Default Branch', '默认分支')}</span>
-              <code className="mono project-ws-branch">{defaultBranch}</code>
-            </div>
-          ) : null}
-
-          <div className="project-ws-item">
-            <span className="project-ws-label">{pick('Observed', '远端观测')}</span>
-            <span className="mono project-ws-time">{formatTime(project.refsObservedAt)}</span>
-          </div>
-        </div>
-
-        <div
-          className="project-pulse-strip"
-          aria-label={pick('Project progress summary', '项目进度总览')}
-        >
-          <div className="project-pulse-stats">
-            <button
-              type="button"
-              className={`project-stat-chip${stageFilter === null ? ' is-neutral' : ''}`}
-              onClick={() => {
-                setStageFilter(null);
-                scrollTo('project-items');
-              }}
-            >
-              <span>{pick('Open Items', '在办事项')}</span>
-              <strong className="mono">{project.itemOpen}</strong>
-              <small>
-                {openReqs.length} {kindLabel('requirement')} · {openBugs.length} Bug
-              </small>
-            </button>
-
-            <button
-              type="button"
-              className={`project-stat-chip${blockedItems.length > 0 ? ' is-danger' : ''}${stageFilter === 'blocked' ? ' is-active' : ''}`}
-              disabled={blockedItems.length === 0}
-              onClick={() => toggleStageFilter('blocked')}
-            >
-              <span>{t('status.blocked')}</span>
-              <strong className="mono">{blockedItems.length}</strong>
-              <small>
-                {blockedItems.length > 0
-                  ? pick('Click to focus', '点击聚焦解阻')
-                  : pick('Clear', '推进顺畅')}
-              </small>
-            </button>
-
-            <button
-              type="button"
-              className={`project-stat-chip${stageFilter === 'released' ? ' is-active' : ''}`}
-              disabled={releasedCount === 0}
-              onClick={() => toggleStageFilter('released')}
-            >
-              <span>{t('status.released')}</span>
-              <strong className="mono">{releasedCount}</strong>
-              <small>{pick('Delivered', '累计交付')}</small>
-            </button>
-
-            <button
-              type="button"
-              className="project-stat-chip"
-              onClick={() => scrollTo('project-relations')}
-            >
-              <span>{pick('Related Repos', '关联项目')}</span>
-              <strong className="mono">{project.relations.length}</strong>
-              <small>
-                {activeBranches.length} {pick('active branch(es)', '活跃分支')}
-              </small>
-            </button>
-          </div>
-
-          {project.items.length > 0 ? (
-            <div className="project-stage-track">
-              <div className="project-stage-bar" role="img">
-                {FILTER_STATUSES.map((st) => {
-                  const count = stageCounts[st];
-                  if (count === 0) return null;
-                  return (
-                    <span
-                      key={st}
-                      className={`project-stage-seg project-stage-seg-${st}`}
-                      style={{ width: `${(count / project.items.length) * 100}%` }}
-                      title={`${statusLabel(st)}: ${count}`}
-                    />
-                  );
-                })}
-              </div>
-              <div className="project-stage-pills">
-                {FILTER_STATUSES.map((st) => {
-                  const count = stageCounts[st];
-                  const active = stageFilter === st;
-                  return (
-                    <button
-                      key={st}
-                      type="button"
-                      disabled={count === 0}
-                      className={`project-stage-pill project-stage-pill-${st}${active ? ' is-active' : ''}`}
-                      onClick={() => toggleStageFilter(st)}
-                    >
-                      <i
-                        className={`project-stage-dot project-stage-dot-${st}`}
-                        aria-hidden="true"
-                      />
-                      <span>{statusLabel(st)}</span>
-                      <strong className="mono">{count}</strong>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ) : null}
-        </div>
-      </header>
-
-      <div className="project-cockpit-grid">
-        <div className="project-main-col">
-          <ProjectOverviewCard overview={project.overview} fallbackText={fallbackOverview} />
-
-          <ProjectItems
-            items={project.items}
-            onOpen={onOpen}
-            itemBranches={project.itemBranches}
-            trackerBaseUrl={project.trackerBaseUrl}
-            repoUrl={project.repoUrl}
-            stageFilter={stageFilter}
-            onClearStageFilter={() => setStageFilter(null)}
-            onNotice={onNotice}
-          />
-
-          <div id="project-knowledge">
-            <ProjectKnowledge projectKey={projectKey} focusSourceId={docId ?? null} />
-          </div>
-
-          <div className="project-tech-disclosures">
-            <details
-              className="project-git-detail"
-              id="project-git"
-              open={gitOpen}
-              onToggle={(event) => {
-                const open = event.currentTarget.open;
-                setGitOpen(open);
-                if (open) setGitInitialized(true);
-              }}
-            >
-              <summary>{pick('Git History & Commits', 'Git 历史与提交记录')}</summary>
-              {gitInitialized ? <GitBrowser projectKey={projectKey} /> : null}
-            </details>
-
-            <details className="checkouts" id="project-checkouts">
-              <summary>
-                {pick(
-                  `Local Checkouts · ${activeCheckouts.length} active`,
-                  `本地检出与来源信息 · ${activeCheckouts.length} 个有效`,
-                )}
-                {inactiveCheckouts.length > 0
-                  ? pick(
-                      ` (+${inactiveCheckouts.length} stale)`,
-                      `（另有 ${inactiveCheckouts.length} 个已失效）`,
-                    )
-                  : ''}
-              </summary>
-              <p className="muted">
-                {pick('Observed ', '远端引用观测于 ')}
-                {formatTime(project.refsObservedAt)} · {pick('Last fetch ', '最近拉取 ')}
-                {project.lastFetchAt
-                  ? formatTime(project.lastFetchAt)
-                  : pick('unknown', '未知')}
-              </p>
-              {activeCheckouts.length > 0 ? (
-                <ul className="checkout-list">
-                  {activeCheckouts.map((c) => (
-                    <li key={c.id} className={c.kind === 'clone' ? 'is-primary-clone' : ''}>
-                      <code>{c.path}</code>
-                      <span className="muted">
-                        {c.kind === 'clone' ? pick('Primary clone', '主仓库') : c.kind} ·{' '}
-                        {c.defaultBranch || pick('unknown', '未知')}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="muted">
-                  {pick('No active checkout on this machine.', '当前机器上没有处于有效状态的检出目录。')}
-                </p>
-              )}
-              {inactiveCheckouts.length > 0 ? (
-                <details className="checkout-stale-group">
-                  <summary>
-                    {pick(
-                      `Stale checkouts (${inactiveCheckouts.length})`,
-                      `历史已失效检出（${inactiveCheckouts.length}）`,
-                    )}
-                  </summary>
-                  <ul className="checkout-list">
-                    {inactiveCheckouts.map((c) => (
-                      <li key={c.id}>
-                        <code>{c.path}</code>
-                        <span className="muted">
-                          {c.kind} · {c.state} · {c.defaultBranch || pick('unknown', '未知')}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                </details>
-              ) : null}
-            </details>
-
-            <div id="project-relations">
-              <ProjectRelations project={project} />
-            </div>
-          </div>
-        </div>
-
-        <aside className="project-rail-col" aria-label={pick('Project Quick Hub', '项目关键入口')}>
-          {blockedItems.length > 0 ? (
-            <section
-              className="hub-card hub-card-danger"
-              aria-label={pick('Blocked Items', '阻塞事项提醒')}
-            >
+          <aside
+            className="project-rail-col"
+            aria-label={pick('Project Quick Context', '项目上下文快捷入口')}
+          >
+            <section className="hub-card" aria-label={pick('Key Entry Docs', '核心入口文档')}>
               <header className="hub-card-head">
                 <div className="hub-card-title-group">
-                  <span className="hub-dot hub-dot-danger" aria-hidden="true" />
-                  <h2>{pick('Needs Unblocking', '需要解阻')}</h2>
-                  <span className="hub-count mono">{blockedItems.length}</span>
+                  <span className="hub-dot hub-dot-ok" aria-hidden="true" />
+                  <h2>{pick('Key Docs', '核心入口文档')}</h2>
                 </div>
-              </header>
-              <ul className="hub-related-list">
-                {blockedItems.slice(0, 5).map((item) => (
-                  <li key={item.id}>
-                    <button
-                      type="button"
-                      className="hub-related-btn is-blocking"
-                      onClick={() => onOpen(item.id)}
-                    >
-                      <div className="hub-related-top">
-                        <code className="mono">{item.id}</code>
-                        <span className="hub-mini-pill hub-pill-danger">
-                          {statusLabel(item.status)}
-                        </span>
-                        <Icon name="arrow" size={13} />
-                      </div>
-                      <span className="hub-related-title">{item.title}</span>
-                      {item.blockedReason ? (
-                        <span className="hub-blocked-note">{item.blockedReason}</span>
-                      ) : null}
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          ) : null}
-
-          {/* Trusted Verification Commands Card */}
-          <section
-            className="hub-card"
-            aria-label={pick('Trusted Verification Commands', '可信验证命令')}
-          >
-            <header className="hub-card-head">
-              <div className="hub-card-title-group">
-                <span className="hub-dot hub-dot-ok" aria-hidden="true" />
-                <h2>{pick('Trusted Commands', '可信验证命令')}</h2>
-                {trustedCommands.length > 0 ? (
-                  <span className="hub-count mono">{trustedCommands.length}</span>
-                ) : null}
-              </div>
-              {primaryCheckout ? (
                 <button
                   type="button"
-                  className="hub-chip-btn"
-                  disabled={probingCommands}
-                  onClick={() => void handleProbeAndAdoptCommands()}
+                  className="proj-rail-link"
+                  onClick={() => {
+                    setKbModeRequest((prev) => ({ mode: 'docs', seq: (prev?.seq ?? 0) + 1 }));
+                    switchTab('knowledge');
+                  }}
                 >
-                  {probingCommands
-                    ? pick('Probing…', '探测中…')
-                    : pick('Auto-detect', '自动探测')}
+                  {pick(`All ${totalDocsCount} →`, `全部 ${totalDocsCount} →`)}
                 </button>
-              ) : null}
-            </header>
-            {trustedCommands.length === 0 ? (
-              <p className="hub-empty">
-                {pick(
-                  'No trusted test/typecheck commands configured yet. Click Auto-detect or run `navmark project commands probe` to enable host-attested verification.',
-                  '尚未配置可信测试/类型检查命令。点击「自动探测」或运行 `navmark project commands probe` 即可启用宿主执行证明。',
-                )}
-              </p>
-            ) : (
-              <ul className="hub-branch-list">
-                {trustedCommands.map((spec, idx) => (
-                  <li key={`${spec.kind}-${idx}`} className="hub-branch-row">
-                    <div className="hub-branch-top">
-                      <span className="hub-mini-pill">{spec.kind}</span>
-                      <code className="mono hub-branch-name">
-                        {[spec.executable, ...spec.args].join(' ')}
-                      </code>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
+              </header>
+              {keyDocs.length === 0 ? (
+                <p className="hub-empty">
+                  {pick('No indexed core docs yet', '暂无已入库核心文档')}
+                </p>
+              ) : (
+                <ul className="proj-rail-list">
+                  {keyDocs.map((doc) => {
+                    const title = doc.headings[0] || doc.path.split('/').at(-1) || doc.path;
+                    return (
+                      <li key={doc.sourceId}>
+                        <button
+                          type="button"
+                          className="proj-rail-row-btn"
+                          title={doc.path}
+                          onClick={() =>
+                            setDocTarget({
+                              sourceId: doc.sourceId,
+                              title,
+                              path: doc.path,
+                              projectKey,
+                            })
+                          }
+                        >
+                          <span className="proj-rail-row-main">
+                            <span className="proj-rail-row-name">{title}</span>
+                            <code className="mono proj-rail-row-sub">{doc.path}</code>
+                          </span>
+                          <span className="proj-rail-action-text">{pick('Read', '阅读')}</span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
 
-          <section className="hub-card" aria-label={pick('Active Branches', '活跃分支')}>
-            <header className="hub-card-head">
-              <div className="hub-card-title-group">
-                <span className="hub-dot hub-dot-purple" aria-hidden="true" />
-                <h2>{pick('Active Branches', '活跃分支')}</h2>
-                {activeBranches.length > 0 ? (
-                  <span className="hub-count mono">
-                    {project.totalBranchCount && project.totalBranchCount > activeBranches.length
-                      ? `${activeBranches.length}/${project.totalBranchCount}`
-                      : activeBranches.length}
-                  </span>
-                ) : null}
-              </div>
-              <button
-                type="button"
-                className="hub-chip-btn"
-                onClick={() => {
-                  setGitInitialized(true);
-                  setGitOpen(true);
-                  scrollTo('project-git');
-                }}
-              >
-                Git ↓
-              </button>
-            </header>
-            {activeBranches.length === 0 ? (
-              <p className="hub-empty">
-                {pick('No active branch observations yet', '暂未采集到活跃分支记录')}
-              </p>
-            ) : (
-              <ul className="hub-branch-list">
-                {activeBranches.slice(0, 8).map((br) => {
-                  const copyKey = `pbr-${br.branchName}`;
-                  const copied = copiedToken === copyKey;
-                  return (
-                    <li key={br.branchName} className="hub-branch-row">
-                      <div className="hub-branch-top">
-                        <code className="mono hub-branch-name" title={br.branchName}>
-                          {br.branchName}
-                        </code>
+            <section className="hub-card" aria-label={pick('Recent Active Branches', '最近活跃分支')}>
+              <header className="hub-card-head">
+                <div className="hub-card-title-group">
+                  <span className="hub-dot hub-dot-purple" aria-hidden="true" />
+                  <h2>{pick('Active Branches', '最近活跃分支')}</h2>
+                </div>
+                <button
+                  type="button"
+                  className="proj-rail-link"
+                  onClick={() => switchTab('code')}
+                >
+                  {pick(`All ${activeBranches.length} →`, `全部 ${activeBranches.length} →`)}
+                </button>
+              </header>
+              {activeBranches.length === 0 ? (
+                <p className="hub-empty">
+                  {pick('No active branches observed', '暂未采集到活跃分支')}
+                </p>
+              ) : (
+                <ul className="proj-rail-list">
+                  {activeBranches.slice(0, 4).map((br) => {
+                    const copyKey = `rail-br-${br.branchName}`;
+                    const copied = copiedToken === copyKey;
+                    return (
+                      <li key={br.branchName} className="proj-rail-row">
+                        <div className="proj-rail-row-main">
+                          <code className="mono proj-rail-row-name" title={br.branchName}>
+                            {br.branchName}
+                          </code>
+                          <span className="proj-rail-row-sub">
+                            {br.itemIds.length > 0
+                              ? br.itemIds.join(' · ')
+                              : br.isDefault
+                                ? pick('Default branch', '默认分支')
+                                : pick('No linked items', '无关联单号')}
+                          </span>
+                        </div>
                         <button
                           type="button"
                           className="hub-chip-btn"
                           onClick={() =>
-                            void copyText(
-                              copyKey,
-                              br.branchName,
-                              pick('branch name', '分支名'),
-                            )
+                            void copyText(copyKey, br.branchName, pick('branch name', '分支名'))
                           }
                         >
                           {copied ? t('common.copied') : t('common.copy')}
                         </button>
-                      </div>
-                      <div className="hub-branch-meta">
-                        {br.isDefault ? (
-                          <span className="hub-mini-pill hub-pill-accent">
-                            {pick('default', '默认')}
-                          </span>
-                        ) : null}
-                        {br.itemIds.map((id) => (
-                          <button
-                            key={id}
-                            type="button"
-                            className="hub-inline-link mono"
-                            onClick={() => onOpen(id)}
-                          >
-                            {id}
-                          </button>
-                        ))}
-                        {br.branchUrl ? (
-                          <a
-                            className="hub-chip-link"
-                            href={br.branchUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          >
-                            {pick('Branch ↗', '分支 ↗')}
-                          </a>
-                        ) : null}
-                        {br.compareUrl ? (
-                          <a
-                            className="hub-chip-link hub-chip-diff"
-                            href={br.compareUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          >
-                            Diff ↗
-                          </a>
-                        ) : null}
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </section>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
 
-          <section className="hub-card" aria-label={pick('Related Projects', '关联项目')}>
-            <header className="hub-card-head">
-              <div className="hub-card-title-group">
-                <span className="hub-dot hub-dot-accent" aria-hidden="true" />
-                <h2>{pick('Related Projects', '关联项目')}</h2>
-                {project.relations.length > 0 ? (
-                  <span className="hub-count mono">{project.relations.length}</span>
-                ) : null}
-              </div>
-            </header>
-            {project.relations.length === 0 ? (
-              <p className="hub-empty">
-                {pick('No upstream/downstream relations registered', '暂未登记上下游关联项目')}
-              </p>
-            ) : (
-              <ul className="hub-project-list">
-                {project.relations.map((rel) => {
-                  const isSource = rel.sourceProjectKey === project.projectKey;
-                  const peerKey = isSource ? rel.targetProjectKey : rel.sourceProjectKey;
-                  const peerName = projectNameMap.get(peerKey) || shortProjectKey(peerKey);
-                  const dirBadge =
-                    rel.kind === 'implementation'
-                      ? pick('Shared domain ↔', '同业务 ↔')
-                      : isSource
-                        ? pick('Depends on →', '依赖 →')
-                        : pick('← Used by', '← 被依赖');
-                  return (
-                    <li key={rel.id} className="hub-project-row">
+            <section className="hub-card" aria-label={pick('Related Repositories', '上下游仓库')}>
+              <header className="hub-card-head">
+                <div className="hub-card-title-group">
+                  <span className="hub-dot hub-dot-accent" aria-hidden="true" />
+                  <h2>{pick('Related Repos', '上下游仓库')}</h2>
+                  {groupedRelations.length > 0 ? (
+                    <span className="hub-count mono">{groupedRelations.length}</span>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  className="proj-rail-link"
+                  onClick={() => switchTab('relations')}
+                >
+                  {pick('Topology →', '拓扑详情 →')}
+                </button>
+              </header>
+              {groupedRelations.length === 0 ? (
+                <p className="hub-empty">
+                  {pick('No upstream/downstream relations registered', '暂未登记上下游关联仓库')}
+                </p>
+              ) : (
+                <ul className="proj-rail-list">
+                  {groupedRelations.slice(0, 5).map((rel) => (
+                    <li key={`${rel.direction}-${rel.peerKey}`}>
                       <button
                         type="button"
-                        className="hub-project-btn"
-                        title={peerKey}
-                        onClick={() => onNavigate(`/projects/${encodeURIComponent(peerKey)}`)}
+                        className="proj-rail-row-btn"
+                        title={rel.peerKey}
+                        onClick={() => onNavigate(`/projects/${encodeURIComponent(rel.peerKey)}`)}
                       >
-                        <span className="hub-project-name">{peerName}</span>
-                        <span className="hub-project-sub">
-                          <span className="hub-mini-pill">{dirBadge}</span>
-                          <span>{rel.label}</span>
+                        <span
+                          className={`proj-dir-badge ${
+                            rel.direction === 'depended_by'
+                              ? 'is-in'
+                              : rel.direction === 'depends_on'
+                                ? 'is-out'
+                                : 'is-shared'
+                          }`}
+                        >
+                          {rel.direction === 'depended_by'
+                            ? pick('← Used by', '← 被依赖')
+                            : rel.direction === 'depends_on'
+                              ? pick('Depends →', '依赖 →')
+                              : pick('Shared ↔', '同业务 ↔')}
+                        </span>
+                        <span className="proj-rail-row-main">
+                          <span className="proj-rail-row-name">{rel.peerName}</span>
+                          {rel.labels.length > 0 ? (
+                            <span className="proj-rail-row-sub">{rel.labels.join(' · ')}</span>
+                          ) : null}
                         </span>
                       </button>
                     </li>
-                  );
-                })}
-              </ul>
-            )}
-          </section>
+                  ))}
+                </ul>
+              )}
+            </section>
 
-          <section className="hub-card" aria-label={pick('Key Docs & Topics', '核心文档与功能主题')}>
-            <header className="hub-card-head">
-              <div className="hub-card-title-group">
-                <span className="hub-dot hub-dot-ok" aria-hidden="true" />
-                <h2>{pick('Key Docs', '核心文档')}</h2>
-                {totalDocsCount > 0 ? <span className="hub-count mono">{totalDocsCount}</span> : null}
-              </div>
-              <button
-                type="button"
-                className="hub-chip-btn"
-                onClick={() => scrollTo('project-knowledge')}
-              >
-                {pick('All ↓', '全部文档 ↓')}
-              </button>
-            </header>
-            {topics.length > 0 ? (
-              <button
-                type="button"
-                className="project-topic-banner"
-                onClick={() => scrollTo('project-knowledge')}
-              >
-                <span>{t('knowledge.topics')}</span>
-                <strong className="mono">
-                  {compiledTopicsCount}/{topics.length} ↓
-                </strong>
-              </button>
-            ) : null}
-            {keyDocs.length === 0 ? (
-              <p className="hub-empty">
-                {pick('No indexed core docs yet', '暂无已入库核心文档')}
-              </p>
-            ) : (
-              <ul className="hub-doc-list">
-                {keyDocs.map((doc) => (
-                  <li key={doc.sourceId} className="hub-doc-row">
-                    <div className="hub-doc-main">
-                      <button
-                        type="button"
-                        className="hub-doc-title-btn"
-                        title={doc.path}
-                        onClick={() =>
-                          setDocTarget({
-                            sourceId: doc.sourceId,
-                            title: doc.headings[0] || doc.path.split('/').at(-1) || doc.path,
-                            path: doc.path,
-                            projectKey,
-                          })
-                        }
-                      >
-                        {doc.headings[0] || doc.path.split('/').at(-1) || doc.path}
-                      </button>
-                      <code className="mono hub-doc-path" title={doc.path}>
-                        {doc.path}
-                      </code>
-                    </div>
-                    <button
-                      type="button"
-                      className="hub-chip-btn hub-chip-primary"
-                      onClick={() =>
-                        setDocTarget({
-                          sourceId: doc.sourceId,
-                          title: doc.headings[0] || doc.path.split('/').at(-1) || doc.path,
-                          path: doc.path,
-                          projectKey,
-                        })
-                      }
-                    >
-                      {pick('Read', '阅读')}
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
-
-          {activeRules.length > 0 ? (
-            <section className="hub-card" aria-label={t('evolution.rules')}>
-              <header className="hub-card-head">
+            {activeRuleCount > 0 ? (
+              <section className="hub-card proj-rail-compact-card" aria-label={t('evolution.rules')}>
                 <div className="hub-card-title-group">
                   <span className="hub-dot hub-dot-orange" aria-hidden="true" />
                   <h2>{t('evolution.rules')}</h2>
@@ -911,27 +625,322 @@ export function ProjectPage({
                 </div>
                 <button
                   type="button"
-                  className="hub-chip-btn"
-                  onClick={() => onNavigate('/evolution?tab=rules')}
+                  className="proj-rail-link"
+                  onClick={() => {
+                    setKbModeRequest((prev) => ({ mode: 'rules', seq: (prev?.seq ?? 0) + 1 }));
+                    switchTab('knowledge');
+                  }}
                 >
-                  {pick('All ↗', '规则库 ↗')}
+                  {pick('View rules →', '查看规则 →')}
                 </button>
+              </section>
+            ) : null}
+          </aside>
+        </div>
+      ) : null}
+
+      {tab === 'knowledge' ? (
+        <ProjectKnowledge
+          projectKey={projectKey}
+          focusSourceId={docId ?? null}
+          activeRules={activeRules}
+          activeRuleCount={activeRuleCount}
+          modeRequest={kbModeRequest}
+          onNavigateRules={() => onNavigate('/evolution?tab=rules')}
+          onNotice={onNotice}
+        />
+      ) : null}
+
+      {tab === 'code' ? (
+        <div className="proj-code-view">
+          <div className="proj-code-top-grid">
+            <section className="proj-panel" aria-label={pick('Active Branches', '活跃分支')}>
+              <header className="proj-panel-head">
+                <div className="proj-panel-title">
+                  <span className="hub-dot hub-dot-purple" aria-hidden="true" />
+                  <h2>{pick('Active Branches', '活跃分支')}</h2>
+                  <span className="hub-count mono">
+                    {project.totalBranchCount && project.totalBranchCount > activeBranches.length
+                      ? `${activeBranches.length}/${project.totalBranchCount}`
+                      : activeBranches.length}
+                  </span>
+                </div>
+                {activeBranches.length > 0 ? (
+                  <div className="proj-code-filter-tools">
+                    <button
+                      type="button"
+                      className={`project-filter-pill${branchLinkedOnly ? ' is-active' : ''}`}
+                      aria-pressed={branchLinkedOnly}
+                      onClick={() => setBranchLinkedOnly((v) => !v)}
+                    >
+                      {pick('Linked only', '仅看关联事项')}
+                    </button>
+                    <input
+                      type="search"
+                      className="project-items-search proj-branch-search"
+                      value={branchQuery}
+                      onChange={(e) => setBranchQuery(e.target.value)}
+                      placeholder={pick('Filter branch…', '过滤分支…')}
+                      aria-label={pick('Filter active branches', '过滤活跃分支')}
+                    />
+                  </div>
+                ) : null}
               </header>
-              <ul className="hub-rule-list">
-                {activeRules.slice(0, 4).map((rule) => (
-                  <li key={rule.id} className="hub-rule-row">
-                    <div className="hub-rule-head">
-                      <code className="mono">RULE-{rule.id}</code>
-                      <span className="hub-mini-pill">{rule.dimension.toUpperCase()}</span>
-                    </div>
-                    <p className="hub-rule-title">{rule.title}</p>
-                  </li>
-                ))}
-              </ul>
+              <div className="proj-panel-body">
+                {filteredBranches.length === 0 ? (
+                  <p className="hub-empty">
+                    {activeBranches.length === 0
+                      ? pick('No active branch observations yet.', '暂未采集到活跃分支记录。')
+                      : pick('No branches match the current filter.', '当前过滤条件下无匹配分支。')}
+                  </p>
+                ) : (
+                  <ul className="proj-branch-list">
+                    {filteredBranches.map((br) => {
+                      const copyKey = `code-br-${br.branchName}`;
+                      const copied = copiedToken === copyKey;
+                      return (
+                        <li key={br.branchName} className="hub-branch-row">
+                          <div className="hub-branch-top">
+                            <code className="mono hub-branch-name" title={br.branchName}>
+                              {br.branchName}
+                            </code>
+                            <div className="hub-row-actions">
+                              <button
+                                type="button"
+                                className="hub-chip-btn"
+                                onClick={() =>
+                                  void copyText(
+                                    copyKey,
+                                    br.branchName,
+                                    pick('branch name', '分支名'),
+                                  )
+                                }
+                              >
+                                {copied ? t('common.copied') : t('common.copy')}
+                              </button>
+                              {br.branchUrl ? (
+                                <a
+                                  className="hub-chip-link"
+                                  href={br.branchUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >
+                                  {pick('Branch ↗', '分支 ↗')}
+                                </a>
+                              ) : null}
+                              {br.compareUrl ? (
+                                <a
+                                  className="hub-chip-link hub-chip-diff"
+                                  href={br.compareUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >
+                                  Diff ↗
+                                </a>
+                              ) : null}
+                            </div>
+                          </div>
+                          <div className="hub-branch-meta">
+                            {br.isDefault ? (
+                              <span className="hub-mini-pill hub-pill-accent">
+                                {pick('Default', '默认')}
+                              </span>
+                            ) : null}
+                            {br.headSha ? (
+                              <code className="mono proj-branch-sha">{br.headSha.slice(0, 8)}</code>
+                            ) : null}
+                            {br.itemIds.map((id) => (
+                              <button
+                                key={id}
+                                type="button"
+                                className="hub-inline-link mono"
+                                onClick={() => onOpen(id)}
+                              >
+                                {id}
+                              </button>
+                            ))}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
             </section>
-          ) : null}
-        </aside>
-      </div>
+
+            <div className="proj-code-side-stack">
+              <section
+                className="proj-panel"
+                aria-label={pick('Trusted Verification Commands', '可信验证命令')}
+              >
+                <header className="proj-panel-head">
+                  <div className="proj-panel-title">
+                    <span className="hub-dot hub-dot-ok" aria-hidden="true" />
+                    <h2>{pick('Trusted Commands', '可信验证命令')}</h2>
+                    {trustedCommands.length > 0 ? (
+                      <span className="hub-count mono">{trustedCommands.length}</span>
+                    ) : null}
+                  </div>
+                  {primaryCheckout ? (
+                    <button
+                      type="button"
+                      className="hub-chip-btn"
+                      disabled={probingCommands}
+                      onClick={() => void handleProbeAndAdoptCommands()}
+                    >
+                      {probingCommands
+                        ? pick('Probing…', '探测中…')
+                        : pick('Auto-detect', '自动探测')}
+                    </button>
+                  ) : null}
+                </header>
+                <div className="proj-panel-body">
+                  {trustedCommands.length === 0 ? (
+                    <p className="hub-empty">
+                      {pick(
+                        'No trusted test/typecheck commands configured yet. Click Auto-detect or run `navmark project commands probe` to enable host-attested verification.',
+                        '尚未配置可信测试/类型检查命令。点击「自动探测」或运行 `navmark project commands probe` 即可启用宿主执行证明。',
+                      )}
+                    </p>
+                  ) : (
+                    <ul className="proj-cmd-list">
+                      {trustedCommands.map((spec, idx) => {
+                        const cmdText = [spec.executable, ...spec.args].join(' ');
+                        const copyCmd = spec.cwdRel ? `cd ${spec.cwdRel} && ${cmdText}` : cmdText;
+                        const copyKey = `cmd-${idx}`;
+                        return (
+                          <li key={`${spec.kind}-${spec.cwdRel ?? ''}-${idx}`} className="proj-cmd-card">
+                            <div className="proj-cmd-top">
+                              <strong className="proj-cmd-label">
+                                {spec.label || cmdText}
+                              </strong>
+                              <div className="proj-cmd-badges">
+                                <span className="hub-mini-pill">{spec.kind}</span>
+                                {spec.cwdRel ? (
+                                  <code className="mono proj-cmd-cwd" title={spec.cwdRel}>
+                                    {spec.cwdRel}
+                                  </code>
+                                ) : null}
+                              </div>
+                            </div>
+                            <div className="proj-cmd-line">
+                              <code className="mono">$ {cmdText}</code>
+                              <button
+                                type="button"
+                                className="hub-chip-btn"
+                                onClick={() =>
+                                  void copyText(copyKey, copyCmd, pick('command', '验证命令'))
+                                }
+                              >
+                                {copiedToken === copyKey ? t('common.copied') : t('common.copy')}
+                              </button>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              </section>
+
+              <section className="proj-panel" aria-label={pick('Local Checkouts', '本地检出目录')}>
+                <header className="proj-panel-head">
+                  <div className="proj-panel-title">
+                    <span className="hub-dot hub-dot-accent" aria-hidden="true" />
+                    <h2>{pick('Local Checkouts', '本地检出目录')}</h2>
+                    <span className="hub-count mono">
+                      {pick(`${activeCheckouts.length} active`, `${activeCheckouts.length} 有效`)}
+                    </span>
+                  </div>
+                  {inactiveCheckouts.length > 0 ? (
+                    <button
+                      type="button"
+                      className="hub-chip-btn"
+                      aria-expanded={staleCheckoutsOpen}
+                      onClick={() => setStaleCheckoutsOpen((v) => !v)}
+                    >
+                      {staleCheckoutsOpen
+                        ? pick('Hide stale', '收起失效')
+                        : pick(`+${inactiveCheckouts.length} stale`, `+${inactiveCheckouts.length} 已失效`)}
+                    </button>
+                  ) : null}
+                </header>
+                <div className="proj-panel-body">
+                  {activeCheckouts.length === 0 ? (
+                    <p className="hub-empty">
+                      {pick('No active checkout on this machine.', '当前机器上没有有效检出目录。')}
+                    </p>
+                  ) : (
+                    <ul className="proj-checkout-list">
+                      {activeCheckouts.map((c) => {
+                        const copyKey = `ck-${c.id}`;
+                        return (
+                          <li
+                            key={c.id}
+                            className={`proj-rail-row${c.kind === 'clone' ? ' is-primary-clone' : ''}`}
+                          >
+                            <div className="proj-rail-row-main">
+                              <code className="mono proj-rail-row-name" title={c.path}>
+                                {c.path}
+                              </code>
+                              <span className="proj-rail-row-sub">
+                                {c.kind === 'clone' ? pick('Primary clone', '主仓库') : c.kind} ·{' '}
+                                {c.defaultBranch || pick('unknown', '未知')}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="hub-chip-btn"
+                              onClick={() =>
+                                void copyText(copyKey, c.path, pick('checkout path', '检出路径'))
+                              }
+                            >
+                              {copiedToken === copyKey ? t('common.copied') : t('common.copy')}
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+
+                  {staleCheckoutsOpen && inactiveCheckouts.length > 0 ? (
+                    <div className="proj-stale-checkouts">
+                      <div className="proj-stale-label">
+                        {pick(
+                          `Stale checkouts (${inactiveCheckouts.length})`,
+                          `历史已失效检出（${inactiveCheckouts.length}）`,
+                        )}
+                      </div>
+                      <ul className="proj-checkout-list">
+                        {inactiveCheckouts.map((c) => (
+                          <li key={c.id} className="proj-rail-row is-stale">
+                            <div className="proj-rail-row-main">
+                              <code className="mono proj-rail-row-sub" title={c.path}>
+                                {c.path}
+                              </code>
+                            </div>
+                            <span className="hub-mini-pill">{c.state}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+                </div>
+              </section>
+            </div>
+          </div>
+
+          <section className="proj-panel" id="project-git" aria-label={pick('Git History', 'Git 提交历史')}>
+            <div className="proj-panel-body proj-git-body">
+              <GitBrowser projectKey={projectKey} />
+            </div>
+          </section>
+        </div>
+      ) : null}
+
+      {tab === 'relations' ? (
+        <ProjectRelations project={project} defaultBranch={defaultBranch} />
+      ) : null}
 
       <DocReaderModal
         target={docTarget}

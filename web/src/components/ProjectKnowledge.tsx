@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   describeError,
   getProjectKnowledge,
@@ -7,24 +7,42 @@ import {
   readKnowledge,
   searchKnowledge,
   sendTopicFeedback,
+  type KnowledgeCategory,
+  type KnowledgeChunk,
   type KnowledgeSearchResult,
   type KnowledgeSourceSummary,
+  type ProjectRuleBrief,
   type TopicEvidence,
+  type TopicSearchHit,
   type TopicView,
 } from '../api';
+import { writeBrowserClipboard } from '../clipboard';
 import { useI18n } from '../i18n';
+
+export type KnowledgeViewMode = 'docs' | 'topics' | 'rules' | 'noise';
 
 export interface ProjectKnowledgeProps {
   projectKey: string;
   focusSourceId?: number | null;
+  activeRules?: ProjectRuleBrief[];
+  activeRuleCount?: number;
+  modeRequest?: { mode: KnowledgeViewMode; seq: number } | null;
+  onNavigateRules?: () => void;
+  onNotice?: (message: string) => void;
 }
 
-const NOISE_CATEGORIES = new Set(['agent', 'vendor']);
-const TOPIC_PAGE_SIZE = 8;
-const DOC_PAGE_SIZE = 5;
+const NOISE_CATEGORIES = new Set<KnowledgeCategory>(['agent', 'vendor']);
+const CORE_CATEGORIES: KnowledgeCategory[] = ['rule', 'feature', 'design', 'other'];
+const INDEX_PAGE_SIZE = 40;
 
-interface ReaderState {
-  anchor: string;
+type Selection =
+  | { kind: 'doc'; sourceId: number; path: string; title: string; category?: KnowledgeCategory; chunkCount?: number; returnToTopicId?: number }
+  | { kind: 'topic'; topicId: number }
+  | { kind: 'rule'; ruleId: number }
+  | { kind: 'search_doc'; hit: KnowledgeChunk }
+  | { kind: 'search_topic'; hit: TopicSearchHit };
+
+interface DocContentState {
   sourceId: number;
   path: string;
   text: string;
@@ -44,6 +62,18 @@ function renderInline(text: string, keyPrefix: string) {
         <span key={`${keyPrefix}-${index}`}>{part}</span>
       ),
     );
+}
+
+function stripCapabilityPrefix(title: string): { isCapability: boolean; cleanTitle: string } {
+  const match = title.match(/^Capability:\s*(.+)$/i);
+  if (match?.[1]) {
+    return { isCapability: true, cleanTitle: match[1].trim() };
+  }
+  return { isCapability: false, cleanTitle: title };
+}
+
+function docDisplayTitle(doc: KnowledgeSourceSummary): string {
+  return doc.headings[0] || doc.path.split('/').at(-1) || doc.path;
 }
 
 function TopicSummary({ text }: { text: string }) {
@@ -77,103 +107,65 @@ function TopicSummary({ text }: { text: string }) {
   );
 }
 
-export function ProjectKnowledge({ projectKey, focusSourceId = null }: ProjectKnowledgeProps) {
+/**
+ * Full-width Master-Detail Knowledge & Rules workspace:
+ * - Single unified search box + segmented mode switch (Docs / Topics / Rules / Agent & Vendor).
+ * - Left pane renders compact index with category filter pills and pagination.
+ * - Right pane renders live document reader, topic outline + evidence, or full rule action.
+ */
+export function ProjectKnowledge({
+  projectKey,
+  focusSourceId = null,
+  activeRules = [],
+  activeRuleCount,
+  modeRequest = null,
+  onNavigateRules,
+  onNotice,
+}: ProjectKnowledgeProps) {
   const { t, pick } = useI18n();
+  const [mode, setMode] = useState<KnowledgeViewMode>('docs');
+  const [docCategory, setDocCategory] = useState<'all' | KnowledgeCategory>('all');
+  const [query, setQuery] = useState('');
   const [docs, setDocs] = useState<KnowledgeSourceSummary[] | null>(null);
   const [docsError, setDocsError] = useState<string | null>(null);
-  const [query, setQuery] = useState('');
-  const [result, setResult] = useState<KnowledgeSearchResult | null>(null);
-  const [searching, setSearching] = useState(false);
-  const [searchError, setSearchError] = useState<string | null>(null);
-  const [reader, setReader] = useState<ReaderState | null>(null);
-  const [showNoise, setShowNoise] = useState(false);
   const [topics, setTopics] = useState<TopicView[] | null>(null);
   const [topicsError, setTopicsError] = useState<string | null>(null);
-  const [topicFilter, setTopicFilter] = useState('');
-  const [topicLimit, setTopicLimit] = useState(TOPIC_PAGE_SIZE);
-  const [docLimits, setDocLimits] = useState<Record<string, number>>({});
-  const [openTopicId, setOpenTopicId] = useState<number | null>(null);
-  const [topicDetail, setTopicDetail] = useState<
-    (TopicView & { evidence: TopicEvidence[] }) | null
-  >(null);
+  const [indexLimit, setIndexLimit] = useState(INDEX_PAGE_SIZE);
+
+  // Unified search state (FTS for docs/topics)
+  const [searchResult, setSearchResult] = useState<KnowledgeSearchResult | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+
+  // Right-pane selection & reader states
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const [docContent, setDocContent] = useState<DocContentState | null>(null);
+  const [topicDetail, setTopicDetail] = useState<(TopicView & { evidence: TopicEvidence[] }) | null>(
+    null,
+  );
   const [topicLoading, setTopicLoading] = useState(false);
   const [feedback, setFeedback] = useState<Record<number, 'up' | 'down' | 'failed'>>({});
 
-  const categoryLabels: Record<string, string> = {
-    rule: pick('Project Rules', '项目规则'),
-    feature: pick('Feature & Specs', '功能文档'),
-    design: pick('Architecture & ADR', '设计与架构'),
-    other: pick('Other Docs', '其他文档'),
+  const docReqRef = useRef(0);
+  const topicReqRef = useRef(0);
+  const focusedRef = useRef<number | null>(null);
+
+  const categoryLabels: Record<KnowledgeCategory, string> = {
+    rule: pick('Rules', '项目规则'),
+    feature: pick('Features', '功能文档'),
+    design: pick('Design', '设计与架构'),
+    other: pick('Other', '其他文档'),
     agent: pick('Agent Config', 'Agent 配置'),
-    vendor: pick('Vendor Docs', '依赖源码文档'),
+    vendor: pick('Vendor Docs', '依赖文档'),
   };
 
-  const rateTopic = async (topicId: number, helpful: boolean) => {
-    try {
-      await sendTopicFeedback(topicId, helpful);
-      setFeedback((current) => ({ ...current, [topicId]: helpful ? 'up' : 'down' }));
-    } catch {
-      setFeedback((current) => ({ ...current, [topicId]: 'failed' }));
-    }
-  };
-
-  const sectionRef = useRef<HTMLElement | null>(null);
-  const readerRef = useRef<HTMLDivElement | null>(null);
-  const focusedSource = useRef<number | null>(null);
-  const readerRequest = useRef(0);
-  const pendingReaderScroll = useRef(false);
-
-  const openReader = async (sourceId: number, pathHint: string, anchor: string) => {
-    const req = ++readerRequest.current;
-    pendingReaderScroll.current = true;
-    setReader({
-      anchor,
-      sourceId,
-      path: pathHint,
-      text: '',
-      nextOffset: null,
-      loading: true,
-      error: null,
-    });
-    try {
-      const page = await readKnowledge(sourceId, { maxChars: 20_000 });
-      if (req !== readerRequest.current) return;
-      setReader({
-        anchor,
-        sourceId,
-        path: page.path || pathHint,
-        text: page.text,
-        nextOffset: page.nextOffset,
-        loading: false,
-        error: null,
-      });
-    } catch (error) {
-      if (req !== readerRequest.current) return;
-      setReader({
-        anchor,
-        sourceId,
-        path: pathHint,
-        text: '',
-        nextOffset: null,
-        loading: false,
-        error: describeError(error).text,
-      });
-    }
-  };
-
-  const closeReader = () => {
-    readerRequest.current += 1;
-    pendingReaderScroll.current = false;
-    setReader(null);
-  };
-
-  const toggleReader = (sourceId: number, path: string, anchor: string) => {
-    if (reader?.anchor === anchor) {
-      closeReader();
-      return;
-    }
-    void openReader(sourceId, path, anchor);
-  };
+  useEffect(() => {
+    if (!modeRequest) return;
+    setMode(modeRequest.mode);
+    setQuery('');
+    setIndexLimit(INDEX_PAGE_SIZE);
+    setSelection(null);
+  }, [modeRequest?.seq]);
 
   const loadDocs = useCallback(async () => {
     try {
@@ -210,46 +202,143 @@ export function ProjectKnowledge({ projectKey, focusSourceId = null }: ProjectKn
     };
   }, [projectKey]);
 
-  const toggleTopic = async (topic: TopicView) => {
-    if (openTopicId === topic.id) {
-      setOpenTopicId(null);
-      setTopicDetail(null);
-      return;
-    }
-    setOpenTopicId(topic.id);
-    setTopicDetail(null);
-    setTopicLoading(true);
+  const loadDocText = useCallback(async (sourceId: number, pathHint: string) => {
+    const req = ++docReqRef.current;
+    setDocContent({
+      sourceId,
+      path: pathHint,
+      text: '',
+      nextOffset: null,
+      loading: true,
+      error: null,
+    });
     try {
-      const detail = await getTopic(topic.id);
+      const page = await readKnowledge(sourceId, { maxChars: 24_000 });
+      if (req !== docReqRef.current) return;
+      setDocContent({
+        sourceId,
+        path: page.path || pathHint,
+        text: page.text,
+        nextOffset: page.nextOffset,
+        loading: false,
+        error: null,
+      });
+    } catch (error) {
+      if (req !== docReqRef.current) return;
+      setDocContent({
+        sourceId,
+        path: pathHint,
+        text: '',
+        nextOffset: null,
+        loading: false,
+        error: describeError(error).text,
+      });
+    }
+  }, []);
+
+  const loadMoreDoc = useCallback(async () => {
+    if (!docContent || docContent.nextOffset === null || docContent.loading) return;
+    const current = docContent;
+    const req = ++docReqRef.current;
+    setDocContent({ ...current, loading: true, error: null });
+    try {
+      const page = await readKnowledge(current.sourceId, {
+        offset: current.nextOffset!,
+        maxChars: 24_000,
+      });
+      if (req !== docReqRef.current) return;
+      setDocContent({
+        ...current,
+        text: `${current.text}\n${page.text}`,
+        nextOffset: page.nextOffset,
+        loading: false,
+      });
+    } catch (error) {
+      if (req !== docReqRef.current) return;
+      setDocContent({ ...current, loading: false, error: describeError(error).text });
+    }
+  }, [docContent]);
+
+  const loadTopicDetail = useCallback(async (topicId: number) => {
+    const req = ++topicReqRef.current;
+    setTopicLoading(true);
+    setTopicDetail(null);
+    try {
+      const detail = await getTopic(topicId);
+      if (req !== topicReqRef.current) return;
       setTopicDetail(detail);
       setTopicsError(null);
     } catch (error) {
+      if (req !== topicReqRef.current) return;
       setTopicsError(describeError(error).text);
     } finally {
-      setTopicLoading(false);
+      if (req === topicReqRef.current) setTopicLoading(false);
     }
-  };
+  }, []);
 
-  useEffect(() => {
-    if (focusSourceId === null || focusedSource.current === focusSourceId) return;
-    focusedSource.current = focusSourceId;
-    sectionRef.current?.scrollIntoView({ block: 'start' });
-    void openReader(focusSourceId, '', 'focus');
-  }, [focusSourceId]);
+  const selectDoc = useCallback(
+    (doc: KnowledgeSourceSummary, returnToTopicId?: number) => {
+      setSelection({
+        kind: 'doc',
+        sourceId: doc.sourceId,
+        path: doc.path,
+        title: docDisplayTitle(doc),
+        category: doc.category,
+        chunkCount: doc.chunkCount,
+        returnToTopicId,
+      });
+      void loadDocText(doc.sourceId, doc.path);
+    },
+    [loadDocText],
+  );
 
+  const selectSourceById = useCallback(
+    (sourceId: number, pathHint: string, returnToTopicId?: number) => {
+      const matched = docs?.find((d) => d.sourceId === sourceId);
+      setSelection({
+        kind: 'doc',
+        sourceId,
+        path: matched?.path || pathHint,
+        title: matched ? docDisplayTitle(matched) : pathHint.split('/').at(-1) || pathHint,
+        category: matched?.category,
+        chunkCount: matched?.chunkCount,
+        returnToTopicId,
+      });
+      void loadDocText(sourceId, matched?.path || pathHint);
+    },
+    [docs, loadDocText],
+  );
+
+  const selectTopic = useCallback(
+    (topicId: number) => {
+      setSelection({ kind: 'topic', topicId });
+      void loadTopicDetail(topicId);
+    },
+    [loadTopicDetail],
+  );
+
+  // Handle deep-linked ?doc=sourceId
   useEffect(() => {
-    if (!reader || !pendingReaderScroll.current || (reader.anchor === 'focus' && reader.loading)) {
-      return;
+    if (focusSourceId === null || focusedRef.current === focusSourceId) return;
+    if (docs === null) return;
+    focusedRef.current = focusSourceId;
+    const found = docs.find((d) => d.sourceId === focusSourceId);
+    if (found && NOISE_CATEGORIES.has(found.category)) {
+      setMode('noise');
+    } else {
+      setMode('docs');
+      setDocCategory('all');
     }
-    pendingReaderScroll.current = false;
-    if (reader.anchor === 'focus') readerRef.current?.scrollIntoView({ block: 'start' });
-    else readerRef.current?.querySelector('header')?.scrollIntoView({ block: 'nearest' });
-  }, [reader?.anchor, reader?.sourceId, reader?.loading]);
+    selectSourceById(focusSourceId, found?.path || '');
+  }, [focusSourceId, docs, selectSourceById]);
+
+  // Unified FTS search for docs & topics
+  const trimmedQuery = query.trim();
+  const useFtsSearch = Boolean(trimmedQuery) && (mode === 'docs' || mode === 'topics');
 
   useEffect(() => {
-    const trimmed = query.trim();
-    if (!trimmed) {
-      setResult(null);
+    if (!useFtsSearch) {
+      setSearchResult(null);
       setSearching(false);
       setSearchError(null);
       return;
@@ -257,10 +346,10 @@ export function ProjectKnowledge({ projectKey, focusSourceId = null }: ProjectKn
     let cancelled = false;
     setSearching(true);
     const timer = setTimeout(() => {
-      void searchKnowledge(trimmed, { project: projectKey, limit: 8, expand: 1200 })
+      void searchKnowledge(trimmedQuery, { project: projectKey, limit: 16, expand: 1200 })
         .then((data) => {
           if (!cancelled) {
-            setResult(data);
+            setSearchResult(data);
             setSearchError(null);
           }
         })
@@ -270,508 +359,787 @@ export function ProjectKnowledge({ projectKey, focusSourceId = null }: ProjectKn
         .finally(() => {
           if (!cancelled) setSearching(false);
         });
-    }, 250);
+    }, 240);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [query, projectKey]);
+  }, [trimmedQuery, useFtsSearch, projectKey]);
 
-  const loadMore = async () => {
-    const offset = reader?.nextOffset ?? null;
-    if (!reader || offset === null) return;
-    const current = reader;
-    const req = ++readerRequest.current;
-    setReader({ ...current, loading: true, error: null });
-    try {
-      const page = await readKnowledge(current.sourceId, { offset, maxChars: 20_000 });
-      if (req !== readerRequest.current) return;
-      setReader({
-        ...current,
-        text: `${current.text}\n${page.text}`,
-        nextOffset: page.nextOffset,
-        loading: false,
+  const sortedCoreDocs = useMemo(() => {
+    const priority = (doc: KnowledgeSourceSummary): number => {
+      const lower = doc.path.toLowerCase();
+      if (lower === 'readme.md') return 0;
+      if (lower === 'claude.md') return 1;
+      if (lower === 'agents.md') return 2;
+      if (doc.category === 'rule') return 3;
+      if (doc.category === 'feature') return 4;
+      if (doc.category === 'design') return 5;
+      return 6;
+    };
+    return (docs ?? [])
+      .filter((d) => !NOISE_CATEGORIES.has(d.category))
+      .sort((a, b) => {
+        const diff = priority(a) - priority(b);
+        return diff !== 0 ? diff : a.path.localeCompare(b.path);
       });
-    } catch (error) {
-      if (req !== readerRequest.current) return;
-      setReader({ ...current, loading: false, error: describeError(error).text });
+  }, [docs]);
+
+  const noiseDocs = useMemo(
+    () =>
+      (docs ?? [])
+        .filter((d) => NOISE_CATEGORIES.has(d.category))
+        .sort((a, b) => a.path.localeCompare(b.path)),
+    [docs],
+  );
+
+  const catCounts = useMemo(() => {
+    const counts: Record<KnowledgeCategory, number> = {
+      rule: 0,
+      feature: 0,
+      design: 0,
+      other: 0,
+      agent: 0,
+      vendor: 0,
+    };
+    for (const d of docs ?? []) {
+      counts[d.category] = (counts[d.category] ?? 0) + 1;
+    }
+    return counts;
+  }, [docs]);
+
+  const needle = trimmedQuery.toLowerCase();
+
+  const visibleCoreDocs = useMemo(() => {
+    const base =
+      docCategory === 'all'
+        ? sortedCoreDocs
+        : sortedCoreDocs.filter((d) => d.category === docCategory);
+    if (!needle) return base;
+    return base.filter((d) =>
+      `${d.path} ${d.headings.join(' ')}`.toLowerCase().includes(needle),
+    );
+  }, [sortedCoreDocs, docCategory, needle]);
+
+  const visibleNoiseDocs = useMemo(() => {
+    if (!needle) return noiseDocs;
+    return noiseDocs.filter((d) =>
+      `${d.path} ${d.headings.join(' ')}`.toLowerCase().includes(needle),
+    );
+  }, [noiseDocs, needle]);
+
+  const visibleTopics = useMemo(() => {
+    const list = topics ?? [];
+    if (!needle) return list;
+    return list.filter((topic) =>
+      `${topic.title} ${topic.topicKey}`.toLowerCase().includes(needle),
+    );
+  }, [topics, needle]);
+
+  const visibleRules = useMemo(() => {
+    if (!needle) return activeRules;
+    return activeRules.filter((r) =>
+      `RULE-${r.id} ${r.title} ${r.action} ${r.dimension}`.toLowerCase().includes(needle),
+    );
+  }, [activeRules, needle]);
+
+  // Auto-select first item when entering a tab/mode with nothing selected
+  useEffect(() => {
+    if (selection !== null || useFtsSearch) return;
+    if (mode === 'docs' && visibleCoreDocs.length > 0) {
+      selectDoc(visibleCoreDocs[0]!);
+    } else if (mode === 'noise' && visibleNoiseDocs.length > 0) {
+      selectDoc(visibleNoiseDocs[0]!);
+    } else if (mode === 'topics' && visibleTopics.length > 0) {
+      selectTopic(visibleTopics[0]!.id);
+    } else if (mode === 'rules' && visibleRules.length > 0) {
+      setSelection({ kind: 'rule', ruleId: visibleRules[0]!.id });
+    }
+  }, [
+    mode,
+    selection,
+    useFtsSearch,
+    visibleCoreDocs,
+    visibleNoiseDocs,
+    visibleTopics,
+    visibleRules,
+    selectDoc,
+    selectTopic,
+  ]);
+
+  const rateTopic = async (topicId: number, helpful: boolean) => {
+    try {
+      await sendTopicFeedback(topicId, helpful);
+      setFeedback((current) => ({ ...current, [topicId]: helpful ? 'up' : 'down' }));
+    } catch {
+      setFeedback((current) => ({ ...current, [topicId]: 'failed' }));
     }
   };
 
-  const renderReader = (anchor: string) => {
-    if (!reader || reader.anchor !== anchor) return null;
-    return (
-      <div
-        className="knowledge-reader"
-        role="region"
-        aria-label={pick('Document Reader', '文档阅读')}
-        ref={readerRef}
-      >
-        <header>
-          <strong>{reader.path}</strong>
-          <button className="ghost-button" onClick={closeReader}>
-            {t('common.close')}
-          </button>
-        </header>
-        <pre>{reader.text || (reader.loading ? t('app.loading') : '')}</pre>
-        {reader.error ? (
-          <p className="knowledge-error" role="alert">
-            {reader.error}
+  const ruleTotal = activeRuleCount ?? activeRules.length;
+  const ftsTopicHits = searchResult?.topicHits ?? [];
+  const ftsDocHits = searchResult?.hits ?? [];
+
+  const copyPath = async (p: string) => {
+    const ok = await writeBrowserClipboard(p);
+    onNotice?.(ok ? pick(`Copied ${p}`, `已复制路径 ${p}`) : pick('Copy failed', '复制失败'));
+  };
+
+  const renderReader = () => {
+    if (!selection) {
+      return (
+        <div className="proj-kb-empty-reader">
+          <p className="muted">
+            {docs === null
+              ? t('app.loading')
+              : pick(
+                  'Select a document, topic, or rule on the left to read it here.',
+                  '在左侧选择任意文档、功能主题或经验规则，右侧直接预览内容。',
+                )}
           </p>
-        ) : null}
-        {reader.error && !reader.text ? (
+        </div>
+      );
+    }
+
+    if (selection.kind === 'doc') {
+      const content = docContent?.sourceId === selection.sourceId ? docContent : null;
+      return (
+        <div className="proj-kb-reader-inner">
+          <header className="proj-kb-reader-head">
+            <div className="proj-kb-reader-badges">
+              {selection.returnToTopicId ? (
+                <button
+                  type="button"
+                  className="hub-chip-btn"
+                  onClick={() => selectTopic(selection.returnToTopicId!)}
+                >
+                  ← {pick('Back to topic', '返回主题')}
+                </button>
+              ) : null}
+              {selection.category ? (
+                <span className="hub-mini-pill hub-pill-accent">
+                  {categoryLabels[selection.category]}
+                </span>
+              ) : null}
+              {selection.chunkCount ? (
+                <span className="muted mono">
+                  {selection.chunkCount} {pick('section(s)', '章节')}
+                </span>
+              ) : null}
+            </div>
+            <h2>{selection.title}</h2>
+            <div className="proj-kb-reader-path-row">
+              <code className="mono">{content?.path || selection.path}</code>
+              <button
+                type="button"
+                className="hub-chip-btn"
+                onClick={() => void copyPath(content?.path || selection.path)}
+              >
+                {t('common.copy')}
+              </button>
+            </div>
+          </header>
+
+          {content?.error ? (
+            <div className="proj-kb-error-box" role="alert">
+              <p className="knowledge-error">{content.error}</p>
+              <button
+                type="button"
+                className="ghost-button"
+                onClick={() => void loadDocText(selection.sourceId, selection.path)}
+              >
+                {t('common.retry')}
+              </button>
+            </div>
+          ) : null}
+
+          {content?.loading && !content.text ? (
+            <p className="muted">{t('app.loading')}</p>
+          ) : (
+            <pre className="proj-kb-pre">{content?.text || ''}</pre>
+          )}
+
+          {content && content.nextOffset !== null ? (
+            <div className="proj-kb-reader-foot">
+              <button
+                type="button"
+                className="btn btn-quiet"
+                disabled={content.loading}
+                onClick={() => void loadMoreDoc()}
+              >
+                {content.loading ? t('app.loading') : pick('Load more', '继续读取全文')}
+              </button>
+            </div>
+          ) : null}
+        </div>
+      );
+    }
+
+    if (selection.kind === 'topic') {
+      const listTopic = topics?.find((entry) => entry.id === selection.topicId) ?? null;
+      const detail = topicDetail?.id === selection.topicId ? topicDetail : null;
+      const headerTopic = detail ?? listTopic;
+      const parsed = headerTopic ? stripCapabilityPrefix(headerTopic.title) : null;
+
+      return (
+        <div className="proj-kb-reader-inner">
+          {headerTopic ? (
+            <header className="proj-kb-reader-head">
+              <div className="proj-kb-reader-badges">
+                {parsed?.isCapability ? <span className="hub-mini-pill">CAPABILITY</span> : null}
+                <span className={`topic-badge verification-${headerTopic.verification}`}>
+                  {headerTopic.verification === 'verified'
+                    ? headerTopic.codeRefs
+                      ? pick('Code-verified', '引用已核对')
+                      : pick('Doc-verified', '仅文档核对')
+                    : headerTopic.verification === 'conflicted'
+                      ? pick('Conflicted', '有冲突')
+                      : headerTopic.generatedBy === 'deterministic_outline'
+                        ? t('knowledge.deterministicOutline')
+                        : pick('Unverified', '未验证')}
+                </span>
+                {headerTopic.summaryStale ? (
+                  <span className="topic-badge is-warn">{pick('Stale', '需重算')}</span>
+                ) : null}
+                <span className="muted mono">
+                  {pick(
+                    `${headerTopic.evidenceCount} section(s)`,
+                    `${headerTopic.evidenceCount} 处章节证据`,
+                  )}
+                </span>
+              </div>
+              <h2>{parsed?.cleanTitle || headerTopic.title}</h2>
+              {parsed?.isCapability ? (
+                <code className="mono proj-kb-subcode">{headerTopic.title}</code>
+              ) : null}
+            </header>
+          ) : null}
+
+          {topicLoading && !detail ? <p className="muted">{t('app.loading')}</p> : null}
+          {topicsError ? <p className="knowledge-error">{topicsError}</p> : null}
+
+          {detail ? (
+            <>
+              {detail.summary ? (
+                <TopicSummary text={detail.summary} />
+              ) : (
+                <p className="muted">
+                  {pick(
+                    `Run \`navmark knowledge propose --project ${projectKey}\` to synthesize a deterministic outline.`,
+                    `执行 \`navmark knowledge propose --project ${projectKey}\` 可立即生成确定性大纲。`,
+                  )}
+                </p>
+              )}
+
+              {detail.conflictNote ? (
+                <p className="topic-conflict">
+                  {pick('Conflict: ', '冲突：')}
+                  {detail.conflictNote}
+                </p>
+              ) : null}
+
+              <div
+                className="topic-feedback proj-kb-feedback"
+                role="group"
+                aria-label={pick('Was this topic helpful?', '这个主题有用吗')}
+              >
+                <span className="muted">
+                  {pick('Was this topic helpful?', '这个主题有用吗？')}
+                </span>
+                <button
+                  type="button"
+                  className={`hub-chip-btn${feedback[detail.id] === 'up' ? ' hub-chip-primary' : ''}`}
+                  onClick={() => void rateTopic(detail.id, true)}
+                >
+                  👍 {pick('Helpful', '有用')}
+                </button>
+                <button
+                  type="button"
+                  className={`hub-chip-btn${feedback[detail.id] === 'down' ? ' hub-chip-primary' : ''}`}
+                  onClick={() => void rateTopic(detail.id, false)}
+                >
+                  👎 {pick('Not helpful', '没用')}
+                </button>
+              </div>
+
+              {detail.evidence.length > 0 ? (
+                <div className="proj-kb-evidence-block">
+                  <h3>
+                    {pick('Source Evidence', '章节证据来源')}{' '}
+                    <span className="hub-count mono">{detail.evidence.length}</span>
+                  </h3>
+                  <ul className="proj-kb-evidence-list">
+                    {detail.evidence.map((ref) => (
+                      <li key={`${ref.sourceId}:${ref.ordinal}`} className={ref.fresh ? '' : 'is-stale'}>
+                        <span className={`topic-role role-${ref.role}`}>{ref.role}</span>
+                        <div className="proj-kb-evidence-main">
+                          <code className="mono">{ref.path}</code>
+                          <span className="muted">{ref.heading}</span>
+                        </div>
+                        {!ref.fresh ? (
+                          <span className="topic-badge is-warn">
+                            {pick('Changed', '已变化')}
+                          </span>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="hub-chip-btn"
+                          onClick={() => selectSourceById(ref.sourceId, ref.path, detail.id)}
+                        >
+                          {pick('Read', '读全文')}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+      );
+    }
+
+    if (selection.kind === 'rule') {
+      const rule = activeRules.find((r) => r.id === selection.ruleId) ?? null;
+      if (!rule) return null;
+      return (
+        <div className="proj-kb-reader-inner">
+          <header className="proj-kb-reader-head">
+            <div className="proj-kb-reader-badges">
+              <span className="hub-mini-pill hub-pill-warn mono">RULE-{rule.id}</span>
+              <span className="hub-mini-pill">{rule.dimension.toUpperCase()}</span>
+              {rule.helpedCount > 0 ? (
+                <span className="muted mono">
+                  {pick(`Helped ${rule.helpedCount}x`, `命中生效 ${rule.helpedCount} 次`)}
+                </span>
+              ) : null}
+            </div>
+            <h2>{rule.title}</h2>
+          </header>
+
+          <div className="proj-kb-rule-label">
+            {pick('Actionable Rule Guideline', '执行准则')}
+          </div>
+          <div className="proj-kb-rule-action">{rule.action}</div>
+
+          {onNavigateRules ? (
+            <div className="proj-kb-reader-foot">
+              <button type="button" className="btn btn-quiet" onClick={onNavigateRules}>
+                {pick(
+                  `Open full rule library (${ruleTotal}) ↗`,
+                  `在自演进页查看全部 ${ruleTotal} 条规则 ↗`,
+                )}
+              </button>
+            </div>
+          ) : null}
+        </div>
+      );
+    }
+
+    if (selection.kind === 'search_topic') {
+      const hit = selection.hit;
+      return (
+        <div className="proj-kb-reader-inner">
+          <header className="proj-kb-reader-head">
+            <div className="proj-kb-reader-badges">
+              <span className="hub-mini-pill hub-pill-accent">{t('knowledge.topics')}</span>
+              <span className="muted">
+                {hit.freshness === 'stale'
+                  ? pick('Stale', '需重算')
+                  : hit.freshness === 'uncompiled'
+                    ? pick('Uncompiled', '尚未编译')
+                    : pick('Fresh', '证据新鲜')}
+              </span>
+            </div>
+            <h2>{stripCapabilityPrefix(hit.title).cleanTitle}</h2>
+          </header>
+          <p className="proj-kb-hit-snippet">{hit.snippet}</p>
+          {hit.evidenceGaps.length > 0 ? (
+            <p className="muted">{hit.evidenceGaps.join('; ')}</p>
+          ) : null}
+          <div className="proj-kb-reader-foot">
+            <button
+              type="button"
+              className="btn btn-quiet"
+              onClick={() => selectTopic(hit.topicId)}
+            >
+              {pick('Open full topic outline →', '展开完整主题大纲 →')}
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    // search_doc
+    const hit = selection.hit;
+    return (
+      <div className="proj-kb-reader-inner">
+        <header className="proj-kb-reader-head">
+          <div className="proj-kb-reader-badges">
+            <span className="hub-mini-pill hub-pill-accent">{pick('Search match', '全文命中')}</span>
+          </div>
+          <h2>{hit.heading}</h2>
+          <code className="mono proj-kb-subcode">{hit.path}</code>
+        </header>
+        <p className="proj-kb-hit-snippet">{hit.snippet}</p>
+        {hit.context ? <pre className="proj-kb-pre">{hit.context}</pre> : null}
+        <div className="proj-kb-reader-foot">
           <button
-            className="ghost-button"
-            onClick={() => void openReader(reader.sourceId, reader.path, reader.anchor)}
+            type="button"
+            className="btn btn-quiet"
+            onClick={() => selectSourceById(hit.sourceId, hit.path)}
           >
-            {t('common.retry')}
+            {pick('Read full document →', '读取完整文档 →')}
           </button>
-        ) : null}
-        {reader.nextOffset !== null ? (
-          <button className="ghost-button" disabled={reader.loading} onClick={() => void loadMore()}>
-            {reader.loading ? t('app.loading') : pick('Load more', '继续读取')}
-          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderIndexList = () => {
+    if (useFtsSearch) {
+      return (
+        <div className="proj-kb-list-wrap">
+          {searching && !searchResult ? (
+            <p className="muted proj-kb-pad">{t('app.loading')}</p>
+          ) : null}
+          {searchError ? (
+            <p className="knowledge-error proj-kb-pad">{searchError}</p>
+          ) : null}
+          {searchResult && ftsTopicHits.length === 0 && ftsDocHits.length === 0 ? (
+            <p className="muted proj-kb-pad">
+              {pick(
+                'No direct evidence found. Try alternative keywords or run `navmark sync`.',
+                '没有找到直接证据；可以换关键词或先执行 `navmark sync`。',
+              )}
+            </p>
+          ) : null}
+          <ul className="proj-kb-list">
+            {ftsTopicHits.map((hit) => {
+              const active =
+                selection?.kind === 'search_topic' && selection.hit.topicId === hit.topicId;
+              return (
+                <li key={`thit-${hit.topicId}`}>
+                  <button
+                    type="button"
+                    className={`proj-kb-row${active ? ' is-selected' : ''}`}
+                    onClick={() => setSelection({ kind: 'search_topic', hit })}
+                  >
+                    <span className="proj-kb-row-top">
+                      <span className="proj-kb-row-title">
+                        {stripCapabilityPrefix(hit.title).cleanTitle}
+                      </span>
+                      <span className="hub-mini-pill">{pick('Topic', '主题')}</span>
+                    </span>
+                    <span className="proj-kb-row-sub">{hit.snippet}</span>
+                  </button>
+                </li>
+              );
+            })}
+            {ftsDocHits.map((hit) => {
+              const active =
+                selection?.kind === 'search_doc' && selection.hit.id === hit.id;
+              return (
+                <li key={`dhit-${hit.id}`}>
+                  <button
+                    type="button"
+                    className={`proj-kb-row${active ? ' is-selected' : ''}`}
+                    onClick={() => setSelection({ kind: 'search_doc', hit })}
+                  >
+                    <span className="proj-kb-row-top">
+                      <span className="proj-kb-row-title">{hit.heading}</span>
+                    </span>
+                    <code className="mono proj-kb-row-sub">{hit.path}</code>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      );
+    }
+
+    if (mode === 'docs' || mode === 'noise') {
+      const list = mode === 'docs' ? visibleCoreDocs : visibleNoiseDocs;
+      if (docs === null) return <p className="muted proj-kb-pad">{t('app.loading')}</p>;
+      if (list.length === 0) {
+        return (
+          <p className="muted proj-kb-pad">
+            {docs.length === 0 ? t('knowledge.emptyHint') : pick('No matching docs.', '无匹配文档。')}
+          </p>
+        );
+      }
+      return (
+        <div className="proj-kb-list-wrap">
+          <ul className="proj-kb-list">
+            {list.slice(0, indexLimit).map((doc) => {
+              const active = selection?.kind === 'doc' && selection.sourceId === doc.sourceId;
+              return (
+                <li key={doc.sourceId}>
+                  <button
+                    type="button"
+                    className={`proj-kb-row${active ? ' is-selected' : ''}`}
+                    onClick={() => selectDoc(doc)}
+                  >
+                    <span className="proj-kb-row-top">
+                      <span className="proj-kb-row-title">{docDisplayTitle(doc)}</span>
+                      <span className="mono proj-kb-row-count">
+                        {doc.chunkCount}
+                        {pick('s', '章')}
+                      </span>
+                    </span>
+                    <code className="mono proj-kb-row-sub">{doc.path}</code>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          {list.length > indexLimit ? (
+            <div className="proj-kb-more">
+              <button
+                type="button"
+                className="hub-chip-btn"
+                onClick={() => setIndexLimit((n) => n + INDEX_PAGE_SIZE)}
+              >
+                {pick(
+                  `Load more (${Math.min(indexLimit, list.length)} / ${list.length})`,
+                  `加载更多（已显示 ${Math.min(indexLimit, list.length)} / ${list.length}）`,
+                )}
+              </button>
+            </div>
+          ) : null}
+        </div>
+      );
+    }
+
+    if (mode === 'topics') {
+      if (topics === null) return <p className="muted proj-kb-pad">{t('app.loading')}</p>;
+      if (visibleTopics.length === 0) {
+        return (
+          <p className="muted proj-kb-pad">
+            {pick('No synthesized topics for this project yet.', '该项目暂未生成知识主题。')}
+          </p>
+        );
+      }
+      return (
+        <div className="proj-kb-list-wrap">
+          <ul className="proj-kb-list">
+            {visibleTopics.slice(0, indexLimit).map((topic) => {
+              const active = selection?.kind === 'topic' && selection.topicId === topic.id;
+              const { isCapability, cleanTitle } = stripCapabilityPrefix(topic.title);
+              return (
+                <li key={topic.id}>
+                  <button
+                    type="button"
+                    className={`proj-kb-row${active ? ' is-selected' : ''}`}
+                    onClick={() => selectTopic(topic.id)}
+                  >
+                    <span className="proj-kb-row-top">
+                      <span className="proj-kb-row-title">{cleanTitle}</span>
+                      <span className="mono proj-kb-row-count">
+                        {topic.evidenceCount} {pick('ev', '证据')}
+                      </span>
+                    </span>
+                    <span className="proj-kb-row-sub">
+                      {isCapability ? 'CAP · ' : ''}
+                      {topic.verification === 'verified'
+                        ? pick('Verified', '已核对')
+                        : topic.generatedBy === 'deterministic_outline'
+                          ? t('knowledge.deterministicOutline')
+                          : pick('Unverified', '未验证')}
+                      {topic.summaryStale ? ` · ${pick('Stale', '需重算')}` : ''}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          {visibleTopics.length > indexLimit ? (
+            <div className="proj-kb-more">
+              <button
+                type="button"
+                className="hub-chip-btn"
+                onClick={() => setIndexLimit((n) => n + INDEX_PAGE_SIZE)}
+              >
+                {pick(
+                  `Load more (${Math.min(indexLimit, visibleTopics.length)} / ${visibleTopics.length})`,
+                  `加载更多主题（已显示 ${Math.min(indexLimit, visibleTopics.length)} / ${visibleTopics.length}）`,
+                )}
+              </button>
+            </div>
+          ) : null}
+        </div>
+      );
+    }
+
+    // rules mode
+    if (visibleRules.length === 0) {
+      return (
+        <p className="muted proj-kb-pad">
+          {pick('No active experience rules for this project yet.', '该项目暂无生效中的经验规则。')}
+        </p>
+      );
+    }
+    return (
+      <div className="proj-kb-list-wrap">
+        <ul className="proj-kb-list">
+          {visibleRules.map((rule) => {
+            const active = selection?.kind === 'rule' && selection.ruleId === rule.id;
+            return (
+              <li key={rule.id}>
+                <button
+                  type="button"
+                  className={`proj-kb-row${active ? ' is-selected' : ''}`}
+                  onClick={() => setSelection({ kind: 'rule', ruleId: rule.id })}
+                >
+                  <span className="proj-kb-row-top">
+                    <code className="mono proj-kb-rule-id">RULE-{rule.id}</code>
+                    <span className="mono proj-kb-row-count">{rule.dimension.toUpperCase()}</span>
+                  </span>
+                  <span className="proj-kb-row-title">{rule.title}</span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+        {ruleTotal > activeRules.length && onNavigateRules ? (
+          <div className="proj-kb-more">
+            <button type="button" className="hub-chip-btn" onClick={onNavigateRules}>
+              {pick(
+                `Showing top ${activeRules.length} of ${ruleTotal} · View all ↗`,
+                `已展示前 ${activeRules.length} / 共 ${ruleTotal} 条 · 查看全部 ↗`,
+              )}
+            </button>
+          </div>
         ) : null}
       </div>
     );
   };
 
-  const topicNeedle = topicFilter.trim().toLowerCase();
-  const filteredTopics = (topics ?? []).filter(
-    (topic) => !topicNeedle || `${topic.title} ${topic.topicKey}`.toLowerCase().includes(topicNeedle),
-  );
-
   return (
     <section
-      className="project-knowledge"
-      aria-label={pick('Project Knowledge', '项目知识')}
-      ref={sectionRef}
+      className="proj-kb-shell"
+      id="project-knowledge"
+      aria-label={pick('Project Knowledge and Rules', '项目知识与规则')}
     >
-      <div className="section-heading">
-        <div>
-          <span className="eyebrow">PROJECT KNOWLEDGE</span>
-          <h2>{pick('Project Knowledge', '项目知识')}</h2>
-        </div>
-        <span className="muted">
-          {docs === null
-            ? t('app.loading')
-            : pick(`${docs.length} doc(s)`, `${docs.length} 份文档`)}
-        </span>
-      </div>
-
-      <input
-        className="knowledge-search"
-        type="search"
-        value={query}
-        onChange={(event) => setQuery(event.target.value)}
-        placeholder={t('knowledge.searchPlaceholder')}
-        aria-label={pick('Search project knowledge', '检索项目知识')}
-      />
-
-      {searchError ? <p className="muted knowledge-error">{searchError}</p> : null}
-      {docsError ? <p className="muted knowledge-error">{docsError}</p> : null}
-      {renderReader('focus')}
-
-      {query.trim() ? (
-        <div className="knowledge-results" aria-live="polite">
-          {searching && !result ? <p className="muted">{t('app.loading')}</p> : null}
-          {result && result.hits.length === 0 && (result.topicHits?.length ?? 0) === 0 ? (
-            <p className="muted">
-              {pick(
-                'No direct evidence found. NavMark never guesses; try alternative keywords or run `navmark sync`.',
-                '没有找到直接证据。库内无记录时不猜答案；可以换关键词或先执行 `navmark sync`。',
-              )}
-            </p>
-          ) : null}
-          {(result?.topicHits ?? []).map((hit) => (
-            <article className="knowledge-hit" key={`topic:${hit.topicId}`}>
-              <header>
-                <strong>
-                  {t('knowledge.topics')} · {hit.title}
-                </strong>
-                <span className="muted">
-                  {hit.freshness === 'stale'
-                    ? pick('Stale', '需重算')
-                    : hit.freshness === 'uncompiled'
-                      ? pick('Uncompiled', '尚未编译')
-                      : pick('Fresh', '证据新鲜')}
-                  {' · '}
-                  {hit.verification === 'verified'
-                    ? hit.codeRefs
-                      ? pick('Code-verified', '引用已核对')
-                      : pick('Doc-verified', '仅文档核对')
-                    : hit.verification === 'conflicted'
-                      ? pick('Conflicted', '有冲突')
-                      : pick('Unverified', '未验证')}
-                </span>
-              </header>
-              <p>{hit.snippet}</p>
-              {hit.evidenceGaps.length ? (
-                <p className="muted">{hit.evidenceGaps.join('; ')}</p>
-              ) : null}
-              {hit.sourceRefs
-                .filter(
-                  (ref, index, refs) =>
-                    refs.findIndex((entry) => entry.sourceId === ref.sourceId) === index,
-                )
-                .map((ref, refIndex) => {
-                  const anchorKey = `topic-hit:${hit.topicId}:${ref.sourceId}:${ref.ordinal ?? refIndex}`;
-                  return (
-                    <div key={`${ref.sourceId}:${ref.ordinal ?? refIndex}`}>
-                      <button
-                        className="ghost-button"
-                        aria-expanded={reader?.anchor === anchorKey}
-                        onClick={() => toggleReader(ref.sourceId, ref.path, anchorKey)}
-                      >
-                        {ref.fresh ? pick('Read source', '读来源') : pick('Inspect changed source', '核对已变化来源')}{' '}
-                        · {ref.path}
-                      </button>
-                      {renderReader(anchorKey)}
-                    </div>
-                  );
-                })}
-              {hit.codeReferences.length ? (
-                <details>
-                  <summary>
-                    {pick(
-                      `Code citations (${hit.codeRefs})`,
-                      `源码引用（${hit.codeRefs} 条）`,
-                    )}
-                  </summary>
-                  {hit.codeReferences.map((ref) => (
-                    <p key={`${ref.projectKey}:${ref.path}:${ref.line}`}>
-                      <code>
-                        {ref.projectKey} · {ref.path}:{ref.line}
-                      </code>
-                    </p>
-                  ))}
-                </details>
-              ) : null}
-              {hit.sourceRefsTruncated || hit.codeReferencesTruncated ? (
-                <p className="muted">
-                  {pick(
-                    `Partial evidence shown; run \`navmark knowledge topic ${hit.topicId}\` for full citations.`,
-                    `这里只显示部分证据，完整记录可执行 \`navmark knowledge topic ${hit.topicId}\` 查看。`,
-                  )}
-                </p>
-              ) : null}
-            </article>
-          ))}
-          {result?.hits.map((hit) => (
-            <article className="knowledge-hit" key={hit.id}>
-              <header>
-                <strong>{hit.heading}</strong>
-                <code>{hit.path}</code>
-              </header>
-              <p>{hit.snippet}</p>
-              {hit.context ? (
-                <details>
-                  <summary>{pick('Adjacent sections', '相邻章节')}</summary>
-                  <pre>{hit.context}</pre>
-                </details>
-              ) : null}
-              <button
-                className="ghost-button"
-                aria-expanded={reader?.anchor === `hit:${hit.id}`}
-                onClick={() => toggleReader(hit.sourceId, hit.path, `hit:${hit.id}`)}
-              >
-                {reader?.anchor === `hit:${hit.id}`
-                  ? pick('Collapse', '收起')
-                  : pick('Read full doc', '读全文')}
-              </button>
-              {renderReader(`hit:${hit.id}`)}
-            </article>
-          ))}
-        </div>
-      ) : (
-        <div className="knowledge-groups">
-          {topics !== null && topics.length > 0 ? (
-            <section className="knowledge-topics" aria-label={t('knowledge.topics')}>
-              <h3>
-                {t('knowledge.topics')} <span className="muted">{topics.length}</span>
-              </h3>
-              {topics.length > 6 ? (
-                <input
-                  className="knowledge-search knowledge-topic-filter"
-                  type="search"
-                  value={topicFilter}
-                  onChange={(event) => {
-                    setTopicFilter(event.target.value);
-                    setTopicLimit(TOPIC_PAGE_SIZE);
-                    setOpenTopicId(null);
-                    setTopicDetail(null);
-                  }}
-                  placeholder={pick('Filter topics…', '筛选功能主题…')}
-                  aria-label={pick('Filter topics', '筛选功能主题')}
-                />
-              ) : null}
-              <p className="muted knowledge-topics-hint">
-                {pick(
-                  'Topics are synthesized from section evidence (including zero-LLM deterministic chapter outlines) and automatically re-evaluated on every read.',
-                  '主题由章节证据聚合生成（支持零 LLM 确定性章节大纲），失效状态在每次读取时自动重算。',
-                )}
-              </p>
-              {topicsError ? <p className="muted knowledge-error">{topicsError}</p> : null}
-              <ul className="knowledge-topic-list">
-                {filteredTopics.slice(0, topicLimit).map((topic) => (
-                  <li key={topic.id} className={openTopicId === topic.id ? 'is-open' : ''}>
-                    <button
-                      className="knowledge-topic-row"
-                      aria-expanded={openTopicId === topic.id}
-                      onClick={() => void toggleTopic(topic)}
-                    >
-                      <span className="knowledge-topic-title">{topic.title}</span>
-                      <span className="knowledge-topic-badges">
-                        <span className={`topic-badge verification-${topic.verification}`}>
-                          {topic.verification === 'verified'
-                            ? topic.codeRefs
-                              ? pick('Code-verified', '引用已核对')
-                              : pick('Doc-verified', '仅文档核对')
-                            : topic.verification === 'conflicted'
-                              ? pick('Conflicted', '有冲突')
-                              : topic.generatedBy === 'deterministic_outline'
-                                ? t('knowledge.deterministicOutline')
-                                : pick('Unverified', '未验证')}
-                        </span>
-                        {topic.needsCompile ? (
-                          <span className="topic-badge is-warn">
-                            {pick('Needs compile', '待编译')}
-                          </span>
-                        ) : null}
-                        {topic.summaryStale ? (
-                          <span className="topic-badge is-warn">
-                            {pick('Stale', '需重算')}
-                          </span>
-                        ) : null}
-                        <span className="muted">
-                          {pick(
-                            `${topic.evidenceCount} section(s)`,
-                            `${topic.evidenceCount} 处章节证据`,
-                          )}
-                        </span>
-                      </span>
-                    </button>
-                    {openTopicId === topic.id ? (
-                      <div className="knowledge-topic-detail">
-                        {topicLoading && !topicDetail ? (
-                          <p className="muted">{t('app.loading')}</p>
-                        ) : null}
-                        {topicDetail ? (
-                          <>
-                            {topicDetail.summary ? (
-                              <TopicSummary text={topicDetail.summary} />
-                            ) : (
-                              <p className="muted">
-                                {pick(
-                                  `Run \`navmark knowledge propose --project ${projectKey}\` to synthesize a deterministic outline.`,
-                                  `执行 \`navmark knowledge propose --project ${projectKey}\` 可立即生成确定性大纲。`,
-                                )}
-                              </p>
-                            )}
-                            {topicDetail.conflictNote ? (
-                              <p className="topic-conflict">
-                                {pick('Conflict: ', '冲突：')}
-                                {topicDetail.conflictNote}
-                              </p>
-                            ) : null}
-                            <div
-                              className="topic-feedback"
-                              role="group"
-                              aria-label={pick('Was this topic helpful?', '这个主题有用吗')}
-                            >
-                              <span className="muted">
-                                {pick('Was this topic helpful?', '这个主题有用吗？')}
-                              </span>
-                              <button
-                                type="button"
-                                className={`ghost-button${feedback[topicDetail.id] === 'up' ? ' is-active' : ''}`}
-                                onClick={() => void rateTopic(topicDetail.id, true)}
-                              >
-                                👍 {pick('Helpful', '有用')}
-                              </button>
-                              <button
-                                type="button"
-                                className={`ghost-button${feedback[topicDetail.id] === 'down' ? ' is-active' : ''}`}
-                                onClick={() => void rateTopic(topicDetail.id, false)}
-                              >
-                                👎 {pick('Not helpful', '没用')}
-                              </button>
-                            </div>
-                            <ul className="knowledge-topic-evidence">
-                              {topicDetail.evidence.map((ref) => {
-                                const evKey = `${ref.sourceId}:${ref.ordinal}`;
-                                const anchorKey = `evidence:${evKey}`;
-                                return (
-                                  <li key={evKey} className={ref.fresh ? '' : 'is-stale'}>
-                                    <span className={`topic-role role-${ref.role}`}>{ref.role}</span>
-                                    <code>{ref.path}</code>
-                                    <span className="muted">{ref.heading}</span>
-                                    {ref.fresh ? null : (
-                                      <span className="topic-badge is-warn">
-                                        {pick('Section changed', '章节已变化')}
-                                      </span>
-                                    )}
-                                    <button
-                                      className="ghost-button"
-                                      aria-expanded={reader?.anchor === anchorKey}
-                                      onClick={() =>
-                                        toggleReader(ref.sourceId, ref.path, anchorKey)
-                                      }
-                                    >
-                                      {reader?.anchor === anchorKey
-                                        ? pick('Collapse', '收起')
-                                        : pick('Read doc', '读全文')}
-                                    </button>
-                                    {renderReader(anchorKey)}
-                                  </li>
-                                );
-                              })}
-                            </ul>
-                          </>
-                        ) : null}
-                      </div>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-              {filteredTopics.length === 0 ? (
-                <p className="muted">
-                  {pick('No topics match filter.', '没有匹配的功能主题，请换一个关键词。')}
-                </p>
-              ) : null}
-              {filteredTopics.length > TOPIC_PAGE_SIZE ? (
-                <div className="knowledge-pagination">
-                  {filteredTopics.length > topicLimit ? (
-                    <>
-                      <button
-                        className="ghost-button"
-                        onClick={() => setTopicLimit((limit) => limit + TOPIC_PAGE_SIZE)}
-                      >
-                        {pick(
-                          `Show more (${Math.min(topicLimit, filteredTopics.length)} / ${filteredTopics.length})`,
-                          `显示更多主题（已显示 ${Math.min(topicLimit, filteredTopics.length)} / ${filteredTopics.length}）`,
-                        )}
-                      </button>
-                      <button
-                        className="ghost-button"
-                        onClick={() => setTopicLimit(filteredTopics.length)}
-                      >
-                        {pick('Show all', '显示全部主题')}
-                      </button>
-                    </>
-                  ) : null}
-                  {topicLimit > TOPIC_PAGE_SIZE ? (
-                    <button
-                      className="ghost-button"
-                      onClick={() => {
-                        if (
-                          !filteredTopics
-                            .slice(0, TOPIC_PAGE_SIZE)
-                            .some((topic) => topic.id === openTopicId)
-                        ) {
-                          setOpenTopicId(null);
-                          setTopicDetail(null);
-                        }
-                        setTopicLimit(TOPIC_PAGE_SIZE);
-                      }}
-                    >
-                      {pick('Collapse list', '收起主题')}
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
-            </section>
-          ) : null}
-
-          {docs !== null && docs.length > 0 ? (
-            <button className="ghost-button" onClick={() => setShowNoise((value) => !value)}>
-              {showNoise
-                ? pick('Hide agent / vendor docs', '收起 agent / 依赖文档')
-                : pick(
-                    `Show agent / vendor docs (${docs.filter((doc) => NOISE_CATEGORIES.has(doc.category)).length})`,
-                    `显示 agent / 依赖文档（${docs.filter((doc) => NOISE_CATEGORIES.has(doc.category)).length}）`,
-                  )}
+      <div className="proj-kb-toolbar">
+        <div
+          className="project-kind-switch"
+          role="tablist"
+          aria-label={pick('Knowledge view mode', '知识视图切换')}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'docs'}
+            className={mode === 'docs' ? 'is-active' : ''}
+            onClick={() => {
+              setMode('docs');
+              setIndexLimit(INDEX_PAGE_SIZE);
+              setSelection(null);
+            }}
+          >
+            {pick('Docs', '项目文档')} <span className="mono">{sortedCoreDocs.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'topics'}
+            className={mode === 'topics' ? 'is-active' : ''}
+            onClick={() => {
+              setMode('topics');
+              setIndexLimit(INDEX_PAGE_SIZE);
+              setSelection(null);
+            }}
+          >
+            {t('knowledge.topics')} <span className="mono">{topics?.length ?? 0}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'rules'}
+            className={mode === 'rules' ? 'is-active' : ''}
+            onClick={() => {
+              setMode('rules');
+              setIndexLimit(INDEX_PAGE_SIZE);
+              setSelection(null);
+            }}
+          >
+            {pick('Rules', '经验规则')} <span className="mono">{ruleTotal}</span>
+          </button>
+          {noiseDocs.length > 0 ? (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'noise'}
+              className={mode === 'noise' ? 'is-active' : ''}
+              onClick={() => {
+                setMode('noise');
+                setIndexLimit(INDEX_PAGE_SIZE);
+                setSelection(null);
+              }}
+            >
+              {pick('Agent / Vendor', 'Agent / 依赖')} <span className="mono">{noiseDocs.length}</span>
             </button>
           ) : null}
-
-          {Object.entries(categoryLabels).map(([category, label]) => {
-            if (NOISE_CATEGORIES.has(category) && !showNoise) return null;
-            const group = (docs ?? []).filter((doc) => doc.category === category);
-            if (group.length === 0) return null;
-            const limit = docLimits[category] ?? DOC_PAGE_SIZE;
-            return (
-              <section className="knowledge-group" key={category}>
-                <h3>
-                  {label} <span className="muted">{group.length}</span>
-                </h3>
-                <ul className="knowledge-docs">
-                  {group.slice(0, limit).map((doc) => (
-                    <li key={doc.sourceId}>
-                      <div>
-                        <code>{doc.path}</code>
-                        <span className="muted">
-                          {doc.chunkCount} {pick('section(s)', '章节')}
-                          {doc.state === 'stale' ? pick(' · stale', ' · 过期版本') : ''}
-                        </span>
-                      </div>
-                      <p className="muted">
-                        {doc.headings.slice(0, 4).join(' · ') ||
-                          pick('No section headings extracted', '未提取到章节标题')}
-                      </p>
-                      <button
-                        className="ghost-button"
-                        aria-expanded={reader?.anchor === `doc:${doc.sourceId}`}
-                        onClick={() =>
-                          toggleReader(doc.sourceId, doc.path, `doc:${doc.sourceId}`)
-                        }
-                      >
-                        {reader?.anchor === `doc:${doc.sourceId}`
-                          ? pick('Collapse', '收起')
-                          : pick('Read', '阅读')}
-                      </button>
-                      {renderReader(`doc:${doc.sourceId}`)}
-                    </li>
-                  ))}
-                </ul>
-                {group.length > DOC_PAGE_SIZE ? (
-                  <div className="knowledge-pagination">
-                    {group.length > limit ? (
-                      <>
-                        <button
-                          className="ghost-button"
-                          onClick={() =>
-                            setDocLimits((current) => ({
-                              ...current,
-                              [category]: (current[category] ?? DOC_PAGE_SIZE) + DOC_PAGE_SIZE,
-                            }))
-                          }
-                        >
-                          {pick(
-                            `More ${label} (${Math.min(limit, group.length)} / ${group.length})`,
-                            `显示更多${label}（已显示 ${Math.min(limit, group.length)} / ${group.length}）`,
-                          )}
-                        </button>
-                        <button
-                          className="ghost-button"
-                          onClick={() =>
-                            setDocLimits((current) => ({ ...current, [category]: group.length }))
-                          }
-                        >
-                          {pick(`Show all ${label}`, `显示全部${label}`)}
-                        </button>
-                      </>
-                    ) : null}
-                  </div>
-                ) : null}
-              </section>
-            );
-          })}
-
-          {docs !== null && docs.length === 0 && !docsError ? (
-            <p className="muted">{t('knowledge.emptyHint')}</p>
-          ) : null}
         </div>
-      )}
+
+        <input
+          className="proj-kb-search"
+          type="search"
+          value={query}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setIndexLimit(INDEX_PAGE_SIZE);
+          }}
+          placeholder={pick(
+            'Search docs, sections, topics, or rules…',
+            '搜索文档路径、章节、功能主题或经验规则…',
+          )}
+          aria-label={pick('Search project knowledge', '检索项目知识')}
+        />
+      </div>
+
+      {docsError ? <p className="knowledge-error proj-kb-pad">{docsError}</p> : null}
+
+      <div className="proj-kb-split">
+        <div className="proj-kb-index">
+          {mode === 'docs' && !useFtsSearch && sortedCoreDocs.length > 0 ? (
+            <div className="proj-kb-cats" role="group" aria-label={pick('Filter doc category', '按文档分类筛选')}>
+              <button
+                type="button"
+                className={`project-filter-pill${docCategory === 'all' ? ' is-active' : ''}`}
+                onClick={() => {
+                  setDocCategory('all');
+                  setIndexLimit(INDEX_PAGE_SIZE);
+                }}
+              >
+                {pick('All', '全部')} <span className="mono">{sortedCoreDocs.length}</span>
+              </button>
+              {CORE_CATEGORIES.map((cat) => {
+                const count = catCounts[cat];
+                if (!count) return null;
+                return (
+                  <button
+                    key={cat}
+                    type="button"
+                    className={`project-filter-pill${docCategory === cat ? ' is-active' : ''}`}
+                    onClick={() => {
+                      setDocCategory(cat);
+                      setIndexLimit(INDEX_PAGE_SIZE);
+                    }}
+                  >
+                    {categoryLabels[cat]} <span className="mono">{count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+          {renderIndexList()}
+        </div>
+
+        <div className="proj-kb-reader">{renderReader()}</div>
+      </div>
     </section>
   );
 }

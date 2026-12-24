@@ -6,7 +6,7 @@ export interface ProjectOverviewCardProps {
   fallbackText: string;
 }
 
-/** 渲染行内 `code` 片段，不把原始反引号直接丢给用户看。 */
+/** Render inline backtick spans as monospace code chips. */
 function renderInlineCode(text: string, keyPrefix: string): ReactNode[] {
   return text
     .split(/(`[^`]+`)/g)
@@ -22,7 +22,7 @@ function renderInlineCode(text: string, keyPrefix: string): ReactNode[] {
     );
 }
 
-/** 清洗文档摘要里的机器证据锚点（如 [c0]、[c2]、[c7]-[c9]）与冗余前缀，让第一眼更像给人写的项目说明书。 */
+/** Strip machine citation anchors like [c2] and boilerplate prefixes from summary text. */
 export function parseProjectOverview(raw: string): { lead: string; bullets: string[] } {
   const normalized = raw
     .replace(/\r\n?/g, '\n')
@@ -54,13 +54,11 @@ export function parseProjectOverview(raw: string): { lead: string; bullets: stri
   if (!lead && bullets.length > 0) {
     lead = bullets.shift() ?? '';
   }
-  // 去掉开头过重的「`README.md`：」或「仓库说明（新仓库）：」前缀，直接把项目定位放第一位
   lead = lead
     .replace(/^`?(?:README|CLAUDE|AGENTS)(?:\.md)?`?[：:]\s*/i, '')
     .replace(/^仓库说明(?:（[^）]+）)?[：:]\s*/, '')
     .trim();
 
-  // 把剩余普通段落也并进要点
   for (const extra of paragraphs) {
     bullets.push(extra);
   }
@@ -69,35 +67,51 @@ export function parseProjectOverview(raw: string): { lead: string; bullets: stri
 }
 
 /**
- * 项目概况人话卡：
- * - 第一眼先用 1~2 句干净的话说清「这个项目是干什么的」；
- * - 下面展示前 3 条结构化要点（渲染行内代码，剥离 [c2] 机器锚点）；
- * - 其余内容平滑折叠，绝不霸占第一屏把在办事项挤出视线。
+ * Compact collapsible project brief strip:
+ * - Shows a 1-2 line positioning lead above the work list without pushing items below the fold.
+ * - Architecture/module bullets stay collapsed behind a clean toggle until requested.
  */
 export function ProjectOverviewCard({ overview, fallbackText }: ProjectOverviewCardProps) {
   const { pick } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const raw = overview?.trim() || fallbackText;
   const { lead, bullets } = parseProjectOverview(raw);
-  const previewLimit = 2;
-  const hiddenCount = Math.max(0, bullets.length - previewLimit);
-  const visibleBullets = expanded ? bullets : bullets.slice(0, previewLimit);
 
   return (
-    <section className="project-overview-card" id="project-overview" aria-label={pick('Project overview', '项目概况')}>
-      <div className="project-card-head">
-        <div className="project-card-title-group">
-          <span className="eyebrow">PROJECT OVERVIEW</span>
-          <h2>{pick('Project overview & positioning', '项目定位与概况')}</h2>
-        </div>
-        {overview ? <span className="project-meta-pill">{pick('Doc summary', '文档摘要')}</span> : null}
+    <section
+      className="proj-brief-strip"
+      id="project-overview"
+      aria-label={pick('Project overview', '项目概况')}
+    >
+      <div className="proj-brief-head">
+        {lead ? (
+          <p className="proj-brief-lead">
+            <span className="proj-brief-badge">
+              {overview ? pick('Overview', '项目定位') : pick('Summary', '概况')}
+            </span>
+            {renderInlineCode(lead, 'lead')}
+          </p>
+        ) : null}
+        {bullets.length > 0 ? (
+          <button
+            type="button"
+            className="proj-brief-toggle"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {expanded
+              ? pick('Hide notes ▴', '收起说明 ▴')
+              : pick(
+                  `Architecture (${bullets.length}) ▾`,
+                  `架构说明（${bullets.length}）▾`,
+                )}
+          </button>
+        ) : null}
       </div>
 
-      {lead ? <p className="project-overview-lead">{renderInlineCode(lead, 'lead')}</p> : null}
-
-      {visibleBullets.length > 0 ? (
-        <ul className="project-overview-bullets">
-          {visibleBullets.map((item, idx) => {
+      {expanded && bullets.length > 0 ? (
+        <ul className="proj-brief-bullets">
+          {bullets.map((item, idx) => {
             const labelMatch = item.match(/^([\u4e00-\u9fffA-Za-z0-9 /·_-]{2,14})[：:]\s*(.+)$/);
             return (
               <li key={idx}>
@@ -109,28 +123,14 @@ export function ProjectOverviewCard({ overview, fallbackText }: ProjectOverviewC
                     </span>
                   </>
                 ) : (
-                  <span className="project-overview-bullet-val">{renderInlineCode(item, `b-${idx}`)}</span>
+                  <span className="project-overview-bullet-val">
+                    {renderInlineCode(item, `b-${idx}`)}
+                  </span>
                 )}
               </li>
             );
           })}
         </ul>
-      ) : null}
-
-      {hiddenCount > 0 ? (
-        <button
-          type="button"
-          className="project-overview-toggle"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((v) => !v)}
-        >
-          {expanded
-            ? pick('Collapse details', '收起详细说明')
-            : pick(
-                `Show ${hiddenCount} more ${hiddenCount === 1 ? 'note' : 'notes'}`,
-                `展开其余 ${hiddenCount} 条项目说明`,
-              )}
-        </button>
       ) : null}
     </section>
   );

@@ -4,6 +4,7 @@ import { getCurrentLocale, pickText, tGlobal } from './i18n';
 export type WorkbenchView = 'focus' | 'board';
 export type AtlasSubview = 'map' | 'architecture' | 'directory';
 export type EvolutionTab = 'rules' | 'audit' | 'metrics' | 'eval';
+export type ProjectTab = 'work' | 'knowledge' | 'code' | 'relations';
 
 export type Route =
   | { name: 'pipeline' }
@@ -12,7 +13,7 @@ export type Route =
   | { name: 'atlas'; subview: AtlasSubview }
   | { name: 'evolution'; tab: EvolutionTab }
   | { name: 'system' }
-  | { name: 'project'; key: string; docId: number | null }
+  | { name: 'project'; key: string; docId: number | null; tab: ProjectTab }
   | { name: 'item'; id: string }
   | { name: 'unknown'; path: string };
 
@@ -39,6 +40,14 @@ function parseEvolutionTab(raw: string | null): EvolutionTab {
   if (raw === 'metrics' || raw === 'health' || raw === 'knowledge') return 'metrics';
   if (raw === 'eval' || raw === 'leaderboard' || raw === 'models') return 'eval';
   return 'rules';
+}
+
+function parseProjectTab(raw: string | null, hasDoc: boolean): ProjectTab {
+  if (raw === 'knowledge' || raw === 'docs' || raw === 'rules') return 'knowledge';
+  if (raw === 'code' || raw === 'git' || raw === 'branches') return 'code';
+  if (raw === 'relations' || raw === 'profile') return 'relations';
+  if (raw === 'work' || raw === 'items') return 'work';
+  return hasDoc ? 'knowledge' : 'work';
 }
 
 export function parseRoute(target: string): Route {
@@ -95,7 +104,13 @@ export function parseRoute(target: string): Route {
     if (pathname.startsWith('/items/')) return { name: 'item', id: decodeURIComponent(pathname.slice(7)) };
     if (pathname.startsWith('/inbox/')) return { name: 'inbox', id: decodeURIComponent(pathname.slice(7)) };
     if (pathname.startsWith('/projects/')) {
-      return { name: 'project', key: decodeURIComponent(pathname.slice(10)), docId: readDocId(params) };
+      const docId = readDocId(params);
+      return {
+        name: 'project',
+        key: decodeURIComponent(pathname.slice(10)),
+        docId,
+        tab: parseProjectTab(params.get('tab'), docId !== null),
+      };
     }
   } catch {
     return { name: 'unknown', path: pathname };

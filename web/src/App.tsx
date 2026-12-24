@@ -650,6 +650,7 @@ export function App() {
                   key={route.key}
                   projectKey={route.key}
                   docId={route.docId}
+                  tab={route.tab}
                   activeItemId={null}
                   onOpen={openItem}
                   onNavigate={navigate}
