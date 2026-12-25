@@ -332,12 +332,16 @@ function countStaleCodeRefs(db: Db, topicId: number): { total: number; stale: nu
   return { total: rows.length, stale };
 }
 
-function computeEvidenceDigestFromLoaded(evidence: TopicEvidence[]): string {
+function computeEvidenceFullDigestFromLoaded(evidence: TopicEvidence[]): string {
   const hash = createHash('sha256');
   for (const e of evidence) {
     hash.update(`${e.sourceId}:${e.ordinal}:${e.chunkDigest}:${e.role}\n`);
   }
-  return hash.digest('hex').slice(0, 32);
+  return hash.digest('hex');
+}
+
+function computeEvidenceDigestFromLoaded(evidence: TopicEvidence[]): string {
+  return computeEvidenceFullDigestFromLoaded(evidence).slice(0, 32);
 }
 
 /**
@@ -409,10 +413,13 @@ function buildTopicView(db: Db, row: TopicRow): { view: TopicView; evidence: Top
   const evidence = loadTopicEvidence(db, row.id);
   const staleEvidence = evidence.filter((e) => !e.fresh).length;
   const codeStats = countStaleCodeRefs(db, row.id);
-  const currentDigest = computeEvidenceDigestFromLoaded(evidence);
+  const currentFullDigest = computeEvidenceFullDigestFromLoaded(evidence);
+  const currentDigest = currentFullDigest.slice(0, 32);
+  // Accept both current 32-char prefixes and legacy 64-char full SHA-256 digests migrated from earlier versions.
+  const digestMatches =
+    row.summary_digest === currentDigest || row.summary_digest === currentFullDigest;
   const summaryStale =
-    row.summary !== null &&
-    (staleEvidence > 0 || codeStats.stale > 0 || row.summary_digest !== currentDigest);
+    row.summary !== null && (staleEvidence > 0 || codeStats.stale > 0 || !digestMatches);
   const isDeterministic = row.generated_by === 'deterministic_outline';
   const needsCompile = row.summary === null || summaryStale || isDeterministic;
 
@@ -677,6 +684,12 @@ export function buildTopicPrompt(
   };
 }
 
+function topicCompilePriority(topic: TopicView): number {
+  if (topic.summaryStale) return 0;
+  if (topic.summary === null) return 1;
+  return 2;
+}
+
 export function topicQueue(
   db: Db,
   options: { projectKey?: string; limit?: number } = {},
@@ -691,6 +704,12 @@ export function topicQueue(
   return keys
     .flatMap((k) => listTopics(db, k))
     .filter((t) => t.needsCompile)
+    .sort(
+      (a, b) =>
+        topicCompilePriority(a) - topicCompilePriority(b) ||
+        a.updatedAt.localeCompare(b.updatedAt) ||
+        a.id - b.id,
+    )
     .slice(0, limit);
 }
 
@@ -932,8 +951,10 @@ export async function recompileTopicWithAi(
     model?: string;
     actor?: string;
     timeoutMs?: number;
+    assertFence?: () => void;
   } = {},
 ): Promise<TopicRecompileResult> {
+  options.assertFence?.();
   const prompt = buildTopicPrompt(db, topicId);
   const initialEvidence = loadTopicEvidence(db, topicId);
   if (initialEvidence.length === 0) {
@@ -989,6 +1010,7 @@ export async function recompileTopicWithAi(
   }
 
   const assertConcurrentFence = (): void => {
+    options.assertFence?.();
     if (liveEvidenceDigest(db, topicId) !== initialLiveDigest) {
       throw new TopicFenceError(
         'evidence_changed',
@@ -1042,6 +1064,194 @@ export async function recompileTopicWithAi(
     };
   }
   return { ok: true, topic: writeRes.topic };
+}
+
+export interface TopicRecompileBatchResult {
+  topicId: number;
+  projectKey: string;
+  title: string;
+  ok: boolean;
+  code?: TopicRecompileResult['code'];
+  skipped?: boolean;
+  error?: string;
+}
+
+export interface TopicRecompileBatchReport {
+  attempted: number;
+  succeeded: number;
+  failed: number;
+  skipped: number;
+  budgetExceeded: boolean;
+  results: TopicRecompileBatchResult[];
+}
+
+const DEFAULT_TOPIC_RETRY_COOLDOWN_MS = 3 * 24 * 60 * 60 * 1000;
+
+export async function runTopicRecompiles(
+  db: Db,
+  options: {
+    transport?: LlmTransport;
+    model?: string;
+    actor?: string;
+    projectKey?: string;
+    limit?: number;
+    retryCooldownMs?: number;
+    timeoutMs?: number;
+    now?: Date;
+    assertFence?: () => void;
+  } = {},
+): Promise<TopicRecompileBatchReport> {
+  const limit = Math.min(Math.max(options.limit ?? 15, 0), 200);
+  const report: TopicRecompileBatchReport = {
+    attempted: 0,
+    succeeded: 0,
+    failed: 0,
+    skipped: 0,
+    budgetExceeded: false,
+    results: [],
+  };
+  if (limit === 0) return report;
+
+  const keys = options.projectKey
+    ? [options.projectKey]
+    : db
+        .prepare<{ project_key: string }>('SELECT project_key FROM project WHERE archived = 0')
+        .all()
+        .map((r) => r.project_key);
+
+  const unavailableTopicIds = new Set(
+    db
+      .prepare<{ topic_id: number }>(
+        `SELECT DISTINCT e.topic_id
+           FROM knowledge_topic_evidence e
+           JOIN source s ON s.id = e.source_id
+           LEFT JOIN doc_chunk c ON c.source_id = e.source_id AND c.ordinal = e.ordinal
+          WHERE s.state != 'available' OR c.id IS NULL`,
+      )
+      .all()
+      .map((r) => r.topic_id),
+  );
+
+  const latestAttempts = new Map(
+    db
+      .prepare<{ topic_id: number; ok: number; created_at: string }>(
+        `SELECT a.topic_id, a.ok, a.created_at
+           FROM knowledge_compile_attempt a
+           JOIN (
+             SELECT topic_id, MAX(id) AS max_id
+               FROM knowledge_compile_attempt
+              GROUP BY topic_id
+           ) latest ON latest.max_id = a.id`,
+      )
+      .all()
+      .map((r) => [r.topic_id, r]),
+  );
+
+  const nowMs = (options.now ?? new Date()).getTime();
+  const retryCooldownMs = Math.max(options.retryCooldownMs ?? DEFAULT_TOPIC_RETRY_COOLDOWN_MS, 0);
+
+  const candidates = keys
+    .flatMap((k) => listTopics(db, k))
+    .filter((t) => {
+      if (!t.needsCompile || t.evidenceCount === 0) return false;
+      if (unavailableTopicIds.has(t.id)) return false;
+      const latest = latestAttempts.get(t.id);
+      if (latest && latest.ok === 0 && retryCooldownMs > 0) {
+        const attemptMs = Date.parse(latest.created_at);
+        if (Number.isFinite(attemptMs) && nowMs - attemptMs < retryCooldownMs) {
+          return false;
+        }
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const tierDiff = topicCompilePriority(a) - topicCompilePriority(b);
+      if (tierDiff !== 0) return tierDiff;
+      const aAttempt = latestAttempts.get(a.id)?.created_at ?? '';
+      const bAttempt = latestAttempts.get(b.id)?.created_at ?? '';
+      if (aAttempt !== bAttempt) return aAttempt.localeCompare(bAttempt);
+      return a.updatedAt.localeCompare(b.updatedAt) || a.id - b.id;
+    })
+    .slice(0, limit);
+
+  for (const topic of candidates) {
+    options.assertFence?.();
+    let res: TopicRecompileResult;
+    try {
+      res = await recompileTopicWithAi(db, topic.id, {
+        ...(options.transport ? { transport: options.transport } : {}),
+        ...(options.model ? { model: options.model } : {}),
+        ...(options.actor ? { actor: options.actor } : {}),
+        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options.assertFence ? { assertFence: options.assertFence } : {}),
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('lease expired')) {
+        throw err;
+      }
+      if (err instanceof TokenBudgetExceededError) {
+        report.budgetExceeded = true;
+        break;
+      }
+      const msg = err instanceof Error ? redactText(err.message) : 'Topic recompilation failed';
+      recordCompileAttempt(db, {
+        topicId: topic.id,
+        ok: false,
+        error: msg,
+        actor: options.actor ?? (options.model ? `ai:${options.model}` : 'ai:recompile'),
+      });
+      report.attempted += 1;
+      report.failed += 1;
+      report.results.push({
+        topicId: topic.id,
+        projectKey: topic.projectKey,
+        title: topic.title,
+        ok: false,
+        code: 'compile_failed',
+        error: msg,
+      });
+      continue;
+    }
+
+    if (res.code === 'budget_exceeded') {
+      report.budgetExceeded = true;
+      break;
+    }
+
+    report.attempted += 1;
+    if (res.ok) {
+      report.succeeded += 1;
+      report.results.push({
+        topicId: topic.id,
+        projectKey: topic.projectKey,
+        title: topic.title,
+        ok: true,
+      });
+    } else if (res.code === 'evidence_changed' || res.code === 'topic_changed') {
+      report.skipped += 1;
+      report.results.push({
+        topicId: topic.id,
+        projectKey: topic.projectKey,
+        title: topic.title,
+        ok: false,
+        code: res.code,
+        skipped: true,
+        ...(res.error ? { error: res.error } : {}),
+      });
+    } else {
+      report.failed += 1;
+      report.results.push({
+        topicId: topic.id,
+        projectKey: topic.projectKey,
+        title: topic.title,
+        ok: false,
+        ...(res.code ? { code: res.code } : {}),
+        ...(res.error ? { error: res.error } : {}),
+      });
+    }
+  }
+
+  return report;
 }
 
 export interface ProjectKnowledgeNav {

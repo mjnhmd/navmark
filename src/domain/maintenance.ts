@@ -15,6 +15,7 @@ import {
   enqueueSummaryJobs,
   recoverRunningSummaryJobs,
   runSummaryJobs,
+  type LlmTransport,
 } from '../indexer/summarize.js';
 import {
   aiConfigOf,
@@ -30,7 +31,7 @@ import { refreshHistory, type HistoryRefreshResult } from './history.js';
 import { readInstallation, type InstallationSchedule } from './installation.js';
 import { redactText } from './projectKey.js';
 import { runSelfHealPatrol } from './selfHeal.js';
-import { autoProposeTopics } from './topics.js';
+import { autoProposeTopics, runTopicRecompiles } from './topics.js';
 
 export type MaintenanceStatus = 'running' | 'succeeded' | 'partial' | 'failed';
 
@@ -519,6 +520,12 @@ export async function runDefaultMaintenance(
   options: {
     control?: MaintenanceControl;
     queueBatch?: { summaries?: number; digests?: number };
+    aiBatch?: { summaries?: number; digests?: number; topics?: number };
+    aiTransports?: {
+      summary?: LlmTransport;
+      digest?: LlmTransport;
+      topic?: LlmTransport;
+    };
     refreshHistory?: () => Promise<HistoryRefreshResult>;
     selfHeal?: boolean;
   } = {},
@@ -629,34 +636,62 @@ export async function runDefaultMaintenance(
       if (!ai) throw new Error('Incomplete OpenAI-compatible AI configuration');
       recoverRunningSummaryJobs(db);
       recoverRunningDocDigests(db);
-      const summaryTransport = createAiTransport({
-        ...ai,
-        telemetry: { source: 'navmark_brain', feature: 'knowledge_summary' },
-      });
-      const digestTransport = createAiTransport({
-        ...ai,
-        telemetry: { source: 'navmark_brain', feature: 'knowledge_digest' },
-      });
-      const sBatch = await runSummaryJobs(db, {
-        transport: summaryTransport,
-        limit: 20,
+      const summaryTransport =
+        options.aiTransports?.summary ??
+        createAiTransport({
+          ...ai,
+          telemetry: { source: 'navmark_brain', feature: 'knowledge_summary' },
+        });
+      const digestTransport =
+        options.aiTransports?.digest ??
+        createAiTransport({
+          ...ai,
+          telemetry: { source: 'navmark_brain', feature: 'knowledge_digest' },
+        });
+      const topicTransport =
+        options.aiTransports?.topic ??
+        createAiTransport({
+          ...ai,
+          timeoutMs: 60_000,
+          telemetry: { source: 'navmark_brain', feature: 'knowledge_topic' },
+        });
+      const summariesLimit = Math.max(options.aiBatch?.summaries ?? 20, 0);
+      const digestsLimit = Math.max(options.aiBatch?.digests ?? 10, 0);
+      const topicsLimit = Math.max(options.aiBatch?.topics ?? 15, 0);
+      const sBatch =
+        summariesLimit > 0
+          ? await runSummaryJobs(db, {
+              transport: summaryTransport,
+              limit: summariesLimit,
+              model: ai.model,
+              ...(options.control?.assertFenced ? { assertFence: () => options.control!.assertFenced!() } : {}),
+            })
+          : { attempted: 0, succeeded: 0, failed: 0, results: [] };
+      const dBatch =
+        digestsLimit > 0
+          ? await runDocDigests(db, {
+              transport: digestTransport,
+              limit: digestsLimit,
+              model: ai.model,
+              ...(options.control?.assertFenced ? { assertFence: () => options.control!.assertFenced!() } : {}),
+            })
+          : { attempted: 0, succeeded: 0, failed: 0, results: [] };
+      options.control?.assertActive();
+      const tBatch = await runTopicRecompiles(db, {
+        transport: topicTransport,
+        limit: topicsLimit,
         model: ai.model,
         ...(options.control?.assertFenced ? { assertFence: () => options.control!.assertFenced!() } : {}),
       });
-      const dBatch = await runDocDigests(db, {
-        transport: digestTransport,
-        limit: 10,
-        model: ai.model,
-        ...(options.control?.assertFenced ? { assertFence: () => options.control!.assertFenced!() } : {}),
-      });
-      const failed = sBatch.failed + dBatch.failed;
+      const failed = sBatch.failed + dBatch.failed + tBatch.failed;
       phases.push({
         name: 'ai',
         status: failed > 0 ? 'partial' : 'succeeded',
-        summary: `Summaries ${sBatch.succeeded}/${sBatch.attempted}, digests ${dBatch.succeeded}/${dBatch.attempted}`,
+        summary: `Summaries ${sBatch.succeeded}/${sBatch.attempted}, digests ${dBatch.succeeded}/${dBatch.attempted}, topics ${tBatch.succeeded}/${tBatch.attempted}${tBatch.budgetExceeded ? ' (budget reached)' : ''}`,
         counts: {
           summarySucceeded: sBatch.succeeded,
           digestSucceeded: dBatch.succeeded,
+          topicSucceeded: tBatch.succeeded,
           failed,
         },
       });
