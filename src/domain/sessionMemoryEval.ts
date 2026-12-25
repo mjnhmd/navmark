@@ -42,6 +42,7 @@ export interface TouchedMemoryAsset {
   mountMode: EvalMemoryMountMode;
   codeRefFresh: boolean | null;
   scopeOverlapped: boolean;
+  isCrossRepo?: boolean;
   summary: string;
   projectKey: string | null;
 }
@@ -354,12 +355,20 @@ export function collectTouchedMemoriesForSession(
       if (!rule) continue;
       const codeRefFresh = checkRuleCodeRefFreshness(db, rule, freshnessOpts);
       const scopeOverlapped = ruleOverlapsFiles(rule, params.changedFiles, traceLower);
+      const inferredCrossRepo = Boolean(
+        params.projectKey &&
+          rule.projectKey !== 'GLOBAL' &&
+          rule.projectKey !== params.projectKey &&
+          !(rule.projectKeys ?? []).includes(params.projectKey) &&
+          (Boolean(rule.projectKey) || (rule.projectKeys?.length ?? 0) > 0),
+      );
       pushUnique({
         assetKind: 'rule',
         assetId: String(rule.id),
         mountMode: re.mountTier === 'inline' ? 'inline' : 'on_demand',
         codeRefFresh,
         scopeOverlapped,
+        isCrossRepo: Boolean(re.isCrossRepo) || inferredCrossRepo,
         summary: `[RULE-${rule.id}] ${redactText(rule.title)} | Action: ${redactText(rule.action).slice(0, 180)}`,
         projectKey: rule.projectKey ?? params.projectKey,
       });
@@ -422,6 +431,7 @@ export function collectTouchedMemoriesForSession(
       mountMode,
       codeRefFresh,
       scopeOverlapped,
+      isCrossRepo: Boolean(params.projectKey && row.project_key && row.project_key !== params.projectKey),
       summary: `[TOPIC-${topicId}] ${redactText(row.title)}: ${redactText(row.summary ?? '').slice(0, 200)}`,
       projectKey: row.project_key ?? params.projectKey,
     });
@@ -603,6 +613,22 @@ export function evaluateSessionMemoriesDeterministic(
 
   const inputs: MemoryVerdictSettlementInput[] = touched.map((asset) => {
     if (!asset.scopeOverlapped) {
+      if (asset.isCrossRepo) {
+        // Cross-repo contract rule/topic: primary-repo edited paths naturally do not match
+        // host/dependency cueGlobs. Keep pending instead of false_trigger or premature no_effect.
+        return {
+          assetKind: asset.assetKind,
+          assetId: asset.assetId,
+          mountMode: asset.mountMode,
+          codeRefFresh: asset.codeRefFresh,
+          scopeOverlapped: false,
+          modelComplied: null,
+          verdict: 'pending',
+          evalSource: 'deterministic',
+          evidence:
+            'Cross-repo contract asset; skipped primary-repo path-overlap false_trigger check',
+        };
+      }
       const verdict: EvalMemoryVerdict =
         asset.mountMode === 'inline' ? 'false_trigger' : 'no_effect';
       return {

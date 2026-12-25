@@ -45,6 +45,10 @@ import {
   syncFastProjectCache,
 } from '../domain/projects.js';
 import {
+  assembleRelatedContext,
+  inferGitDirtyTargetPaths,
+} from '../domain/relatedContext.js';
+import {
   applyRuleVerdict,
   recordRuleInjections,
   renderRuleDetailMarkdown,
@@ -322,6 +326,63 @@ function truncatePayloadToBudget(
     return { payload: { ...data, budget: { maxChars, usedChars: raw.length, truncated: false } }, truncated: false };
   }
 
+  // Priority-first trimming: trim lower-signal sections (`history`, `knowledge.chunks`,
+  // on-demand indices) BEFORE shrinking high-signal `handoff`, primary `rules.inlineHighMatch`,
+  // and `relatedContext.rules.inlineHighMatch`.
+  const priorityTrimmed: Record<string, unknown> = structuredClone(data);
+  const fits = (obj: Record<string, unknown>) => JSON.stringify(obj, null, 2).length + 120 <= maxChars;
+  const finishTrimmed = (obj: Record<string, unknown>) => {
+    const serialized = JSON.stringify(obj, null, 2);
+    return {
+      payload: {
+        ...obj,
+        budget: { maxChars, usedChars: serialized.length, truncated: true },
+      },
+      truncated: true,
+    };
+  };
+
+  if (Array.isArray(priorityTrimmed.history) && priorityTrimmed.history.length > 2) {
+    priorityTrimmed.history = priorityTrimmed.history.slice(0, 2);
+    if (fits(priorityTrimmed)) return finishTrimmed(priorityTrimmed);
+  }
+  if (priorityTrimmed.knowledge && typeof priorityTrimmed.knowledge === 'object' && !Array.isArray(priorityTrimmed.knowledge)) {
+    const know = priorityTrimmed.knowledge as { chunks?: unknown[] };
+    if (Array.isArray(know.chunks) && know.chunks.length > 2) {
+      know.chunks = know.chunks.slice(0, 2);
+      if (fits(priorityTrimmed)) return finishTrimmed(priorityTrimmed);
+    }
+  }
+  if (priorityTrimmed.rules && typeof priorityTrimmed.rules === 'object' && !Array.isArray(priorityTrimmed.rules)) {
+    const rulesObj = priorityTrimmed.rules as { onDemandIndex?: unknown[] };
+    if (Array.isArray(rulesObj.onDemandIndex) && rulesObj.onDemandIndex.length > 6) {
+      rulesObj.onDemandIndex = rulesObj.onDemandIndex.slice(0, 6);
+      if (fits(priorityTrimmed)) return finishTrimmed(priorityTrimmed);
+    }
+  }
+  if (Array.isArray(priorityTrimmed.history) && priorityTrimmed.history.length > 0) {
+    priorityTrimmed.history = [];
+    if (fits(priorityTrimmed)) return finishTrimmed(priorityTrimmed);
+  }
+  if (priorityTrimmed.knowledge && typeof priorityTrimmed.knowledge === 'object' && !Array.isArray(priorityTrimmed.knowledge)) {
+    const know = priorityTrimmed.knowledge as { chunks?: unknown[] };
+    if (Array.isArray(know.chunks) && know.chunks.length > 0) {
+      know.chunks = [];
+      if (fits(priorityTrimmed)) return finishTrimmed(priorityTrimmed);
+    }
+  }
+  if (
+    priorityTrimmed.relatedContext &&
+    typeof priorityTrimmed.relatedContext === 'object' &&
+    !Array.isArray(priorityTrimmed.relatedContext)
+  ) {
+    const rc = priorityTrimmed.relatedContext as { rules?: { onDemandIndex?: unknown[] } };
+    if (Array.isArray(rc.rules?.onDemandIndex) && rc.rules.onDemandIndex.length > 0) {
+      rc.rules.onDemandIndex = [];
+      if (fits(priorityTrimmed)) return finishTrimmed(priorityTrimmed);
+    }
+  }
+
   const tiers = [
     { listCap: 5, strCap: 500 },
     { listCap: 3, strCap: 240 },
@@ -350,7 +411,7 @@ function truncatePayloadToBudget(
   };
 
   for (const tier of tiers) {
-    const candidate = shrink(data, '', tier.listCap, tier.strCap) as Record<string, unknown>;
+    const candidate = shrink(priorityTrimmed, '', tier.listCap, tier.strCap) as Record<string, unknown>;
     const serialized = JSON.stringify(candidate, null, 2);
     if (serialized.length + 120 <= maxChars) {
       return {
@@ -361,6 +422,31 @@ function truncatePayloadToBudget(
         truncated: true,
       };
     }
+  }
+
+  const primaryInline =
+    data.rules && typeof data.rules === 'object' && !Array.isArray(data.rules)
+      ? (data.rules as { inlineHighMatch?: unknown[] }).inlineHighMatch
+      : undefined;
+  const relatedInline =
+    data.relatedContext && typeof data.relatedContext === 'object' && !Array.isArray(data.relatedContext)
+      ? (data.relatedContext as { rules?: { inlineHighMatch?: unknown[] } }).rules?.inlineHighMatch
+      : undefined;
+
+  const fallback: Record<string, unknown> = {
+    query: data.query,
+    projectKey: data.projectKey ?? null,
+    handoff: data.handoff ? shrink(data.handoff, '', 1, 80) : null,
+    ...(Array.isArray(primaryInline) && primaryInline.length > 0
+      ? { rules: { inlineHighMatch: shrink(primaryInline, '', 2, 100), onDemandIndex: [] } }
+      : {}),
+    ...(Array.isArray(relatedInline) && relatedInline.length > 0
+      ? { relatedContext: { rules: { inlineHighMatch: shrink(relatedInline, '', 2, 100), onDemandIndex: [] }, topics: [] } }
+      : {}),
+    budget: { maxChars, truncated: true, note: 'Use navmark_drilldown on specific refs for full content.' },
+  };
+  if (JSON.stringify(fallback, null, 2).length <= maxChars) {
+    return { payload: fallback, truncated: true };
   }
 
   return {
@@ -482,8 +568,11 @@ export async function executeMcpTool(
       typeof rawArgs.maxChars === 'number' && Number.isInteger(rawArgs.maxChars)
         ? Math.min(Math.max(rawArgs.maxChars, 4000), 40000)
         : 12000;
+    const relatedMode = rawArgs.relatedProjects === 'off' ? 'off' : 'auto';
 
     const inferred = inferProjectFromCwd(env.db, argCwd);
+    const workspaceRoot = inferred?.checkoutRoot ?? argCwd;
+    const inferredTargetPaths = inferGitDirtyTargetPaths(workspaceRoot);
     const explicitProject =
       typeof rawArgs.projectKey === 'string' && rawArgs.projectKey.trim()
         ? resolveProject(env.db, rawArgs.projectKey.trim())?.projectKey ?? rawArgs.projectKey.trim()
@@ -636,13 +725,16 @@ export async function executeMcpTool(
     }
 
     let selectedRuleCueScores: Record<number, number> = {};
+    const primaryRuleIds = new Set<number>();
     if (sources.has('rules') && projectKey) {
       const selected = selectRulesForRunContext(env.db, {
         projectKey,
         itemId: detail?.id ?? null,
         queryText: query,
+        targetPaths: inferredTargetPaths,
       });
       selectedRuleCueScores = selected.cueScores;
+      for (const r of selected.allProjectRules) primaryRuleIds.add(r.id);
       out.rules = {
         inlineHighMatch: selected.inlineRules.map((r) => ({
           ruleId: r.id,
@@ -659,6 +751,28 @@ export async function executeMcpTool(
           cue: redactText(r.cue ?? ''),
         })),
       };
+    }
+
+    let crossRepoCueScores: Record<number, number> = {};
+    if (
+      relatedMode !== 'off' &&
+      projectKey &&
+      (sources.has('rules') || sources.has('knowledge'))
+    ) {
+      const relatedRes = assembleRelatedContext(env.db, {
+        projectKey,
+        query,
+        targetPaths: inferredTargetPaths,
+        targetPathsSource: 'git_dirty',
+        maxChars,
+        excludeRuleIds: primaryRuleIds,
+        includeRules: sources.has('rules'),
+        includeTopics: sources.has('knowledge'),
+      });
+      crossRepoCueScores = relatedRes.cueScores;
+      if (relatedRes.relatedContext) {
+        out.relatedContext = relatedRes.relatedContext;
+      }
     }
 
     if (sources.has('history')) {
@@ -705,8 +819,21 @@ export async function executeMcpTool(
             chunks?: Array<{ sourceId?: unknown }>;
           })
         : null;
+    const deliveredRelated =
+      payload.relatedContext &&
+      typeof payload.relatedContext === 'object' &&
+      !Array.isArray(payload.relatedContext)
+        ? (payload.relatedContext as {
+            rules?: { inlineHighMatch?: Array<{ ruleId?: unknown }> };
+            topics?: Array<{ topicId?: unknown }>;
+          })
+        : null;
+
     if (sources.has('knowledge')) {
-      const deliveredTopicIds = (deliveredKnowledge?.topics ?? [])
+      const deliveredTopicIds = [
+        ...(deliveredKnowledge?.topics ?? []),
+        ...(deliveredRelated?.topics ?? []),
+      ]
         .map((t) => Number(t?.topicId))
         .filter((id) => Number.isInteger(id) && id > 0);
       const deliveredSourceIds = (deliveredKnowledge?.chunks ?? [])
@@ -739,16 +866,21 @@ export async function executeMcpTool(
       payload.rules && typeof payload.rules === 'object' && !Array.isArray(payload.rules)
         ? (payload.rules as { inlineHighMatch?: Array<{ ruleId?: unknown }> })
         : null;
-    if (winForLog && deliveredRules?.inlineHighMatch?.length) {
-      const deliveredRuleIds = deliveredRules.inlineHighMatch
+    if (winForLog) {
+      const deliveredPrimaryRuleIds = (deliveredRules?.inlineHighMatch ?? [])
         .map((r) => Number(r?.ruleId))
         .filter((id) => Number.isInteger(id) && id > 0);
-      if (deliveredRuleIds.length > 0) {
+      const deliveredCrossRuleIds = (deliveredRelated?.rules?.inlineHighMatch ?? [])
+        .map((r) => Number(r?.ruleId))
+        .filter((id) => Number.isInteger(id) && id > 0);
+      const allDeliveredRuleIds = [...new Set([...deliveredPrimaryRuleIds, ...deliveredCrossRuleIds])];
+      if (allDeliveredRuleIds.length > 0) {
         recordRuleInjections(env.db, {
           sessionId: winForLog.sessionId,
           itemId: detail?.id ?? winForLog.itemId,
-          inlineRules: deliveredRuleIds,
-          cueScores: selectedRuleCueScores,
+          inlineRules: allDeliveredRuleIds,
+          cueScores: { ...selectedRuleCueScores, ...crossRepoCueScores },
+          crossRepoRuleIds: deliveredCrossRuleIds,
         });
       }
     }
@@ -790,10 +922,16 @@ export async function executeMcpTool(
       env.windowManager.recordRuleDrilldown(rule.id);
       const activeWin = env.windowManager.getActiveWindow();
       if (activeWin) {
+        const ownsActiveProject =
+          !activeWin.projectKey ||
+          rule.projectKey === 'GLOBAL' ||
+          rule.projectKey === activeWin.projectKey ||
+          (rule.projectKeys ?? []).includes(activeWin.projectKey);
         recordRuleInjections(env.db, {
           sessionId: activeWin.sessionId,
           itemId: activeWin.itemId,
           onDemandReadRuleIds: [rule.id],
+          ...(!ownsActiveProject ? { crossRepoRuleIds: [rule.id] } : {}),
         });
       }
       return pageDrilldownPayload(

@@ -445,23 +445,27 @@ function hasIndex(db: Db, name: string): boolean {
 }
 
 function runMigration(db: Db, migration: Migration, commitVersion = true): void {
-  if (migration.guard) {
-    const { table, column } = migration.guard;
-    if (!tableExists(db, table) || hasColumn(db, table, column)) {
+  const shouldSkip = (): boolean => {
+    if (migration.guard) {
+      const { table, column } = migration.guard;
+      if (!tableExists(db, table) || hasColumn(db, table, column)) {
+        return true;
+      }
+    }
+    if (migration.requiresTable && !tableExists(db, migration.requiresTable)) {
+      return true;
+    }
+    if (migration.guardIndex && hasIndex(db, migration.guardIndex)) {
+      return true;
+    }
+    return false;
+  };
+
+  if (migration.retrofit) {
+    if (shouldSkip()) {
       if (commitVersion) writeMeta(db, 'schema_version', String(migration.version));
       return;
     }
-  }
-  if (migration.requiresTable && !tableExists(db, migration.requiresTable)) {
-    if (commitVersion) writeMeta(db, 'schema_version', String(migration.version));
-    return;
-  }
-  if (migration.guardIndex && hasIndex(db, migration.guardIndex)) {
-    if (commitVersion) writeMeta(db, 'schema_version', String(migration.version));
-    return;
-  }
-
-  if (migration.retrofit) {
     db.pragma('foreign_keys = OFF');
     try {
       db.exec(migration.sql);
@@ -478,7 +482,15 @@ function runMigration(db: Db, migration: Migration, commitVersion = true): void 
     return;
   }
 
+  // Evaluate guards inside `withTx` (`BEGIN IMMEDIATE`) so concurrent processes upgrading
+  // the same SQLite DB serialize cleanly instead of racing on `ALTER TABLE ADD COLUMN`.
   withTx(db, () => {
+    const currentInTx = Number(readMeta(db, 'schema_version') ?? 1);
+    if (currentInTx >= migration.version) return;
+    if (shouldSkip()) {
+      if (commitVersion) writeMeta(db, 'schema_version', String(migration.version));
+      return;
+    }
     db.exec(migration.sql);
     if (commitVersion) writeMeta(db, 'schema_version', String(migration.version));
   });

@@ -162,6 +162,7 @@ export interface ProjectRelation {
   kind: ProjectRelationKind;
   label: string;
   note: string | null;
+  triggers?: string[];
 }
 
 export interface CommitRecord {
@@ -554,6 +555,9 @@ export type RuleDimension = (typeof RULE_DIMENSIONS)[number];
 export const RULE_CONFIDENCES = ['high', 'medium', 'low'] as const;
 export type RuleConfidence = (typeof RULE_CONFIDENCES)[number];
 
+export const RULE_PROPAGATIONS = ['local', 'cross_repo'] as const;
+export type RulePropagation = (typeof RULE_PROPAGATIONS)[number];
+
 export interface RuleCodeRef {
   projectKey?: string;
   path: string;
@@ -565,6 +569,7 @@ export interface Rule {
   id: number;
   projectKey?: string | null;
   dimension?: RuleDimension;
+  propagation?: RulePropagation;
   title: string;
   cue?: string;
   cueGlobs?: string[];
@@ -843,6 +848,7 @@ export interface RuleEvaluation {
   verdict: RuleEvaluationVerdict;
   evidence: string | null;
   evaluatedAt: string | null;
+  isCrossRepo?: boolean;
   createdAt: string;
 }
 

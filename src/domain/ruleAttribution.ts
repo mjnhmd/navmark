@@ -29,6 +29,7 @@ import type {
   RuleEvaluation,
   RuleEvaluationVerdict,
   RuleMountTier,
+  RulePropagation,
 } from './types.js';
 
 export const INLINE_RULE_MAX_COUNT = 3;
@@ -43,6 +44,10 @@ export interface SelectRulesInput {
   targetPaths?: string[];
   maxInlineRules?: number;
   maxInlineChars?: number;
+  propagationOnly?: RulePropagation;
+  excludeGlobal?: boolean;
+  excludeRuleIds?: ReadonlySet<number>;
+  inlineScoreThreshold?: number;
 }
 
 export interface SelectedRulesBundle {
@@ -233,7 +238,12 @@ export function selectRulesForRunContext(db: Db, input: SelectRulesInput): Selec
     };
   }
 
-  const allProjectRules = listRules(db, { status: 'active', projectKey });
+  const allProjectRules = listRules(db, {
+    status: 'active',
+    projectKey,
+    ...(input.propagationOnly ? { propagation: input.propagationOnly } : {}),
+    ...(input.excludeGlobal ? { excludeGlobal: true } : {}),
+  }).filter((r) => !input.excludeRuleIds?.has(r.id));
   const rawQueryRedacted = redactText((input.queryText ?? '').trim());
   const rawQueryLower = rawQueryRedacted.toLowerCase();
   const queryTokens = rawQueryRedacted
@@ -267,6 +277,7 @@ export function selectRulesForRunContext(db: Db, input: SelectRulesInput): Selec
 
   const maxInline = Math.min(Math.max(input.maxInlineRules ?? INLINE_RULE_MAX_COUNT, 0), 5);
   const maxChars = Math.max(input.maxInlineChars ?? INLINE_RULE_MAX_CHARS, 160);
+  const scoreThreshold = input.inlineScoreThreshold ?? INLINE_CUE_SCORE_THRESHOLD;
 
   const inlineRules: Rule[] = [];
   const inlineLines: string[] = [];
@@ -274,7 +285,7 @@ export function selectRulesForRunContext(db: Db, input: SelectRulesInput): Selec
   for (const entry of scored) {
     if (inlineRules.length >= maxInline) break;
     if (
-      entry.cueScore < INLINE_CUE_SCORE_THRESHOLD ||
+      entry.cueScore < scoreThreshold ||
       !entry.hasStrongAnchor ||
       entry.utility <= 0
     ) {
@@ -343,6 +354,7 @@ function mapRuleEvaluation(row: Record<string, unknown>): RuleEvaluation {
     evidence: row.evidence === null || row.evidence === undefined ? null : String(row.evidence),
     evaluatedAt:
       row.evaluated_at === null || row.evaluated_at === undefined ? null : String(row.evaluated_at),
+    isCrossRepo: Number(row.is_cross_repo ?? 0) === 1,
     createdAt: String(row.created_at),
   };
 }
@@ -372,19 +384,22 @@ export function recordRuleInjections(
     inlineRules?: Array<Rule | number>;
     onDemandReadRuleIds?: number[];
     cueScores?: Record<number, number>;
+    crossRepoRuleIds?: Iterable<number>;
   },
 ): RuleEvaluation[] {
   const sessionId = (input.sessionId ?? input.threadId ?? '').trim();
   if (!sessionId) return [];
   const now = nowIso();
   const itemId = input.itemId ?? null;
+  const crossRepoSet = new Set<number>(input.crossRepoRuleIds ?? []);
 
   const insertEval = db.prepare(
-    `INSERT INTO rule_evaluation (rule_id, session_id, item_id, mount_tier, cue_score, actually_read, verdict, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+    `INSERT INTO rule_evaluation (rule_id, session_id, item_id, mount_tier, cue_score, actually_read, is_cross_repo, verdict, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
      ON CONFLICT(rule_id, session_id) DO UPDATE SET
        item_id = COALESCE(excluded.item_id, rule_evaluation.item_id),
-       actually_read = CASE WHEN excluded.actually_read = 1 THEN 1 ELSE rule_evaluation.actually_read END`,
+       actually_read = CASE WHEN excluded.actually_read = 1 THEN 1 ELSE rule_evaluation.actually_read END,
+       is_cross_repo = CASE WHEN excluded.is_cross_repo = 1 THEN 1 ELSE rule_evaluation.is_cross_repo END`,
   );
   const bumpInjected = db.prepare(
     'UPDATE rule SET injected_count = injected_count + 1, last_injected_at = ?, updated_at = ? WHERE id = ?',
@@ -400,7 +415,8 @@ export function recordRuleInjections(
       if (!ruleExists.get(ruleId)) continue;
       const already = Boolean(checkExisting.get(ruleId, sessionId));
       const score = input.cueScores?.[ruleId] ?? 2;
-      insertEval.run(ruleId, sessionId, itemId, 'inline', score, 1, now);
+      const isCrossRepo = crossRepoSet.has(ruleId) ? 1 : 0;
+      insertEval.run(ruleId, sessionId, itemId, 'inline', score, 1, isCrossRepo, now);
       if (!already) bumpInjected.run(now, now, ruleId);
     }
 
@@ -408,7 +424,8 @@ export function recordRuleInjections(
       if (!ruleExists.get(rawId)) continue;
       const already = Boolean(checkExisting.get(rawId, sessionId));
       const score = input.cueScores?.[rawId] ?? 1;
-      insertEval.run(rawId, sessionId, itemId, 'on_demand_read', score, 1, now);
+      const isCrossRepo = crossRepoSet.has(rawId) ? 1 : 0;
+      insertEval.run(rawId, sessionId, itemId, 'on_demand_read', score, 1, isCrossRepo, now);
       if (!already) bumpInjected.run(now, now, rawId);
     }
   });
@@ -568,7 +585,7 @@ export async function evaluateSessionRules(
     }
 
     const overlaps = filesOverlapRuleScope(rule, changedFiles, combinedTraceLower);
-    if (!overlaps && ev.mountTier === 'inline') {
+    if (!overlaps && ev.mountTier === 'inline' && !ev.isCrossRepo) {
       applyVerdict(
         ev,
         'no_effect',
@@ -597,6 +614,12 @@ export async function evaluateSessionRules(
         'Subsequent rework occurred on this item; downgraded prior helped verdict to confounded',
         false,
       );
+      continue;
+    }
+
+    // Cross-repo contract rules whose host-repo cueGlobs naturally do not match primary-repo files
+    // remain pending (never penalized with false_trigger or zero-LLM no_effect decay).
+    if (!overlaps && ev.isCrossRepo) {
       continue;
     }
 

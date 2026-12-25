@@ -1218,6 +1218,9 @@ export function createApiRoutes(db: Db): Hono {
       kind: requiredString(body, 'kind'),
       label: requiredString(body, 'label'),
       note: optionalString(body, 'note'),
+      ...(Array.isArray(body.triggers)
+        ? { triggers: body.triggers.filter((t): t is string => typeof t === 'string') }
+        : {}),
     };
     const save = () => {
       const relation = saveRelation(db, input);

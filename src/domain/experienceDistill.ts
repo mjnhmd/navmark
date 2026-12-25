@@ -50,6 +50,7 @@ import type {
   Rule,
   RuleCodeRef,
   RuleDimension,
+  RulePropagation,
 } from './types.js';
 
 export const EXPERIENCE_RULES_HEADING = '## Confirmed Project Guardrail Rules';
@@ -138,6 +139,7 @@ export function registerDeterministicRule(
   input: {
     projectKey?: string | null;
     dimension?: RuleDimension;
+    propagation?: RulePropagation;
     title: string;
     cue: string;
     cueGlobs?: string[];
@@ -174,6 +176,7 @@ export function registerDeterministicRule(
   return createRule(db, {
     projectKey,
     dimension: input.dimension ?? 'dom',
+    propagation: input.propagation ?? 'local',
     title: redactText(input.title).trim().slice(0, 100),
     cue: redactText(input.cue).trim().slice(0, 140),
     cueGlobs: (input.cueGlobs ?? []).map((g) => redactText(g).trim().slice(0, 80)),
@@ -204,14 +207,15 @@ Rules:
 - Never fabricate filenames, line numbers, or symbols not grounded in the provided materials.`;
 
 const RULE_SYNTHESIS_SYSTEM_PROMPT = `You are a principal software architect synthesizing high-signal, narrow-cue project guardrail rules (INV / DOM) for a SINGLE repository from verified bug root causes.
-High-confidence rules auto-activate immediately and mount via narrow cues; generic textbook advice is strictly rejected.
+High-confidence rules with concrete narrow cues auto-activate immediately; generic textbook advice is strictly rejected.
 Output a single JSON object:
 {
   "rules": [
     {
       "dimension": "dom | inv",
+      "propagation": "local | cross_repo",
       "title": "Concise title naming the exact project pitfall (<=48 chars)",
-      "cue": "Narrow trigger cue: specify WHICH module/component/callback/build script triggers this rule (<=100 chars)",
+      "cue": "Required narrow trigger cue (>=8 chars): specify WHICH module/component/callback/boundary mechanism triggers this rule (<=100 chars)",
       "cueGlobs": ["relative path fragment or core symbol, e.g. src/db/driver.ts, DatabaseSync"],
       "mechanism": "Concrete failure mechanism in this repository (<=140 chars)",
       "scope": "Module or subsystem in this repository (<=60 chars)",
@@ -223,12 +227,13 @@ Output a single JSON object:
   ]
 }
 Hard constraints:
-1. NEVER emit generic textbook advice ("check null", "add logging", "handle concurrency"). Return {"rules":[]} if bugs share no concrete project-specific mechanism.
-2. Mark confidence="high" ONLY when anchored to specific components, protocols, or build invariants of this repository with a narrow cue.
-3. Never duplicate existing active rules or resurrect retired tombstones. sourceBugs must come strictly from input bugItemIds.
-4. Maximum 3 rules per repository.`;
+1. NEVER emit generic textbook advice ("check null", "add logging", "handle concurrency") or unowned GLOBAL catch-all rules. Return {"rules":[]} if bugs share no concrete project-specific mechanism.
+2. Mark propagation="cross_repo" ONLY when this single-project rule defines an external boundary contract that constrains related host/plugin/downstream repositories (e.g. manifest/Info.plist permissions, min OS version, native container lifecycle/orientation/camera/audio bridge, public RPC/MethodChannel/schema contracts). Otherwise ALWAYS set propagation="local".
+3. Mark confidence="high" ONLY when anchored to specific components, protocols, or build invariants of this repository with a concrete non-empty narrow cue (>=8 chars).
+4. Never duplicate existing active rules or resurrect retired tombstones. sourceBugs must come strictly from input bugItemIds.
+5. Maximum 3 rules per repository.`;
 
-const CANDIDATE_REVIEW_SYSTEM_PROMPT = `You are reviewing legacy candidate rules to decide which auto-activate and which retire.
+const CANDIDATE_REVIEW_SYSTEM_PROMPT = `You are reviewing candidate rules to decide which auto-activate and which retire.
 Output a single JSON object:
 {
   "decisions": [
@@ -240,7 +245,7 @@ Output a single JSON object:
     }
   ]
 }
-Retire cross-project catch-all rules, generic textbook platitudes, duplicates, or medium/low confidence entries. Activate only high-confidence single-project rules with concrete module cues and executable actions.`;
+Retire vague multi-project/GLOBAL catch-all rules, generic textbook platitudes, duplicates, or medium/low confidence entries. Activate only high-confidence single-project rules (including single-project boundary contracts with propagation="cross_repo") that have concrete narrow module/mechanism cues (>=8 chars) and executable actions.`;
 
 function parseJsonObject(raw: string): Record<string, unknown> {
   let text = raw.trim();
@@ -567,6 +572,8 @@ export async function reviewPendingCandidateRules(
         id: r.id,
         title: redactText(r.title),
         projectKeys: r.projectKeys ?? [],
+        propagation: r.propagation ?? 'local',
+        cue: redactText(r.cue ?? ''),
         scope: redactText(r.scope ?? ''),
         mechanism: redactText(r.mechanism),
         action: redactText(r.action),
@@ -618,7 +625,12 @@ export async function reviewPendingCandidateRules(
           ? 'High-confidence project-specific guardrail rule'
           : 'Insufficient specificity or confidence';
 
+    const hasValidCue = (rule.cue ?? '').trim().length >= 8;
     if (decision === 'activate' && confidence === 'high' && (rule.projectKeys?.length ?? 0) <= 1) {
+      if (!hasValidCue) {
+        // Keep as candidate waiting for a narrow trigger cue instead of silently activating with empty cue.
+        continue;
+      }
       const updated = confirmRule(db, rule.id, 'ai');
       updated.projectKeys = rule.projectKeys;
       activated.push(updated);
@@ -849,6 +861,10 @@ export async function synthesizeCandidateRules(
       const rawDim =
         typeof rec.dimension === 'string' ? rec.dimension.trim().toLowerCase() : 'dom';
       const dimension: RuleDimension = rawDim === 'inv' ? 'inv' : 'dom';
+      const rawPropagation =
+        typeof rec.propagation === 'string' ? rec.propagation.trim().toLowerCase() : 'local';
+      const propagation: RulePropagation =
+        rawPropagation === 'cross_repo' ? 'cross_repo' : 'local';
       const rawScope =
         typeof rec.scope === 'string' && rec.scope.trim()
           ? redactText(rec.scope.trim()).slice(0, 100)
@@ -859,19 +875,22 @@ export async function synthesizeCandidateRules(
           : `${repoName} · ${rawScope}`
         : repoName;
       const cue =
-        typeof rec.cue === 'string' && rec.cue.trim()
-          ? redactText(rec.cue.trim()).slice(0, 140)
-          : `When modifying ${rawScope || repoName} or investigating related issues`;
+        typeof rec.cue === 'string' ? redactText(rec.cue.trim()).slice(0, 140) : '';
+      const hasValidCue = cue.length >= 8;
       const cueGlobs = Array.isArray(rec.cueGlobs)
         ? rec.cueGlobs
             .filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
             .map((g) => redactText(g.trim()).slice(0, 80))
             .slice(0, 10)
         : [];
-      const evidence =
+      const baseEvidence =
         typeof rec.evidence === 'string' && rec.evidence.trim()
           ? redactText(rec.evidence.trim()).slice(0, 400)
           : `Synthesized from ${repoName} bug root causes.`;
+      const evidence = hasValidCue
+        ? baseEvidence
+        : `${baseEvidence} (Held as candidate: missing narrow trigger cue >= 8 chars.)`.slice(0, 400);
+      const targetStatus: 'active' | 'candidate' = hasValidCue ? 'active' : 'candidate';
       const sourceBugs = Array.isArray(rec.sourceBugs)
         ? [
             ...new Set(
@@ -903,6 +922,7 @@ export async function synthesizeCandidateRules(
         const rule = createRule(db, {
           projectKey,
           dimension,
+          propagation,
           title,
           cue,
           cueGlobs,
@@ -910,10 +930,10 @@ export async function synthesizeCandidateRules(
           mechanism,
           action,
           scope: scope.slice(0, 120),
-          confidence: 'high',
+          confidence: hasValidCue ? 'high' : 'medium',
           sourceBugs,
           evidence,
-          status: 'active',
+          status: targetStatus,
           actor: 'ai',
         });
         rule.projectKeys = [projectKey];
@@ -925,13 +945,16 @@ export async function synthesizeCandidateRules(
           runId: options.runId,
           stage: 'decide',
           module: 'experience',
-          action: 'auto_activate_rule',
+          action: hasValidCue ? 'auto_activate_rule' : 'stage_candidate_rule_missing_cue',
           targetKind: 'rule',
           targetId: `RULE-${rule.id}`,
-          title: `Auto-activated rule #${rule.id} (${repoName}): ${rule.title}`,
+          title: hasValidCue
+            ? `Auto-activated rule #${rule.id} (${repoName}): ${rule.title}`
+            : `Staged candidate rule #${rule.id} (${repoName}, missing narrow cue): ${rule.title}`,
           reason: evidence,
           evidence: [
-            { label: 'Cue', detail: cue },
+            { label: 'Cue', detail: cue || '(empty)' },
+            { label: 'Propagation', detail: propagation },
             { label: 'Source Bugs', detail: sourceBugs.join(', ') },
             { label: 'Action', detail: action },
           ],

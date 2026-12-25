@@ -7,14 +7,17 @@ import { ValidationError } from '../../domain/errors.js';
 import { searchExperience } from '../../domain/experienceSearch.js';
 import { distillExperienceWithPlugins } from '../../server/wave2Bridge.js';
 import { configuredDbPath } from '../../domain/installation.js';
+import { resolveProject } from '../../domain/projects.js';
 import {
+  auditEmptyCueRules,
   confirmRule,
   createRule,
   listRules,
   retireRule,
+  updateRuleCue,
   type RuleStatusFilter,
 } from '../../domain/rules.js';
-import type { RuleDimension } from '../../domain/types.js';
+import type { RuleDimension, RulePropagation } from '../../domain/types.js';
 import {
   getListFlag,
   getNumberFlag,
@@ -87,10 +90,11 @@ export async function runRuleCommand(parsed: ParsedArgs, io: CliIo): Promise<num
       });
       emitOutput(io, jsonMode, { rules }, () =>
         formatTable(
-          ['ID', 'Status', 'Utility', 'Project', 'Title'],
+          ['ID', 'Status', 'Prop', 'Utility', 'Project', 'Title'],
           rules.map((r) => [
             String(r.id),
             r.status,
+            r.propagation ?? 'local',
             String(r.utilityScore),
             r.projectKey ?? 'GLOBAL',
             r.title,
@@ -106,14 +110,26 @@ export async function runRuleCommand(parsed: ParsedArgs, io: CliIo): Promise<num
       const action = getStringFlag(parsed, 'action');
       if (!title || !mechanism || !action) {
         throw new ValidationError(
-          'Usage: navmark rule create --title "<title>" --mechanism "<why>" --action "<do>" [--cue "<narrow-cue>"] [--project <key>] [--active]',
+          'Usage: navmark rule create --title "<title>" --mechanism "<why>" --action "<do>" [--cue "<narrow-cue>"] [--globs a,b] [--project <key>] [--propagation local|cross_repo] [--active]',
         );
       }
       const dimRaw = getStringFlag(parsed, 'dimension', 'dim');
       const dimension: RuleDimension = dimRaw === 'inv' ? 'inv' : 'dom';
+      const propRaw = getStringFlag(parsed, 'propagation');
+      if (propRaw !== undefined && propRaw !== 'local' && propRaw !== 'cross_repo') {
+        throw new ValidationError(
+          `Invalid --propagation '${propRaw}' (expected local | cross_repo)`,
+        );
+      }
+      const propagation: RulePropagation = propRaw === 'cross_repo' ? 'cross_repo' : 'local';
+      const rawProject = getStringFlag(parsed, 'project');
+      const projectKey = rawProject
+        ? (resolveProject(db, rawProject)?.projectKey ?? rawProject)
+        : null;
       const rule = createRule(db, {
-        projectKey: getStringFlag(parsed, 'project') ?? null,
+        projectKey,
         dimension,
+        propagation,
         title,
         cue: getStringFlag(parsed, 'cue'),
         cueGlobs: getListFlag(parsed, 'globs', 'cue-globs'),
@@ -124,7 +140,74 @@ export async function runRuleCommand(parsed: ParsedArgs, io: CliIo): Promise<num
         status: hasFlag(parsed, 'active') ? 'active' : 'candidate',
         actor: 'human',
       });
-      emitOutput(io, jsonMode, { rule }, () => `Created rule #${rule.id} [${rule.status}]: ${rule.title}`);
+      emitOutput(io, jsonMode, { rule }, () =>
+        `Created rule #${rule.id} [${rule.status} · ${rule.propagation ?? 'local'}]: ${rule.title}`,
+      );
+      return 0;
+    }
+
+    if (sub === 'update' || sub === 'set-cue') {
+      const idRaw = rest[0];
+      if (!idRaw) {
+        throw new ValidationError(
+          'Usage: navmark rule update <ruleId> [--cue "..."] [--globs a,b] [--propagation local|cross_repo] [--project <key>] [--note "..."]',
+        );
+      }
+      const hasCue = parsed.flags.has('cue');
+      const hasGlobs = parsed.flags.has('globs') || parsed.flags.has('cue-globs');
+      const propRaw = getStringFlag(parsed, 'propagation');
+      const rawProject = getStringFlag(parsed, 'project');
+      if (!hasCue && !hasGlobs && propRaw === undefined && rawProject === undefined) {
+        throw new ValidationError(
+          'Specify at least one of --cue, --globs, --propagation, or --project',
+        );
+      }
+      if (propRaw !== undefined && propRaw !== 'local' && propRaw !== 'cross_repo') {
+        throw new ValidationError(
+          `Invalid --propagation '${propRaw}' (expected local | cross_repo)`,
+        );
+      }
+      const projectKey =
+        rawProject !== undefined
+          ? (resolveProject(db, rawProject)?.projectKey ?? rawProject)
+          : undefined;
+      const rule = updateRuleCue(db, idRaw, {
+        ...(hasCue ? { cue: getStringFlag(parsed, 'cue') ?? '' } : {}),
+        ...(hasGlobs ? { cueGlobs: getListFlag(parsed, 'globs', 'cue-globs') } : {}),
+        ...(propRaw !== undefined ? { propagation: propRaw as RulePropagation } : {}),
+        ...(projectKey !== undefined ? { projectKey } : {}),
+        note: getStringFlag(parsed, 'note'),
+      });
+      emitOutput(io, jsonMode, { rule }, () =>
+        `Updated rule #${rule.id} [${rule.propagation ?? 'local'} · project=${rule.projectKey ?? 'none'}]: cue="${rule.cue || ''}"`,
+      );
+      return 0;
+    }
+
+    if (sub === 'audit-cues') {
+      const rawProject = getStringFlag(parsed, 'project');
+      const projectKey = rawProject
+        ? (resolveProject(db, rawProject)?.projectKey ?? rawProject)
+        : undefined;
+      const rules = auditEmptyCueRules(db, { projectKey });
+      emitOutput(io, jsonMode, { count: rules.length, rules }, () =>
+        rules.length === 0
+          ? 'All active rules have non-empty narrow trigger cues.'
+          : [
+              `Found ${rules.length} active rule(s) with empty cue:`,
+              formatTable(
+                ['ID', 'Prop', 'Project', 'Title', 'Scope'],
+                rules.map((r) => [
+                  String(r.id),
+                  r.propagation ?? 'local',
+                  r.projectKey ?? (r.projectKeys?.join(',') || '(unbound)'),
+                  r.title,
+                  r.scope ?? '-',
+                ]),
+              ),
+              'Tip: run `navmark rule update <id> --cue "<trigger keywords>" [--propagation cross_repo]`',
+            ].join('\n'),
+      );
       return 0;
     }
 
@@ -160,7 +243,7 @@ export async function runRuleCommand(parsed: ParsedArgs, io: CliIo): Promise<num
     }
 
     throw new ValidationError(
-      `Unknown rule subcommand '${sub}' (expected: list, create, confirm, retire, distill)`,
+      `Unknown rule subcommand '${sub}' (expected: list, create, update, audit-cues, confirm, retire, distill)`,
     );
   } finally {
     db.close();

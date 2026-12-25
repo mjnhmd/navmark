@@ -10,9 +10,15 @@ import { buildItemContext } from '../../domain/itemContext.js';
 import { listItems } from '../../domain/items.js';
 import { searchProjectKnowledge } from '../../domain/knowledgeSearch.js';
 import { resolveProject } from '../../domain/projects.js';
+import {
+  assembleRelatedContext,
+  inferGitDirtyTargetPaths,
+  renderRelatedContextMarkdown,
+  type RelatedContextPayload,
+} from '../../domain/relatedContext.js';
 import { getResumeReport } from '../../domain/resume.js';
 import { drainPendingHookSpoolIfAny } from '../../server/wave2Bridge.js';
-import { getNumberFlag, getStringFlag, hasFlag, type ParsedArgs } from '../args.js';
+import { flagIsFalse, getNumberFlag, getStringFlag, hasFlag, type ParsedArgs } from '../args.js';
 import { emitOutput, type CliIo } from '../output.js';
 
 export async function runResumeCommand(parsed: ParsedArgs, io: CliIo): Promise<number> {
@@ -48,6 +54,8 @@ export async function runContextCommand(parsed: ParsedArgs, io: CliIo): Promise<
   const maxChars = Math.min(Math.max(getNumberFlag(parsed, 'max-chars', 12_000) ?? 12_000, 1000), 60_000);
   const itemId = getStringFlag(parsed, 'item');
   const rawProject = getStringFlag(parsed, 'project');
+  const relatedDisabled =
+    flagIsFalse(parsed, 'related') || getStringFlag(parsed, 'related') === 'off';
   const query = (getStringFlag(parsed, 'q', 'query') ?? parsed.positionals.join(' ')).trim();
 
   const db = openDb(configuredDbPath());
@@ -80,9 +88,11 @@ export async function runContextCommand(parsed: ParsedArgs, io: CliIo): Promise<
     }
 
     const effectiveQuery = query || (itemCtx ? itemId ?? '' : '');
+    const effectiveProjectKey = projectKey ?? itemCtx?.projectKey ?? null;
     let knowledgeHits: unknown[] = [];
     let experienceHits: unknown[] = [];
     let historyHits: unknown[] = [];
+    let relatedContext: RelatedContextPayload | null = null;
 
     if (effectiveQuery) {
       const knowRes = await searchProjectKnowledge(db, {
@@ -144,20 +154,39 @@ export async function runContextCommand(parsed: ParsedArgs, io: CliIo): Promise<
       } catch {
         // non-fatal if no transcripts exist yet
       }
+      if (!relatedDisabled && effectiveProjectKey) {
+        const targetPaths = inferGitDirtyTargetPaths(process.cwd());
+        const relatedRes = assembleRelatedContext(db, {
+          projectKey: effectiveProjectKey,
+          query: effectiveQuery,
+          targetPaths,
+          targetPathsSource: 'git_dirty',
+          maxChars,
+        });
+        relatedContext = relatedRes.relatedContext;
+        if (relatedContext) {
+          sections.push(renderRelatedContextMarkdown(relatedContext));
+        }
+      }
     }
 
     const assembled = sections.join('\n\n').slice(0, maxChars);
     const payload = {
       query: effectiveQuery || null,
-      projectKey: projectKey ?? itemCtx?.projectKey ?? null,
+      projectKey: effectiveProjectKey,
       itemId: itemId ?? null,
       chars: assembled.length,
       maxChars,
       text: assembled,
+      ...(relatedContext ? { relatedContext } : {}),
       counts: {
         knowledge: knowledgeHits.length,
         experience: experienceHits.length,
         history: historyHits.length,
+        relatedRules: relatedContext
+          ? relatedContext.rules.inlineHighMatch.length + relatedContext.rules.onDemandIndex.length
+          : 0,
+        relatedTopics: relatedContext ? relatedContext.topics.length : 0,
       },
     };
 

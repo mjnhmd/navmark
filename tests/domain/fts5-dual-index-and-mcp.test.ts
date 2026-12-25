@@ -44,7 +44,7 @@ describe('Batch 2: FTS5 dual index (Porter + Trigram + RRF + Fuzzy), PPM migrati
     const db = openDb(join(dir, 'navmark.db'));
     try {
       expect(readMeta(db, 'schema_version')).toBe(String(SCHEMA_VERSION));
-      expect(SCHEMA_VERSION).toBe(4);
+      expect(SCHEMA_VERSION).toBe(5);
 
       const proj = addProjectByRemote(db, 'github.com/acme/fts-demo');
       const now = new Date().toISOString();

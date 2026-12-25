@@ -12,6 +12,7 @@ import type {
   RuleCodeRef,
   RuleConfidence,
   RuleDimension,
+  RulePropagation,
   RuleStatus,
 } from './types.js';
 
@@ -45,6 +46,7 @@ interface RuleRow {
   last_helped_at?: string | null;
   negative_fingerprint?: string | null;
   retired_reason?: string | null;
+  propagation?: RulePropagation | null;
   created_at: string;
   updated_at: string;
 }
@@ -156,6 +158,7 @@ function toRule(row: RuleRow): Rule {
   const hurtCount = Number(row.hurt_count ?? 0);
   const inScopeNoEffectCount = Number(row.in_scope_no_effect_count ?? 0);
   const dimension: RuleDimension = row.dimension === 'inv' ? 'inv' : 'dom';
+  const propagation: RulePropagation = row.propagation === 'cross_repo' ? 'cross_repo' : 'local';
   const confidence: RuleConfidence =
     row.confidence === 'high' || row.confidence === 'medium' || row.confidence === 'low'
       ? row.confidence
@@ -166,6 +169,7 @@ function toRule(row: RuleRow): Rule {
     id: row.id,
     projectKey: row.project_key ?? null,
     dimension,
+    propagation,
     title: row.title,
     cue: row.cue ?? '',
     cueGlobs: parseStringList(row.cue_globs_json),
@@ -236,7 +240,12 @@ function projectKeysByBugIds(db: Db, bugIds: string[]): Map<string, string[]> {
 
 export function listRules(
   db: Db,
-  options: { status?: RuleStatusFilter; projectKey?: string } = {},
+  options: {
+    status?: RuleStatusFilter;
+    projectKey?: string;
+    propagation?: RulePropagation;
+    excludeGlobal?: boolean;
+  } = {},
 ): Rule[] {
   const status = options.status ?? 'all';
   const rows =
@@ -249,7 +258,10 @@ export function listRules(
       : db
           .prepare<RuleRow>('SELECT * FROM rule WHERE status = ? ORDER BY updated_at DESC, id DESC')
           .all(status);
-  const rules = rows.map(toRule);
+  let rules = rows.map(toRule);
+  if (options.propagation) {
+    rules = rules.filter((r) => (r.propagation ?? 'local') === options.propagation);
+  }
   const bugProjects = projectKeysByBugIds(
     db,
     rules.flatMap((r) => r.sourceBugs),
@@ -264,12 +276,11 @@ export function listRules(
   }
   if (options.projectKey) {
     const wanted = options.projectKey.trim();
-    return rules.filter(
-      (r) =>
-        r.projectKey === wanted ||
-        r.projectKey === 'GLOBAL' ||
-        (r.projectKeys ?? []).includes(wanted),
-    );
+    return rules.filter((r) => {
+      if (r.projectKey === wanted) return true;
+      if (!options.excludeGlobal && r.projectKey === 'GLOBAL') return true;
+      return (r.projectKeys ?? []).includes(wanted);
+    });
   }
   return rules;
 }
@@ -324,6 +335,7 @@ function requireRule(db: Db, id: number): RuleRow {
 export interface CreateRuleInput {
   projectKey?: string | null;
   dimension?: RuleDimension;
+  propagation?: RulePropagation;
   title: string;
   cue?: string;
   cueGlobs?: string[];
@@ -352,6 +364,7 @@ export function createRule(db: Db, input: CreateRuleInput): Rule {
   const confirmedAt = status === 'active' ? now : null;
   const projectKey = input.projectKey?.trim() || null;
   const dimension: RuleDimension = input.dimension === 'inv' ? 'inv' : 'dom';
+  const propagation: RulePropagation = input.propagation === 'cross_repo' ? 'cross_repo' : 'local';
   const cue = (input.cue ?? '').trim();
   const cueGlobs = [
     ...new Set((input.cueGlobs ?? []).map((g) => g.trim()).filter(Boolean)),
@@ -383,14 +396,15 @@ export function createRule(db: Db, input: CreateRuleInput): Rule {
   const info = db
     .prepare(
       `INSERT INTO rule (
-         project_key, dimension, title, cue, cue_globs_json, code_refs_json,
+         project_key, dimension, propagation, title, cue, cue_globs_json, code_refs_json,
          mechanism, scope, action, confidence, status, source_bugs, evidence,
          confirmed_by, confirmed_at, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       projectKey,
       dimension,
+      propagation,
       title,
       cue,
       JSON.stringify(cueGlobs),
@@ -410,11 +424,44 @@ export function createRule(db: Db, input: CreateRuleInput): Rule {
   return toRule(requireRule(db, Number(info.lastInsertRowid)));
 }
 
+export function updateRulePropagation(
+  db: Db,
+  idOrPrefix: number | string,
+  propagation: RulePropagation,
+): Rule {
+  if (propagation !== 'local' && propagation !== 'cross_repo') {
+    throw new ValidationError(`Invalid rule propagation '${String(propagation)}' (expected local | cross_repo)`);
+  }
+  const row = resolveRule(db, idOrPrefix);
+  const now = nowIso();
+  db.prepare('UPDATE rule SET propagation = ?, updated_at = ? WHERE id = ?').run(
+    propagation,
+    now,
+    row.id,
+  );
+  return toRule(requireRule(db, row.id));
+}
+
 export function updateRuleCue(
   db: Db,
   idOrPrefix: number | string,
-  patch: { cue?: string; cueGlobs?: string[]; note?: string },
+  patch: {
+    cue?: string;
+    cueGlobs?: string[];
+    propagation?: RulePropagation;
+    projectKey?: string | null;
+    note?: string;
+  },
 ): Rule {
+  if (
+    patch.propagation !== undefined &&
+    patch.propagation !== 'local' &&
+    patch.propagation !== 'cross_repo'
+  ) {
+    throw new ValidationError(
+      `Invalid rule propagation '${String(patch.propagation)}' (expected local | cross_repo)`,
+    );
+  }
   const row = resolveRule(db, idOrPrefix);
   const now = nowIso();
   const nextCue = patch.cue !== undefined ? patch.cue.trim() : (row.cue ?? '');
@@ -422,13 +469,41 @@ export function updateRuleCue(
     patch.cueGlobs !== undefined
       ? [...new Set(patch.cueGlobs.map((g) => g.trim()).filter(Boolean))].slice(0, 16)
       : parseStringList(row.cue_globs_json);
+  const nextPropagation: RulePropagation =
+    patch.propagation !== undefined
+      ? patch.propagation
+      : row.propagation === 'cross_repo'
+        ? 'cross_repo'
+        : 'local';
+  const nextProjectKey =
+    patch.projectKey !== undefined ? patch.projectKey?.trim() || null : (row.project_key ?? null);
   const evidence = patch.note
     ? [row.evidence, `Cue narrowed: ${patch.note}`].filter(Boolean).join('\n')
     : row.evidence;
   db.prepare(
-    `UPDATE rule SET cue = ?, cue_globs_json = ?, evidence = ?, updated_at = ? WHERE id = ?`,
-  ).run(nextCue, JSON.stringify(nextGlobs), evidence ?? null, now, row.id);
+    `UPDATE rule
+        SET cue = ?, cue_globs_json = ?, propagation = ?, project_key = ?, evidence = ?, updated_at = ?
+      WHERE id = ?`,
+  ).run(
+    nextCue,
+    JSON.stringify(nextGlobs),
+    nextPropagation,
+    nextProjectKey,
+    evidence ?? null,
+    now,
+    row.id,
+  );
   return toRule(requireRule(db, row.id));
+}
+
+export function auditEmptyCueRules(
+  db: Db,
+  options: { projectKey?: string } = {},
+): Rule[] {
+  return listRules(db, {
+    status: 'active',
+    ...(options.projectKey ? { projectKey: options.projectKey } : {}),
+  }).filter((r) => !(r.cue ?? '').trim());
 }
 
 export function confirmRule(db: Db, idOrPrefix: number | string, actor: Actor = 'human'): Rule {

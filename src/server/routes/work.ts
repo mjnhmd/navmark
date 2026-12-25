@@ -243,6 +243,9 @@ export function createWorkRoutes(db: Db): Hono {
             ) as ProjectRelationKind;
             const note =
               typeof body.note === 'string' ? body.note : body.note === null ? null : old.note;
+            const triggers = Array.isArray(body.triggers)
+              ? body.triggers.filter((t): t is string => typeof t === 'string')
+              : old.triggers;
             db.prepare('DELETE FROM project_relation WHERE id = ?').run(id);
             after = saveRelation(db, {
               sourceProjectKey: source,
@@ -250,6 +253,7 @@ export function createWorkRoutes(db: Db): Hono {
               kind,
               label: body.label,
               note,
+              triggers,
             });
           } else {
             db.prepare('DELETE FROM project_relation WHERE id = ?').run(id);

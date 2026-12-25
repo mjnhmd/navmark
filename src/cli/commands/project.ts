@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs';
 
 import { openDb } from '../../db/index.js';
 import { ValidationError } from '../../domain/errors.js';
+import { listRelations, saveRelation } from '../../domain/graph.js';
 import {
   configuredDbPath,
   configuredProjectRoots,
@@ -189,8 +190,61 @@ export async function runProjectCommand(parsed: ParsedArgs, io: CliIo): Promise<
       throw new ValidationError(`Unknown project commands action '${action}'`);
     }
 
+    if (sub === 'relation' || sub === 'relations') {
+      const action = rest[0] ?? 'list';
+      if (action === 'list' || action === 'ls') {
+        const keyArg = rest[1] ?? getStringFlag(parsed, 'project');
+        const resolved = keyArg ? requireProject(db, keyArg).projectKey : undefined;
+        const relations = listRelations(db, resolved);
+        emitOutput(io, jsonMode, { relations }, () =>
+          formatTable(
+            ['ID', 'Source', 'Kind', 'Target', 'Label', 'Triggers'],
+            relations.map((r) => [
+              String(r.id),
+              r.sourceProjectKey,
+              r.kind,
+              r.targetProjectKey,
+              r.label,
+              (r.triggers ?? []).join(', ') || '-',
+            ]),
+          ),
+        );
+        return 0;
+      }
+      if (action === 'set' || action === 'add') {
+        const sourceKey = rest[1] ?? getStringFlag(parsed, 'source');
+        const targetKey = rest[2] ?? getStringFlag(parsed, 'target');
+        const kind = getStringFlag(parsed, 'kind') ?? 'dependency';
+        const label = getStringFlag(parsed, 'label');
+        if (!sourceKey || !targetKey || !label) {
+          throw new ValidationError(
+            'Usage: navmark project relation set <source> <target> --kind <dependency|implementation|workspace_package> --label <label> [--triggers a,b,c] [--note "..."]',
+          );
+        }
+        const hasTriggersFlag = parsed.flags.has('triggers');
+        const triggers = hasTriggersFlag ? getListFlag(parsed, 'triggers') : undefined;
+        const relation = saveRelation(db, {
+          sourceProjectKey: sourceKey,
+          targetProjectKey: targetKey,
+          kind,
+          label,
+          note: getStringFlag(parsed, 'note'),
+          ...(triggers !== undefined ? { triggers } : {}),
+        });
+        emitOutput(io, jsonMode, { relation }, () =>
+          `Saved relation #${relation.id}: ${relation.sourceProjectKey} (${relation.kind}) -> ${relation.targetProjectKey} [${relation.label}]${
+            (relation.triggers?.length ?? 0) > 0 ? ` triggers=[${relation.triggers!.join(', ')}]` : ''
+          }`,
+        );
+        return 0;
+      }
+      throw new ValidationError(
+        `Unknown project relation action '${action}' (expected: list, set)`,
+      );
+    }
+
     throw new ValidationError(
-      `Unknown project subcommand '${sub}' (expected: list, show, add, sync, commands)`,
+      `Unknown project subcommand '${sub}' (expected: list, show, add, sync, commands, relation)`,
     );
   } finally {
     db.close();

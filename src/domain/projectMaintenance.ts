@@ -1,6 +1,6 @@
 import { withTx, type Db } from '../db/index.js';
 import { ConflictError, NotFoundError, ValidationError } from './errors.js';
-import { listRelations, saveRelation } from './graph.js';
+import { listRelations, normalizeRelationTriggers, saveRelation } from './graph.js';
 import { nowIso } from './ids.js';
 import { reindexItem } from './items.js';
 import { projectSummary, requireProject, setProjectFlags } from './projects.js';
@@ -106,6 +106,7 @@ export interface ProjectRelationInput {
   kind: ProjectRelationKind;
   label: string;
   note?: string | null;
+  triggers?: string[];
 }
 
 function requireRelation(db: Db, id: number): ProjectRelation {
@@ -185,14 +186,20 @@ export function updateProjectRelation(
     ) {
       throw new ValidationError('Target relation already exists');
     }
+    const triggersJson = JSON.stringify(
+      input.triggers !== undefined
+        ? normalizeRelationTriggers(input.triggers)
+        : (old.triggers ?? []),
+    );
     db.prepare(
-      'UPDATE project_relation SET source_project_id = ?, target_project_id = ?, kind = ?, label = ?, note = ? WHERE id = ?',
+      'UPDATE project_relation SET source_project_id = ?, target_project_id = ?, kind = ?, label = ?, note = ?, triggers_json = ? WHERE id = ?',
     ).run(
       sourceProject.id,
       targetProject.id,
       kind,
       label,
       input.note === undefined ? old.note : input.note,
+      triggersJson,
       id,
     );
     const after = requireRelation(db, id);

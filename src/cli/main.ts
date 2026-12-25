@@ -65,11 +65,11 @@ Daily Engineering Workflow:
   worktree <subcommand>   Manage isolated Git worktrees (list, merge <id>, cleanup <id>)
 
 Repositories, Knowledge & Session History:
-  project <subcommand>    Manage repositories (list, show, add, sync, commands)
+  project <subcommand>    Manage repositories (list, show, add, sync, commands, relation)
   sync [roots...]         Re-scan Git repositories, cross-repo dependencies & topic outlines
   knowledge <subcommand>  Search & read project docs and topics (search, sources, read, topics, reindex)
   history <subcommand>    Search & inspect local Claude/Codex transcripts (search, read, wip, how, fix, blame)
-  rule <subcommand>       Manage narrow-cue guardrail rules (list, create, confirm, retire, distill)
+  rule <subcommand>       Manage narrow-cue guardrail rules (list, create, update, audit-cues, confirm, retire, distill)
   exp [--q <query>]       Query active guardrail rules and verified bug root causes
   eval <subcommand>       Inspect/run session evaluations, cross-model blind review & outcomes
 

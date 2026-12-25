@@ -19,11 +19,49 @@ import {
   type UniverseData,
 } from './types.js';
 
+function parseRelationTriggers(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+export function normalizeRelationTriggers(triggers: readonly string[] | undefined): string[] {
+  if (!triggers) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of triggers) {
+    const clean = String(raw).trim().slice(0, 80);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 32) break;
+  }
+  return out;
+}
+
 export function listRelations(db: Db, projectKey?: string): ProjectRelation[] {
-  return db
-    .prepare<ProjectRelation>(
+  const rows = db
+    .prepare<{
+      id: number;
+      sourceProjectKey: string;
+      targetProjectKey: string;
+      kind: ProjectRelationKind;
+      label: string;
+      note: string | null;
+      triggers_json?: string | null;
+    }>(
       `SELECT r.id, s.project_key AS sourceProjectKey, t.project_key AS targetProjectKey,
-              r.kind, r.label, r.note
+              r.kind, r.label, r.note, r.triggers_json
          FROM project_relation r
          JOIN project s ON s.id = r.source_project_id
          JOIN project t ON t.id = r.target_project_id
@@ -31,6 +69,15 @@ export function listRelations(db: Db, projectKey?: string): ProjectRelation[] {
         ORDER BY r.id`,
     )
     .all(...(projectKey ? [projectKey, projectKey] : []));
+  return rows.map((row) => ({
+    id: row.id,
+    sourceProjectKey: row.sourceProjectKey,
+    targetProjectKey: row.targetProjectKey,
+    kind: row.kind,
+    label: row.label,
+    note: row.note,
+    triggers: parseRelationTriggers(row.triggers_json),
+  }));
 }
 
 export function saveRelation(
@@ -41,6 +88,7 @@ export function saveRelation(
     kind: string;
     label: string;
     note?: string | null;
+    triggers?: string[];
   },
 ): ProjectRelation {
   let source = requireProject(db, input.sourceProjectKey);
@@ -61,12 +109,25 @@ export function saveRelation(
   if (kind === 'implementation' && source.id > target.id) {
     [source, target] = [target, source];
   }
+  const hasExplicitTriggers = input.triggers !== undefined;
+  const triggersJson = JSON.stringify(normalizeRelationTriggers(input.triggers));
   db.prepare(
-    `INSERT INTO project_relation (source_project_id, target_project_id, kind, label, note, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)
+    `INSERT INTO project_relation (source_project_id, target_project_id, kind, label, note, triggers_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(source_project_id, target_project_id, kind, label)
-     DO UPDATE SET note = COALESCE(excluded.note, project_relation.note)`,
-  ).run(source.id, target.id, kind, label, input.note ?? null, nowIso());
+     DO UPDATE SET
+       note = COALESCE(excluded.note, project_relation.note),
+       triggers_json = CASE WHEN ? = 1 THEN excluded.triggers_json ELSE project_relation.triggers_json END`,
+  ).run(
+    source.id,
+    target.id,
+    kind,
+    label,
+    input.note ?? null,
+    triggersJson,
+    nowIso(),
+    hasExplicitTriggers ? 1 : 0,
+  );
 
   return listRelations(db, source.projectKey).find(
     (r) =>

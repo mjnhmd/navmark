@@ -9,7 +9,7 @@
  * IMPORTANT (`SQLITE_DQS=0` compliance): All string literals in SQL MUST use single quotes `'...'`.
  */
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 export const HISTORY_SCHEMA_VERSION = 2;
 
 export interface Migration {
@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS project_relation (
   kind              TEXT NOT NULL CHECK (kind IN ('dependency','implementation','workspace_package')),
   label             TEXT NOT NULL,
   note              TEXT,
+  triggers_json     TEXT NOT NULL DEFAULT '[]',
   created_at        TEXT NOT NULL,
   CHECK (source_project_id <> target_project_id),
   UNIQUE (source_project_id, target_project_id, kind, label)
@@ -845,10 +846,12 @@ CREATE TABLE IF NOT EXISTS rule (
   last_helped_at           TEXT,
   negative_fingerprint     TEXT,
   retired_reason           TEXT,
+  propagation              TEXT NOT NULL DEFAULT 'local' CHECK (propagation IN ('local','cross_repo')),
   created_at               TEXT NOT NULL,
   updated_at               TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS rule_project_status_idx ON rule(project_key, status);
+CREATE INDEX IF NOT EXISTS rule_propagation_status_idx ON rule(propagation, status, project_key);
 CREATE INDEX IF NOT EXISTS rule_neg_fp_idx ON rule(negative_fingerprint) WHERE negative_fingerprint IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS rule_evaluation (
@@ -862,6 +865,7 @@ CREATE TABLE IF NOT EXISTS rule_evaluation (
   verdict       TEXT NOT NULL DEFAULT 'pending' CHECK (verdict IN ('pending','helped','hurt','no_effect','confounded')),
   evidence      TEXT,
   evaluated_at  TEXT,
+  is_cross_repo INTEGER NOT NULL DEFAULT 0,
   created_at    TEXT NOT NULL,
   UNIQUE (rule_id, session_id)
 );
@@ -1376,6 +1380,31 @@ export const MIGRATIONS: readonly Migration[] = [
     description: 'Upgrade doc_chunk_fts to porter unicode61 and create doc_chunk_fts_trigram dual index',
     requiresTable: 'doc_chunk',
     sql: DOC_FTS_V4_TABLES_SQL,
+  },
+  {
+    version: 5,
+    description: 'Add propagation boundary column to rule for opt-in cross-repo contract propagation',
+    guard: { table: 'rule', column: 'propagation' },
+    sql: `ALTER TABLE rule ADD COLUMN propagation TEXT NOT NULL DEFAULT 'local' CHECK (propagation IN ('local','cross_repo'));`,
+  },
+  {
+    version: 5,
+    description: 'Create rule_propagation_status_idx index for fast cross-repo rule queries',
+    requiresTable: 'rule',
+    guardIndex: 'rule_propagation_status_idx',
+    sql: `CREATE INDEX IF NOT EXISTS rule_propagation_status_idx ON rule(propagation, status, project_key);`,
+  },
+  {
+    version: 5,
+    description: 'Add optional triggers_json column to project_relation for intent-gated cross-repo routing',
+    guard: { table: 'project_relation', column: 'triggers_json' },
+    sql: `ALTER TABLE project_relation ADD COLUMN triggers_json TEXT NOT NULL DEFAULT '[]';`,
+  },
+  {
+    version: 5,
+    description: 'Add is_cross_repo column to rule_evaluation for cross-repo Darwinian attribution protection',
+    guard: { table: 'rule_evaluation', column: 'is_cross_repo' },
+    sql: `ALTER TABLE rule_evaluation ADD COLUMN is_cross_repo INTEGER NOT NULL DEFAULT 0;`,
   },
 ];
 

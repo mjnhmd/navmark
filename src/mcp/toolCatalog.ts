@@ -62,6 +62,11 @@ export const NAVMARK_MCP_TOOLS: readonly McpToolSchema[] = [
           maximum: 40000,
           description: 'Response character budget (default 12000).',
         },
+        relatedProjects: {
+          type: 'string',
+          enum: ['auto', 'off'],
+          description: 'Intent-gated cross-repo contract routing (default auto).',
+        },
       },
     },
   },
