@@ -22,6 +22,7 @@ import {
   isBlockedByNegativeSample,
   listNegativeSamples,
   negativeSamplesPromptBlock,
+  reconcilePendingWrongRepoSamples,
   recordImplicitNegativeSample,
   recordWrongRepoCorrection,
   upsertLearnedTuningPolicy,
@@ -48,6 +49,7 @@ import {
 import { checkPluginTarget, scaffoldPlugin } from '../../src/plugins/scaffolder.js';
 import type { LearningPolicyAdapter, PluginContext } from '../../src/shared/pluginSdk.js';
 import {
+  cleanupEmptyWrongRepoWorktree,
   runAgentPipeline,
   startManagedRuntimeSession,
   type AgentRuntimePlugin,
@@ -1887,5 +1889,317 @@ describe('Wrong-Repository Detection, Auto-Reroute & Self-Learning Routing Loop'
     } finally {
       dbBudget.close();
     }
+  });
+
+  it('reconciles orphaned pendingReroute samples when outer reroute dies mid-flight and target session settles later', async () => {
+    const repoA = join(tempDir, 'reconcile-a');
+    const repoB = join(tempDir, 'reconcile-b');
+    initGitRepo(repoA, 'https://github.com/acme/pc-shell.git', { 'README.md': 'pc\n' });
+    initGitRepo(repoB, 'https://github.com/acme/classroom-renderer.git', { 'README.md': 'cls\n' });
+
+    const projA = addProjectByRemote(db, 'https://github.com/acme/pc-shell.git');
+    const projB = addProjectByRemote(db, 'https://github.com/acme/classroom-renderer.git');
+    registerCheckout(db, projA.id, repoA);
+    registerCheckout(db, projB.id, repoB);
+
+    const bug = createItem(db, {
+      kind: 'bug',
+      title: 'SimplePPT embedded video pause blocked by bottom toolbar',
+      projects: [projA.projectKey],
+      actor: 'ai',
+    }).item;
+
+    // Simulate outer reroute pipeline launching target session B, then crashing on transient MCP disconnect
+    const crashRt: AgentRuntimePlugin = {
+      id: 'mock-reroute-crash',
+      displayName: 'Mock Reroute Crash',
+      capabilities: {
+        structuredOutput: 'cli_json_schema',
+        supportsResume: false,
+        enforcesReadOnlySandbox: false,
+        openDesktopApp: false,
+        archiveQuotaRelease: false,
+        subSessionRoles: false,
+        externalSessionSync: true,
+        managesOwnWorktree: true,
+      },
+      async probeStatus() {
+        return { installed: true, reachable: true };
+      },
+      async executeStage<T>(req: StageExecutionRequest) {
+        if (req.projectKey === projA.projectKey) {
+          return {
+            externalSessionId: 'orphan-sess-a',
+            structured: {
+              summary: 'Root cause is in classroom-renderer, zero edits in pc-shell',
+              rootCauseMechanism: 'SimplePPT renderer toolbar overlaps pause control',
+              touchedFiles: [],
+              openedRuleIds: [],
+              detours: [],
+              wrongRepository: {
+                detected: true,
+                suggestedProjectKey: projB.projectKey,
+                reason: 'Confirmed SimplePPT video renderer lives in acme/classroom-renderer',
+              },
+            } as unknown as T,
+            rawLastMessage: 'wrong repo',
+            usage: { promptTokens: 50, completionTokens: 20, cachedTokens: 0, estimated: false },
+          };
+        }
+        // Target session B starts in external runtime, then MCP connection drops mid-turn
+        upsertAgentSession(db, {
+          sessionId: 'orphan-sess-b',
+          sessionRole: 'main',
+          runtimePlugin: 'mock-reroute-crash',
+          origin: 'navmark_auto',
+          projectKey: projB.projectKey,
+          cwd: repoB,
+          itemId: bug.id,
+          title: bug.title,
+          status: 'running',
+          settled: false,
+        });
+        req.onStreamEvent?.({
+          kind: 'status',
+          text: 'Started mock-reroute-crash session orphan-sess-b',
+          timestamp: new Date().toISOString(),
+        });
+        throw new Error('Lost connection to local MCP endpoint');
+      },
+    };
+
+    await expect(
+      runAgentPipeline(db, {
+        runtime: crashRt,
+        projectKey: projA.projectKey,
+        repoRoot: repoA,
+        itemId: bug.id,
+        origin: 'navmark_auto',
+        enableForensic: false,
+        enableReview: false,
+        navmarkHome: navHome,
+        homeDir: agentHome,
+        triggerEvolution: false,
+      }),
+    ).rejects.toThrow(/Lost connection to local MCP endpoint/);
+
+    // Verify `reroutedSessionId` was persisted on the pending sample before the crash
+    const pendingSample = listNegativeSamples(db, { module: 'inbox' }).find(
+      (s) => s.targetId === bug.id,
+    );
+    expect(pendingSample?.contextSnapshot.pendingReroute).toBe(true);
+    expect(pendingSample?.contextSnapshot.reroutedSessionId).toBe('orphan-sess-b');
+
+    // While B is still running (settled=0), sample remains pending and invisible to prompt/policy
+    expect(reconcilePendingWrongRepoSamples(db)).toEqual({ confirmed: 0, disputed: 0 });
+    expect(negativeSamplesPromptBlock(db, 'inbox')).toBe('');
+    expect(listTuningNotes(db, { category: 'project_mapping' })).toHaveLength(0);
+
+    // Once B finishes and settles as `idle`, patrol reconciles and promotes the verified routing rule
+    updateAgentSessionStatus(db, 'orphan-sess-b', { status: 'idle', settled: true });
+    const patrol = await runSelfHealPatrol(db, { trigger: 'manual' });
+    expect(patrol.issues.some((i) => i.code === 'pending_reroute_reconciled')).toBe(true);
+    expect(negativeSamplesPromptBlock(db, 'inbox')).toContain('classroom-renderer');
+    expect(listTuningNotes(db, { category: 'project_mapping' })).toHaveLength(1);
+
+    // Legacy sample without `reroutedSessionId` in snapshot: falls back to itemId + toProjectKey
+    const legacyBug = createItem(db, {
+      kind: 'bug',
+      title: 'Legacy orphaned reroute sample',
+      projects: [projB.projectKey],
+      actor: 'ai',
+    }).item;
+    const legacyCorr = recordWrongRepoCorrection(db, {
+      fromProjectKey: 'github.com/acme/legacy-a',
+      toProjectKey: projB.projectKey,
+      sourceRef: 'reroute:legacy-sess-a',
+      itemId: legacyBug.id,
+      title: legacyBug.title,
+      reason: 'Target code lives in classroom-renderer',
+      evidenceVerified: false,
+      pendingReroute: true,
+      skipConsolidate: true,
+    });
+    // Failed target session MUST NOT confirm pending sample
+    upsertAgentSession(db, {
+      sessionId: 'legacy-sess-b-failed',
+      sessionRole: 'main',
+      runtimePlugin: 'kettu',
+      origin: 'navmark_auto',
+      projectKey: projB.projectKey,
+      cwd: repoB,
+      itemId: legacyBug.id,
+      title: legacyBug.title,
+      status: 'failed',
+      settled: true,
+    });
+    expect(reconcilePendingWrongRepoSamples(db)).toEqual({ confirmed: 0, disputed: 0 });
+
+    // Ping-pong target session settled as `wrong_repo` MUST mark sample disputed
+    upsertAgentSession(db, {
+      sessionId: 'legacy-sess-b-pingpong',
+      sessionRole: 'main',
+      runtimePlugin: 'kettu',
+      origin: 'navmark_auto',
+      projectKey: projB.projectKey,
+      cwd: repoB,
+      itemId: legacyBug.id,
+      title: legacyBug.title,
+      status: 'wrong_repo',
+      settled: true,
+    });
+    expect(reconcilePendingWrongRepoSamples(db)).toEqual({ confirmed: 0, disputed: 1 });
+    const updatedLegacy = listNegativeSamples(db, { module: 'inbox' }).find(
+      (s) => s.id === legacyCorr.sample.id,
+    );
+    expect(updatedLegacy?.contextSnapshot.disputed).toBe(true);
+    expect(updatedLegacy?.contextSnapshot.pendingReroute).toBe(false);
+  });
+
+  it('auto-removes empty external worktree on wrong_repo exit while preserving dirty or committed worktrees', async () => {
+    const repoA = join(tempDir, 'wt-clean-a');
+    const repoB = join(tempDir, 'wt-clean-b');
+    initGitRepo(repoA, 'https://github.com/acme/wt-wrong.git', { 'README.md': 'a\n' });
+    initGitRepo(repoB, 'https://github.com/acme/wt-right.git', { 'README.md': 'b\n' });
+
+    const projA = addProjectByRemote(db, 'https://github.com/acme/wt-wrong.git');
+    const projB = addProjectByRemote(db, 'https://github.com/acme/wt-right.git');
+    registerCheckout(db, projA.id, repoA);
+    registerCheckout(db, projB.id, repoB);
+
+    const extWtPath = join(tempDir, 'wt-clean-a-kettu-mission-bug-163');
+    const extBranch = 'kettu/mission-bug-163-empty';
+    const addWt = spawnSync('git', ['worktree', 'add', '-b', extBranch, extWtPath, 'HEAD'], {
+      cwd: repoA,
+      encoding: 'utf8',
+    });
+    expect(addWt.status).toBe(0);
+    expect(existsSync(extWtPath)).toBe(true);
+
+    const extRt: AgentRuntimePlugin = {
+      id: 'mock-ext-wt-rt',
+      displayName: 'Mock External Worktree Runtime',
+      capabilities: {
+        structuredOutput: 'cli_json_schema',
+        supportsResume: false,
+        enforcesReadOnlySandbox: false,
+        openDesktopApp: false,
+        archiveQuotaRelease: false,
+        subSessionRoles: false,
+        externalSessionSync: true,
+        managesOwnWorktree: true,
+      },
+      async probeStatus() {
+        return { installed: true, reachable: true };
+      },
+      async executeStage<T>(req: StageExecutionRequest) {
+        if (req.projectKey === projA.projectKey) {
+          return {
+            externalSessionId: 'ext-wt-sess-a',
+            worktreePathOverride: extWtPath,
+            structured: {
+              summary: 'Wrong repo, belongs to wt-right',
+              rootCauseMechanism: 'Code lives in wt-right',
+              touchedFiles: [],
+              openedRuleIds: [],
+              detours: [],
+              wrongRepository: {
+                detected: true,
+                suggestedProjectKey: projB.projectKey,
+                reason: 'Confirmed code belongs to acme/wt-right rather than acme/wt-wrong.',
+              },
+            } as unknown as T,
+            rawLastMessage: 'wrong repo',
+            usage: { promptTokens: 40, completionTokens: 20, cachedTokens: 0, estimated: false },
+          };
+        }
+        return {
+          externalSessionId: 'ext-wt-sess-b',
+          structured: {
+            summary: 'Fixed in wt-right',
+            rootCauseMechanism: 'Applied fix in wt-right',
+            touchedFiles: [],
+            openedRuleIds: [],
+            detours: [],
+          } as unknown as T,
+          rawLastMessage: 'fixed',
+          usage: { promptTokens: 40, completionTokens: 20, cachedTokens: 0, estimated: false },
+        };
+      },
+    };
+
+    const res = await runAgentPipeline(db, {
+      runtime: extRt,
+      projectKey: projA.projectKey,
+      repoRoot: repoA,
+      origin: 'navmark_auto',
+      enableForensic: false,
+      enableReview: false,
+      navmarkHome: navHome,
+      homeDir: agentHome,
+      triggerEvolution: false,
+    });
+    expect(res.status).toBe('rerouted');
+    expect(existsSync(extWtPath)).toBe(false);
+    const branchCheck = spawnSync('git', ['rev-parse', '--verify', `refs/heads/${extBranch}`], {
+      cwd: repoA,
+      encoding: 'utf8',
+    });
+    expect(branchCheck.status).not.toBe(0);
+
+    // Safety guard: dirty worktree and worktree with an extra commit MUST NOT be removed
+    const baseHead = spawnSync('git', ['rev-parse', 'HEAD'], {
+      cwd: repoA,
+      encoding: 'utf8',
+    }).stdout.trim();
+
+    const dirtyWtPath = join(tempDir, 'wt-dirty-keep');
+    expect(
+      spawnSync('git', ['worktree', 'add', '-b', 'kettu/dirty-keep', dirtyWtPath, 'HEAD'], {
+        cwd: repoA,
+        encoding: 'utf8',
+      }).status,
+    ).toBe(0);
+    writeFileSync(join(dirtyWtPath, 'untracked.txt'), 'keep me\n', 'utf8');
+    const dirtyRes = await cleanupEmptyWrongRepoWorktree(db, {
+      repoRoot: repoA,
+      worktreePath: dirtyWtPath,
+      branch: 'kettu/dirty-keep',
+      baseSha: baseHead,
+    });
+    expect(dirtyRes.cleaned).toBe(false);
+    expect(dirtyRes.skippedReason).toBe('dirty_worktree');
+    expect(existsSync(dirtyWtPath)).toBe(true);
+
+    const committedWtPath = join(tempDir, 'wt-committed-keep');
+    expect(
+      spawnSync('git', ['worktree', 'add', '-b', 'kettu/committed-keep', committedWtPath, 'HEAD'], {
+        cwd: repoA,
+        encoding: 'utf8',
+      }).status,
+    ).toBe(0);
+    writeFileSync(join(committedWtPath, 'extra.txt'), 'committed work\n', 'utf8');
+    expect(spawnSync('git', ['add', 'extra.txt'], { cwd: committedWtPath }).status).toBe(0);
+    expect(
+      spawnSync('git', ['commit', '-m', 'keep commit'], { cwd: committedWtPath }).status,
+    ).toBe(0);
+    const committedRes = await cleanupEmptyWrongRepoWorktree(db, {
+      repoRoot: repoA,
+      worktreePath: committedWtPath,
+      branch: 'kettu/committed-keep',
+      baseSha: baseHead,
+    });
+    expect(committedRes.cleaned).toBe(false);
+    expect(committedRes.skippedReason).toBe('has_unmerged_commits');
+    expect(existsSync(committedWtPath)).toBe(true);
+
+    // Primary checkout MUST NEVER be removed
+    const primaryRes = await cleanupEmptyWrongRepoWorktree(db, {
+      repoRoot: repoA,
+      worktreePath: repoA,
+      baseSha: baseHead,
+    });
+    expect(primaryRes.cleaned).toBe(false);
+    expect(primaryRes.skippedReason).toBe('primary_checkout');
   });
 });

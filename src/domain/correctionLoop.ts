@@ -386,6 +386,144 @@ export interface RecordWrongRepoCorrectionInput {
   userTag?: string | null;
 }
 
+export function attachPendingRerouteSession(
+  db: Db,
+  sampleId: number,
+  reroutedSessionId: string,
+): void {
+  const sid = reroutedSessionId.trim();
+  if (!sid) return;
+  const row = db
+    .prepare<{ context_snapshot: string }>(
+      'SELECT context_snapshot FROM negative_sample WHERE id = ?',
+    )
+    .get(sampleId);
+  if (!row) return;
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = JSON.parse(row.context_snapshot || '{}') as Record<string, unknown>;
+  } catch {
+    parsed = {};
+  }
+  if (parsed.reroutedSessionId === sid) return;
+  parsed.reroutedSessionId = sid;
+  db.prepare(
+    'UPDATE negative_sample SET context_snapshot = ?, updated_at = ? WHERE id = ?',
+  ).run(JSON.stringify(parsed), nowIso(), sampleId);
+}
+
+const ACCEPTED_REROUTE_SESSION_STATUSES = new Set([
+  'completed',
+  'idle',
+  'archived',
+  'readonly_completed',
+]);
+
+/**
+ * Reconcile `pendingReroute = true` wrong-repo samples whose outer reroute pipeline died
+ * mid-flight (e.g. transient runtime/MCP disconnect) after the target-repo session already
+ * launched and eventually settled.
+ *
+ * Strictly preserves ping-pong & circuit-breaker safety:
+ * - Unsettled sessions or failed / circuit_broken / superseded sessions remain pending.
+ * - Target sessions settled with `wrong_repo` mark the original sample `disputed = true`.
+ * - Target sessions settled cleanly (`completed` / `idle` / `archived`) confirm the sample.
+ */
+export function reconcilePendingWrongRepoSamples(db: Db): {
+  confirmed: number;
+  disputed: number;
+} {
+  const rows = db
+    .prepare<{
+      id: number;
+      context_snapshot: string;
+      created_at: string;
+    }>(
+      `SELECT id, context_snapshot, created_at
+         FROM negative_sample
+        WHERE module = 'inbox'
+          AND active = 1
+          AND source_kind = 'wrong_repo_reroute'
+          AND COALESCE(json_extract(context_snapshot, '$.pendingReroute'), 0) = 1
+          AND COALESCE(json_extract(context_snapshot, '$.disputed'), 0) = 0
+        ORDER BY id ASC`,
+    )
+    .all();
+
+  let confirmed = 0;
+  let disputed = 0;
+
+  for (const row of rows) {
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = JSON.parse(row.context_snapshot || '{}') as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    const reroutedSessionId =
+      typeof parsed.reroutedSessionId === 'string' && parsed.reroutedSessionId.trim()
+        ? parsed.reroutedSessionId.trim()
+        : null;
+    const itemId =
+      typeof parsed.itemId === 'string' && parsed.itemId.trim() ? parsed.itemId.trim() : null;
+    const toProjectKey =
+      typeof parsed.toProjectKey === 'string' && parsed.toProjectKey.trim()
+        ? parsed.toProjectKey.trim()
+        : null;
+
+    type TargetSessionRow = {
+      session_id: string;
+      status: string;
+      settled: number;
+    };
+
+    let target: TargetSessionRow | undefined;
+    if (reroutedSessionId) {
+      target = db
+        .prepare<TargetSessionRow>(
+          `SELECT session_id, status, settled
+             FROM agent_session
+            WHERE session_id = ?
+            LIMIT 1`,
+        )
+        .get(reroutedSessionId);
+    } else if (itemId && toProjectKey) {
+      target = db
+        .prepare<TargetSessionRow>(
+          `SELECT session_id, status, settled
+             FROM agent_session
+            WHERE item_id = ?
+              AND project_key = ?
+              AND session_role = 'main'
+              AND created_at >= ?
+            ORDER BY settled DESC, updated_at DESC, created_at DESC, rowid DESC
+            LIMIT 1`,
+        )
+        .get(itemId, toProjectKey, row.created_at);
+    }
+
+    if (!target || Number(target.settled) !== 1) continue;
+
+    if (target.status === 'wrong_repo') {
+      markWrongRepoSampleDisputed(
+        db,
+        Number(row.id),
+        `Ping-pong disputed on reconciliation: target session ${target.session_id} also settled as wrong_repo`,
+      );
+      disputed += 1;
+    } else if (ACCEPTED_REROUTE_SESSION_STATUSES.has(target.status)) {
+      if (!reroutedSessionId) {
+        attachPendingRerouteSession(db, Number(row.id), target.session_id);
+      }
+      confirmWrongRepoSample(db, Number(row.id));
+      confirmed += 1;
+    }
+  }
+
+  return { confirmed, disputed };
+}
+
 export function confirmWrongRepoSample(db: Db, sampleId: number): void {
   const row = db
     .prepare<{ context_snapshot: string }>(
@@ -1018,6 +1156,7 @@ export function consolidateNegativeSamples(
   minClusterSize = 3,
   pluginRules: readonly RegisteredConsolidationRule[] = [],
 ): number {
+  reconcilePendingWrongRepoSamples(db);
   let consolidated = consolidatePluginLearningRules(db, pluginRules);
   consolidated += consolidateWrongRepoPolicies(db);
 

@@ -36,6 +36,7 @@ import {
 import {
   consolidateNegativeSamples,
   persistPluginLearningDrafts,
+  reconcilePendingWrongRepoSamples,
   type RegisteredConsolidationRule,
 } from './correctionLoop.js';
 import { recoverRunningDocDigests } from './docDigest.js';
@@ -530,6 +531,25 @@ export async function runSelfHealPatrol(
         rule,
       })),
     );
+    try {
+      const reconciled = reconcilePendingWrongRepoSamples(db);
+      const reconciledTotal = reconciled.confirmed + reconciled.disputed;
+      if (reconciledTotal > 0) {
+        autoFixedCount += reconciledTotal;
+        issues.push({
+          code: 'pending_reroute_reconciled',
+          tier: 1,
+          severity: 'info',
+          title: `Reconciled ${reconciledTotal} orphaned pending-reroute sample(s)`,
+          detail: `confirmed=${reconciled.confirmed}, disputed=${reconciled.disputed}`,
+          action: 'auto_fixed',
+          fixedCount: reconciledTotal,
+        });
+      }
+    } catch {
+      // non-fatal on minimal fixtures
+    }
+
     try {
       const consolidatedCount = consolidateNegativeSamples(db, 3, pluginConsolidationRules);
       if (consolidatedCount > 0) {

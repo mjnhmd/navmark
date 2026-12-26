@@ -209,6 +209,131 @@ export async function sweepFinishedCleanWorktrees(
 }
 
 /**
+ * Safely remove an isolated Git worktree left behind by a zero-change `wrong_repo` exit.
+ *
+ * Works for both NavMark-managed worktrees and external-runtime worktrees (e.g. Kettu).
+ * Hard safety invariants:
+ * - Never touches the primary repo checkout (`worktreePath === repoRoot`).
+ * - Never removes a worktree with uncommitted/untracked files.
+ * - Never removes a worktree that has any commit ahead of `baseSha` (or `managedWorktree.baseBranch`),
+ *   or when no verifiable base ref exists.
+ * - Only deletes the temporary local branch if it is an isolated runtime branch (`kettu/` / `navmark/`
+ *   or the managed worktree's own branch), not checked out in the main repo, and points to the exact
+ *   same commit SHA as the verified base ref.
+ */
+export async function cleanupEmptyWrongRepoWorktree(
+  db: Db,
+  params: {
+    repoRoot: string;
+    worktreePath: string | null | undefined;
+    branch?: string | null;
+    baseSha?: string | null;
+    managedWorktree?: ManagedWorktreeRecord | null;
+    reason?: string;
+  },
+): Promise<{ cleaned: boolean; branchDeleted: boolean; skippedReason?: string }> {
+  const rawWt = params.worktreePath?.trim();
+  if (!rawWt) return { cleaned: false, branchDeleted: false, skippedReason: 'no_worktree' };
+
+  const resolvedRepo = resolve(params.repoRoot);
+  const resolvedWt = resolve(rawWt);
+  if (resolvedWt === resolvedRepo) {
+    return { cleaned: false, branchDeleted: false, skippedReason: 'primary_checkout' };
+  }
+
+  const reason = params.reason ?? 'Auto-removed empty worktree after wrong_repo exit';
+
+  if (!existsSync(resolvedWt)) {
+    if (params.managedWorktree) {
+      await cleanupManagedWorktree(db, params.managedWorktree.id, { reason });
+    }
+    return { cleaned: false, branchDeleted: false, skippedReason: 'already_absent' };
+  }
+
+  const dirty = await listDirtyFiles(resolvedWt);
+  if (dirty.length > 0) {
+    return { cleaned: false, branchDeleted: false, skippedReason: 'dirty_worktree' };
+  }
+
+  const baseRef = params.baseSha?.trim() || params.managedWorktree?.baseBranch?.trim() || null;
+  if (!baseRef) {
+    return { cleaned: false, branchDeleted: false, skippedReason: 'missing_base_ref' };
+  }
+
+  const baseCommitRes = await execGitAsync(resolvedWt, ['rev-parse', '--verify', `${baseRef}^{commit}`], 4000);
+  const headCommitRes = await execGitAsync(resolvedWt, ['rev-parse', '--verify', 'HEAD^{commit}'], 4000);
+  if (!baseCommitRes.ok || !headCommitRes.ok) {
+    return { cleaned: false, branchDeleted: false, skippedReason: 'unverifiable_commits' };
+  }
+  const baseCommitSha = baseCommitRes.stdout.trim();
+  const headCommitSha = headCommitRes.stdout.trim();
+
+  const aheadRes = await execGitAsync(
+    resolvedWt,
+    ['rev-list', '--count', `${baseCommitSha}..${headCommitSha}`],
+    4000,
+  );
+  const aheadCount = aheadRes.ok ? Number.parseInt(aheadRes.stdout.trim(), 10) : Number.NaN;
+  if (!Number.isFinite(aheadCount) || aheadCount !== 0) {
+    return { cleaned: false, branchDeleted: false, skippedReason: 'has_unmerged_commits' };
+  }
+
+  const branchRes = await execGitAsync(resolvedWt, ['symbolic-ref', '--short', 'HEAD'], 4000);
+  const detectedBranch =
+    branchRes.ok && branchRes.stdout.trim()
+      ? branchRes.stdout.trim()
+      : params.branch?.trim() || params.managedWorktree?.branch?.trim() || null;
+
+  let removed = false;
+  if (params.managedWorktree) {
+    try {
+      const updated = await cleanupManagedWorktree(db, params.managedWorktree.id, {
+        force: false,
+        reason,
+      });
+      removed = updated.status === 'cleaned' || !existsSync(resolvedWt);
+    } catch {
+      return { cleaned: false, branchDeleted: false, skippedReason: 'managed_cleanup_failed' };
+    }
+  } else {
+    const rmRes = await execGitAsync(resolvedRepo, ['worktree', 'remove', resolvedWt], 10_000);
+    removed = rmRes.ok && !existsSync(resolvedWt);
+    if (!removed) {
+      return { cleaned: false, branchDeleted: false, skippedReason: 'git_worktree_remove_failed' };
+    }
+  }
+
+  let branchDeleted = false;
+  const isEphemeralBranch = Boolean(
+    detectedBranch &&
+      (params.managedWorktree?.branch === detectedBranch ||
+        detectedBranch.startsWith('kettu/') ||
+        detectedBranch.startsWith('navmark/')),
+  );
+  if (removed && detectedBranch && isEphemeralBranch) {
+    const mainHeadBranchRes = await execGitAsync(
+      resolvedRepo,
+      ['symbolic-ref', '--short', 'HEAD'],
+      4000,
+    );
+    const mainBranch = mainHeadBranchRes.ok ? mainHeadBranchRes.stdout.trim() : null;
+    if (mainBranch !== detectedBranch) {
+      const branchTipRes = await execGitAsync(
+        resolvedRepo,
+        ['rev-parse', '--verify', `refs/heads/${detectedBranch}`],
+        4000,
+      );
+      if (branchTipRes.ok && branchTipRes.stdout.trim() === baseCommitSha) {
+        const delRes = await execGitAsync(resolvedRepo, ['branch', '-D', detectedBranch], 5000);
+        branchDeleted = delRes.ok;
+      }
+    }
+  }
+
+  return { cleaned: removed, branchDeleted };
+}
+
+/**
  * Acquire an execution workspace for an active `AgentRuntimePlugin` pipeline run.
  */
 export async function acquireExecutionWorkspace(

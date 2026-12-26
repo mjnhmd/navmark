@@ -57,6 +57,7 @@ export {
 
 export {
   acquireExecutionWorkspace,
+  cleanupEmptyWrongRepoWorktree,
   cleanupManagedWorktree,
   DEFAULT_WORKTREE_POLICY,
   getWorktreePolicy,

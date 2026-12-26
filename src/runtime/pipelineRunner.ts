@@ -30,6 +30,7 @@ import {
   startAutomationRun,
 } from '../domain/automationAudit.js';
 import {
+  attachPendingRerouteSession,
   confirmWrongRepoSample,
   consolidatePluginLearningRules,
   consolidateWrongRepoPolicies,
@@ -117,6 +118,7 @@ import {
 } from './schemas.js';
 import {
   acquireExecutionWorkspace,
+  cleanupEmptyWrongRepoWorktree,
   type AcquiredExecutionWorkspace,
 } from './worktreeManager.js';
 import {
@@ -1371,6 +1373,25 @@ export async function runAgentPipeline(
         },
       );
 
+      let emptyWorktreeCleaned = false;
+      let emptyWorktreeBranchDeleted = false;
+      if (workspace.worktreePath) {
+        try {
+          const cleanupRes = await cleanupEmptyWrongRepoWorktree(db, {
+            repoRoot: workspace.repoRoot,
+            worktreePath: workspace.worktreePath,
+            branch: workspace.branch,
+            baseSha: (params.preRunmark ?? runCtx.preRunmark)?.headSha ?? null,
+            managedWorktree: workspace.managedWorktree,
+            reason: `Auto-removed empty worktree after wrong_repo exit (${options.projectKey}${resolvedTarget ? ` -> ${resolvedTarget.projectKey}` : ''})`,
+          });
+          emptyWorktreeCleaned = cleanupRes.cleaned;
+          emptyWorktreeBranchDeleted = cleanupRes.branchDeleted;
+        } catch {
+          // non-fatal: leave worktree intact if cleanup hits an unexpected git error
+        }
+      }
+
       const totalRuntimeTokens = turnUsages.reduce((acc, u) => acc + (u.totalTokens ?? 0), 0);
       recordAutomationStep(db, {
         runId,
@@ -1390,6 +1411,8 @@ export async function runAgentPipeline(
           negativeSampleId: correctionSampleId,
           consolidatedNoteId,
           fromStage: params.fromStage,
+          emptyWorktreeCleaned,
+          emptyWorktreeBranchDeleted,
         },
         model: options.model ?? runtime.id,
         totalTokens: totalRuntimeTokens,
@@ -1462,6 +1485,13 @@ export async function runAgentPipeline(
           rerouteDepth: rerouteDepth + 1,
           allowAutoReroute: false,
           onMainSessionStarted: (nextSid) => {
+            if (correctionSampleId !== null && nextSid) {
+              try {
+                attachPendingRerouteSession(db, correctionSampleId, nextSid);
+              } catch {
+                // non-fatal
+              }
+            }
             bindInboxToReroutedSession(nextSid);
             options.onMainSessionStarted?.(nextSid);
           },
