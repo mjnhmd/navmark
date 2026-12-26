@@ -15,8 +15,10 @@
  *     weight 2 each (same source file shares one dedup bucket so path + basename never double-count).
  *   - Strong threshold: score >= 4 (blocks duplicate auto-dispatch).
  *   - Weak band: 2 <= score < 4 (non-blocking audit hint; avoids false positives).
- * - Scope-aware: prioritizes same project + `project_relation` linked projects; excludes
- *   `failed` / `wrong_repo` / `archived` / `superseded` and passive hook observation sessions.
+ * - Scope-aware: restricts dedup matches to same project, `project_relation` linked
+ *   projects, or sessions without project metadata (`unknown`); excludes unrelated
+ *   repositories (`other_project`), `failed` / `wrong_repo` / `archived` / `superseded`,
+ *   and passive hook observation sessions.
  */
 
 import { basename, resolve, sep } from 'node:path';
@@ -250,6 +252,7 @@ const GENERIC_FILE_STEMS = new Set([
 ]);
 
 const TICKET_KEY_RE = /(?<![A-Za-z0-9_-])([A-Z][A-Z0-9_]{1,15}-\d{2,7})(?![A-Za-z0-9_-])/g;
+const NAVMARK_ITEM_ID_RE = /^(?:BUG|REQ)-\d{2,7}$/i;
 const COMMIT_SHA_RE =
   /(?<![A-Za-z0-9_#-])([0-9a-f]{7,40})(?![A-Za-z0-9_-])/gi;
 const BRANCH_NAME_RE =
@@ -366,7 +369,10 @@ export function extractBranchCandidates(texts: readonly (string | null | undefin
  */
 export function extractHighSignalAnchors(
   texts: readonly (string | null | undefined)[],
-  options: { explicitTrackerKey?: string | null } = {},
+  options: {
+    explicitItemId?: string | null;
+    explicitTrackerKey?: string | null;
+  } = {},
 ): HighSignalAnchor[] {
   const byKey = new Map<string, HighSignalAnchor>();
 
@@ -377,10 +383,29 @@ export function extractHighSignalAnchors(
     }
   };
 
+  let explicitItemIdNorm: string | null = null;
+  if (options.explicitItemId?.trim()) {
+    const norm = options.explicitItemId.trim().toUpperCase();
+    if (/^[A-Z][A-Z0-9_]{1,15}-\d{1,7}$/.test(norm)) {
+      explicitItemIdNorm = norm;
+      addAnchor({
+        kind: 'ticket_key',
+        value: norm.toLowerCase(),
+        raw: norm,
+        weight: 4,
+        bucket: `ticket:${norm.toLowerCase()}`,
+      });
+    }
+  }
+
+  let explicitTrackerKeyNorm: string | null = null;
+  let explicitTrackerPrefix: string | null = null;
   if (options.explicitTrackerKey?.trim()) {
     const raw = options.explicitTrackerKey.trim();
     const norm = raw.toUpperCase();
     if (/^[A-Z][A-Z0-9_]{1,15}-\d{1,7}$/.test(norm)) {
+      explicitTrackerKeyNorm = norm;
+      explicitTrackerPrefix = norm.split('-')[0] ?? null;
       addAnchor({
         kind: 'ticket_key',
         value: norm.toLowerCase(),
@@ -398,14 +423,27 @@ export function extractHighSignalAnchors(
     // 1. Ticket / Item keys (KESUPPORT-1234, BUG-0155, XIAOBANKE-89)
     for (const m of cleaned.matchAll(TICKET_KEY_RE)) {
       const token = (m[1] ?? '').trim();
-      const prefix = token.split('-')[0] ?? '';
-      if (!token || NON_TICKET_PREFIXES.has(prefix.toUpperCase())) continue;
+      const tokenNorm = token.toUpperCase();
+      const prefix = tokenNorm.split('-')[0] ?? '';
+      if (!token || NON_TICKET_PREFIXES.has(prefix)) continue;
+      // Ignore foreign NavMark item IDs (e.g. BUG-0163 mentioned in contrast when dispatching BUG-0164).
+      if (explicitItemIdNorm && NAVMARK_ITEM_ID_RE.test(tokenNorm) && tokenNorm !== explicitItemIdNorm) {
+        continue;
+      }
+      // Ignore different ticket numbers under the same external tracker prefix as explicitTrackerKey.
+      if (
+        explicitTrackerPrefix &&
+        prefix === explicitTrackerPrefix &&
+        tokenNorm !== explicitTrackerKeyNorm
+      ) {
+        continue;
+      }
       addAnchor({
         kind: 'ticket_key',
-        value: token.toLowerCase(),
+        value: tokenNorm.toLowerCase(),
         raw: token,
         weight: 4,
-        bucket: `ticket:${token.toLowerCase()}`,
+        bucket: `ticket:${tokenNorm.toLowerCase()}`,
       });
     }
 
@@ -551,7 +589,6 @@ function matchAnchorsAgainstCandidate(
   targetAnchors: readonly HighSignalAnchor[],
   candidateAnchors: readonly HighSignalAnchor[],
   candidateRawLower: string,
-  options: { crossUnrelatedProject: boolean },
 ): { score: number; matched: HighSignalAnchor[] } {
   if (targetAnchors.length === 0) return { score: 0, matched: [] };
 
@@ -589,11 +626,6 @@ function matchAnchorsAgainstCandidate(
   };
 
   for (const target of targetAnchors) {
-    // Across unrelated projects, only unique ticket keys may match (prevents cross-repo noise).
-    if (options.crossUnrelatedProject && target.kind !== 'ticket_key') {
-      continue;
-    }
-
     if (target.kind === 'commit_sha') {
       const hit = candShas.some(
         (cSha) => cSha === target.value || cSha.startsWith(target.value) || target.value.startsWith(cSha),
@@ -806,6 +838,7 @@ function isCandidateEligible(
  */
 export function evaluateSessionDedupCandidates(params: {
   targetTexts: readonly (string | null | undefined)[];
+  explicitItemId?: string | null;
   explicitTrackerKey?: string | null;
   projectKeys: readonly string[];
   projectPaths: readonly string[];
@@ -817,6 +850,7 @@ export function evaluateSessionDedupCandidates(params: {
   const nowMs = params.nowMs ?? Date.now();
   const lookbackHours = params.lookbackHours ?? DEFAULT_DEDUP_LOOKBACK_HOURS;
   const extractedAnchors = extractHighSignalAnchors(params.targetTexts, {
+    explicitItemId: params.explicitItemId,
     explicitTrackerKey: params.explicitTrackerKey,
   });
 
@@ -844,7 +878,11 @@ export function evaluateSessionDedupCandidates(params: {
       continue;
     }
     const scopeRelation = isCandidateInProjectScope(cand, scope);
-    const crossUnrelatedProject = scopeRelation === 'other_project';
+    // Unrelated repositories (e.g. debugging NavMark itself while discussing a business ticket)
+    // must never block auto-dispatch for the target repository.
+    if (scopeRelation === 'other_project') {
+      continue;
+    }
     inspectedCount += 1;
 
     const candTexts = [
@@ -860,7 +898,6 @@ export function evaluateSessionDedupCandidates(params: {
       extractedAnchors,
       candAnchors,
       candRawLower,
-      { crossUnrelatedProject },
     );
 
     if (score < WEAK_DEDUP_SCORE_THRESHOLD || matched.length === 0) continue;
@@ -965,6 +1002,7 @@ export async function checkPreDispatchSessionDedup(
     projectKey: string;
     repoRoot?: string | null;
     targetTexts: readonly (string | null | undefined)[];
+    explicitItemId?: string | null;
     explicitTrackerKey?: string | null;
     lookbackHours?: number;
     runId?: string | null;
@@ -974,6 +1012,7 @@ export async function checkPreDispatchSessionDedup(
 ): Promise<PreDispatchDedupResult> {
   const lookbackHours = params.lookbackHours ?? DEFAULT_DEDUP_LOOKBACK_HOURS;
   const extractedAnchors = extractHighSignalAnchors(params.targetTexts, {
+    explicitItemId: params.explicitItemId,
     explicitTrackerKey: params.explicitTrackerKey,
   });
 
@@ -1064,6 +1103,7 @@ export async function checkPreDispatchSessionDedup(
 
   const evaluated = evaluateSessionDedupCandidates({
     targetTexts: params.targetTexts,
+    explicitItemId: params.explicitItemId,
     explicitTrackerKey: params.explicitTrackerKey,
     projectKeys: scope.projectKeys,
     projectPaths: scope.projectPaths,

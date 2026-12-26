@@ -805,6 +805,9 @@ export async function runAgentPipeline(
       (options.rerouteDepth ?? 0) === 0 &&
       (dedupMode === 'always' || (dedupMode === 'auto_only' && origin === 'navmark_auto'));
 
+    // Exclude `triageSummary.reason`: LLM triage explanations often contrast/negate unrelated
+    // items or branches (e.g. "(BUG-0163 is 7333 video seek)"), which must never pollute
+    // deterministic dedup anchors or base-branch detection.
     const taskHintTexts: Array<string | null | undefined> = [
       item?.id,
       item?.title,
@@ -812,7 +815,6 @@ export async function runAgentPipeline(
       item?.trackerKey,
       options.title,
       options.rawPrompt,
-      options.triageSummary?.reason,
       options.trackerSummary?.key,
       options.trackerSummary?.title,
       ...(options.untrustedBlocks ?? []).map((b) => b.content),
@@ -826,6 +828,7 @@ export async function runAgentPipeline(
         projectKey: options.projectKey,
         repoRoot: options.repoRoot,
         targetTexts: taskHintTexts,
+        explicitItemId: item?.id ?? null,
         explicitTrackerKey: item?.trackerKey ?? options.trackerSummary?.key ?? null,
         lookbackHours: options.dedupLookbackHours,
         runId,

@@ -880,4 +880,194 @@ describe('Pre-dispatch Mission session deduplication & explicit branch resolutio
     const inboxSteps = listAutomationSteps(db, { module: 'inbox', limit: 20 });
     expect(inboxSteps.some((s) => s.action === 'auto_dispatch_session')).toBe(false);
   });
+
+  it('ignores foreign NavMark item IDs, same-prefix foreign tracker keys, and unrelated-project sessions (KESUPPORT-7334 regression)', async () => {
+    // 1. Unit check: explicitItemId + explicitTrackerKey filter out contrasted foreign IDs
+    const anchors = extractHighSignalAnchors(
+      [
+        'BUG-0164',
+        'KESUPPORT-7334 SimplePPT 第22页动画缺失（不同于 BUG-0163 / REQ-0012 / KESUPPORT-7333 的视频拖动问题）',
+      ],
+      {
+        explicitItemId: 'BUG-0164',
+        explicitTrackerKey: 'KESUPPORT-7334',
+      },
+    );
+    const ticketValues = anchors.filter((a) => a.kind === 'ticket_key').map((a) => a.value);
+    expect(ticketValues).toContain('bug-0164');
+    expect(ticketValues).toContain('kesupport-7334');
+    expect(ticketValues).not.toContain('bug-0163');
+    expect(ticketValues).not.toContain('req-0012');
+    expect(ticketValues).not.toContain('kesupport-7333');
+
+    // 2. Scope isolation: a running session in an unrelated repo (`navmark`) mentioning the EXACT ticket
+    //    `KESUPPORT-7334` / `BUG-0164` must NEVER block business-repo dispatch, while an `unknown`-scope
+    //    or `same_or_related` session still blocks.
+    const nowMs = Date.parse('2026-12-26T13:00:00.000Z');
+    const recentIso = '2026-12-26T12:55:00.000Z';
+
+    const unrelatedRepoOnly = evaluateSessionDedupCandidates({
+      targetTexts: ['BUG-0164', 'KESUPPORT-7334 SimplePPT snapshot replay bug'],
+      explicitItemId: 'BUG-0164',
+      explicitTrackerKey: 'KESUPPORT-7334',
+      projectKeys: ['gitlab.corp.example.com/ai-course/course-classrooom'],
+      projectPaths: ['/repo/course-classrooom'],
+      nowMs,
+      candidates: [
+        {
+          sessionId: 'navmark-meta-debug-sess',
+          origin: 'external',
+          projectKey: 'github.com/mjnhmd/navmark',
+          cwd: '/Users/dev/code/navmark',
+          title: '修复 7334 消息处理',
+          status: 'running',
+          lastAssistantMessage: '正在排查 NavMark 为什么误跳过了 KESUPPORT-7334（BUG-0164）。',
+          updatedAt: recentIso,
+          source: 'local_db',
+        },
+      ],
+    });
+    expect(unrelatedRepoOnly.decision).toBe('allow');
+    expect(unrelatedRepoOnly.strongMatch).toBeNull();
+    expect(unrelatedRepoOnly.weakMatch).toBeNull();
+    expect(unrelatedRepoOnly.inspectedCount).toBe(0);
+
+    const sameRepoMatch = evaluateSessionDedupCandidates({
+      targetTexts: ['BUG-0164', 'KESUPPORT-7334 SimplePPT snapshot replay bug'],
+      explicitItemId: 'BUG-0164',
+      explicitTrackerKey: 'KESUPPORT-7334',
+      projectKeys: ['gitlab.corp.example.com/ai-course/course-classrooom'],
+      projectPaths: ['/repo/course-classrooom'],
+      nowMs,
+      candidates: [
+        {
+          sessionId: 'same-repo-7334-sess',
+          origin: 'external',
+          projectKey: 'gitlab.corp.example.com/ai-course/course-classrooom',
+          cwd: '/repo/course-classrooom',
+          title: '手动排查 7334',
+          status: 'running',
+          lastAssistantMessage: '已在 qinghe_core 定位 KESUPPORT-7334 根因。',
+          updatedAt: recentIso,
+          source: 'runtime_live',
+        },
+      ],
+    });
+    expect(sameRepoMatch.decision).toBe('skip');
+    expect(sameRepoMatch.strongMatch?.sessionId).toBe('same-repo-7334-sess');
+
+    // 3. End-to-end pipeline reproduction: triageSummary.reason contrasts BUG-0163 & another branch;
+    //    neither the unrelated navmark session nor a same-repo BUG-0163 session may block BUG-0164.
+    const repoDir = join(tempDir, 'repos', 'course-classrooom-7334');
+    initTestGitRepo(repoDir, { 'README.md': '# course-classrooom\n' }, 'release/other-bug-branch');
+    const project = addProjectByRemote(
+      db,
+      'https://gitlab.corp.example.com/ai-course/course-classrooom.git',
+    );
+    registerCheckoutRow(db, project.id, repoDir, 'main');
+
+    const priorItem = createItem(db, {
+      kind: 'bug',
+      title: '【KESUPPORT-7333】SimplePPT 视频拖动卡顿',
+      trackerType: 'popo',
+      trackerKey: 'KESUPPORT-7333',
+      projects: [project.projectKey],
+    }).item;
+
+    const freshTs = new Date(Date.now() - 60_000).toISOString();
+    upsertAgentSession(db, {
+      sessionId: 'navmark-sess-163',
+      runtimePlugin: 'kettu',
+      origin: 'external',
+      projectKey: 'github.com/mjnhmd/navmark',
+      cwd: '/Users/dev/code/navmark',
+      title: '解释 Bug 163 重复赋值',
+      status: 'running',
+      settled: false,
+      lastAssistantMessage: `已修复 ${priorItem.id} 路由规则并验证。`,
+      externalUpdatedAt: freshTs,
+    });
+    upsertAgentSession(db, {
+      sessionId: 'classroom-sess-163',
+      runtimePlugin: 'kettu',
+      origin: 'navmark_auto',
+      projectKey: project.projectKey,
+      cwd: repoDir,
+      itemId: priorItem.id,
+      title: `${priorItem.id} KESUPPORT-7333 视频拖动卡顿`,
+      status: 'running',
+      settled: false,
+      lastAssistantMessage: `正在排查 ${priorItem.id} / KESUPPORT-7333。`,
+      externalUpdatedAt: freshTs,
+    });
+
+    const item = createItem(db, {
+      kind: 'bug',
+      title: '【KESUPPORT-7334】学生重进教室后第22页 scene=2 仅显示背景图',
+      description: '用户反馈重进教室动画缺失（与之前的 KESUPPORT-7333 视频问题无关）',
+      trackerType: 'popo',
+      trackerKey: 'KESUPPORT-7334',
+      projects: [project.projectKey],
+    }).item;
+
+    let executeStageCalls = 0;
+    const runtime: AgentRuntimePlugin = {
+      id: 'kettu',
+      displayName: 'Kettu',
+      capabilities: {
+        structuredOutput: 'history_schema_validated',
+        supportsResume: true,
+        enforcesReadOnlySandbox: false,
+        managesOwnWorktree: false,
+        openDesktopApp: false,
+        archiveQuotaRelease: false,
+        subSessionRoles: false,
+        externalSessionSync: true,
+      },
+      async probeStatus() {
+        return { installed: true, reachable: true };
+      },
+      async executeStage<T>() {
+        executeStageCalls += 1;
+        return {
+          externalSessionId: 'kettu-7334-dispatched',
+          structured: {
+            summary: 'Investigated KESUPPORT-7334',
+            rootCauseMechanism: '',
+            touchedFiles: [],
+            openedRuleIds: [],
+            detours: [],
+            wrongRepository: { detected: false, suggestedProjectKey: null, reason: '' },
+          } as unknown as T,
+          rawLastMessage: 'done',
+          usage: { promptTokens: 10, completionTokens: 5, cachedTokens: 0, estimated: false },
+        };
+      },
+    };
+
+    const res = await runAgentPipeline(db, {
+      runtime,
+      pluginId: 'youdao',
+      projectKey: project.projectKey,
+      repoRoot: repoDir,
+      itemId: item.id,
+      origin: 'navmark_auto',
+      triageSummary: {
+        sourceLabel: 'popo:素养产研技术对接群',
+        sender: '李明轩',
+        confidence: 'high',
+        reason:
+          `Open KESUPPORT-7334; no existing item/session covers it (${priorItem.id} is 7333 video seek on release/other-bug-branch).`,
+      },
+      worktreeMode: 'never',
+      enableForensic: false,
+      enableReview: false,
+    });
+
+    expect(res.status).toBe('succeeded');
+    expect(res.sessionId).toBe('kettu-7334-dispatched');
+    expect(executeStageCalls).toBe(1);
+    // Unrelated navmark session must remain untouched (no polluted itemId)
+    expect(getAgentSession(db, 'navmark-sess-163')?.itemId).toBeNull();
+  });
 });
