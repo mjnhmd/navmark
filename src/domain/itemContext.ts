@@ -11,6 +11,10 @@ import { ValidationError } from './errors.js';
 import { activeExperienceRulesPromptBlock } from './experienceDistill.js';
 import { graphItemDetail } from './graph.js';
 import { renderHandoffEvidence, summarizeHandoffEvidence } from './handoffEvidence.js';
+import {
+  collectPriorWorkSnapshot,
+  renderPriorWorkCompactBlock,
+} from './priorWork.js';
 import { redactText } from './projectKey.js';
 import { reproductionStepsOf } from './reproduction.js';
 import {
@@ -64,6 +68,7 @@ export interface ItemContextFacts {
   foreignBranches: ItemBranchLink[];
   deviceId?: string | null;
   activeRulesBlock?: string;
+  priorWorkBlock?: string | null;
 }
 
 export interface ItemContextText {
@@ -79,6 +84,29 @@ function rulesBlockForItem(db: Db, projectKey: string, detail: ItemDetail): stri
     .filter(Boolean)
     .join('\n');
   return activeExperienceRulesPromptBlock(db, projectKey, { queryText });
+}
+
+function priorWorkBlockForItem(
+  db: Db,
+  projectKey: string,
+  detail: ItemDetail,
+  repoDir: string | null,
+  baseBranch: string | null,
+): string | null {
+  if (detail.kind !== 'bug') return null;
+  const queryText = [detail.title, detail.description, detail.impact, detail.testFocus]
+    .filter(Boolean)
+    .join('\n');
+  const snapshot = collectPriorWorkSnapshot(db, {
+    projectKey,
+    repoDir: repoDir && existsSync(repoDir) ? repoDir : null,
+    targetBaseBranch: baseBranch,
+    queryText,
+    excludeItemId: detail.id,
+    itemLimit: 3,
+    commitLimit: 4,
+  });
+  return renderPriorWorkCompactBlock(snapshot);
 }
 
 export function buildItemPromptText(
@@ -108,6 +136,13 @@ export function buildItemPromptText(
       branchLink,
       foreignBranches,
       activeRulesBlock: rulesBlockForItem(db, project.projectKey, detail),
+      priorWorkBlock: priorWorkBlockForItem(
+        db,
+        project.projectKey,
+        detail,
+        checkout.path,
+        branchLink?.branchName ?? checkout.defaultBranch ?? null,
+      ),
     }),
     projectKey: project.projectKey,
     cwd: checkout.path,
@@ -151,6 +186,13 @@ export function buildLaunchItemPromptText(
       foreignBranches,
       deviceId: checkout?.deviceId,
       activeRulesBlock: rulesBlockForItem(db, project.projectKey, detail),
+      priorWorkBlock: priorWorkBlockForItem(
+        db,
+        project.projectKey,
+        detail,
+        localCwd,
+        branchLink?.branchName ?? checkout?.defaultBranch ?? null,
+      ),
     }),
     projectKey: project.projectKey,
     cwd: localCwd,
@@ -214,6 +256,13 @@ export function buildItemContext(db: Db, itemId: string): ItemContextText {
       foreignBranches,
       deviceId: checkout?.deviceId,
       activeRulesBlock: rulesBlockForItem(db, project.projectKey, detail),
+      priorWorkBlock: priorWorkBlockForItem(
+        db,
+        project.projectKey,
+        detail,
+        checkout && !checkout.deviceId ? checkout.path : null,
+        branchLink?.branchName ?? checkout?.defaultBranch ?? null,
+      ),
     }),
     projectKey: project.projectKey,
     cwd: checkout?.path ?? null,
@@ -223,8 +272,16 @@ export function buildItemContext(db: Db, itemId: string): ItemContextText {
 }
 
 export function renderItemContext(input: ItemContextFacts & { detail: ItemDetail }): string {
-  const { detail, projectKey, cwd, branchLink, foreignBranches, deviceId, activeRulesBlock } =
-    input;
+  const {
+    detail,
+    projectKey,
+    cwd,
+    branchLink,
+    foreignBranches,
+    deviceId,
+    activeRulesBlock,
+    priorWorkBlock,
+  } = input;
   const tail = [cliBlock(detail.id), constraintBlock(), openingLine(detail.id)].join('\n\n');
   const levels = [
     { field: FIELD_CHARS, checks: 6, evidence: 240 },
@@ -241,7 +298,7 @@ export function renderItemContext(input: ItemContextFacts & { detail: ItemDetail
     ].join('\n\n');
     const evidenceBudget = CONTEXT_MAX_CHARS - head.length - tail.length - 4;
     if (evidenceBudget < 0) continue;
-    const joined = `${head}\n\n${fitEvidence(evidenceSections(detail, activeRulesBlock), evidenceBudget)}\n\n${tail}`;
+    const joined = `${head}\n\n${fitEvidence(evidenceSections(detail, activeRulesBlock, priorWorkBlock), evidenceBudget)}\n\n${tail}`;
     if (joined.length <= CONTEXT_MAX_CHARS) return joined;
   }
   throw new ValidationError(
@@ -387,11 +444,16 @@ interface EvidenceSection {
   text: string;
 }
 
-function evidenceSections(detail: ItemDetail, activeRulesBlock?: string): EvidenceSection[] {
+function evidenceSections(
+  detail: ItemDetail,
+  activeRulesBlock?: string,
+  priorWorkBlock?: string | null,
+): EvidenceSection[] {
   const commits = (detail.commits ?? []).slice(0, MAX_COMMITS);
   const evidence = detail.evidence.slice(0, MAX_EVIDENCE);
   const sections: EvidenceSection[] = [
     { text: renderHandoffEvidence(summarizeHandoffEvidence(detail), 900) },
+    ...(priorWorkBlock?.trim() ? [{ text: priorWorkBlock.trim() }] : []),
     ...(activeRulesBlock?.trim() ? [{ text: activeRulesBlock.trim() }] : []),
     {
       text: [

@@ -38,6 +38,12 @@ import { graphItemDetail } from './graph.js';
 import { nowIso } from './ids.js';
 import { installationHome } from './installation.js';
 import { pickProjectAndBranch } from './itemContext.js';
+import {
+  collectPriorWorkSnapshot,
+  renderPriorWorkInlineSummary,
+  renderPriorWorkMarkdown,
+  type PriorWorkSnapshot,
+} from './priorWork.js';
 import { stripPromptControlChars, wrapUntrustedSource } from './projectKey.js';
 import {
   formatTrustedCommandLine,
@@ -134,6 +140,7 @@ export interface BuiltRunContextTree {
   inlineRules: Array<{ rule: Rule; cueScore: number }>;
   indexRules: Rule[];
   injectedTopicIds: number[];
+  priorWork: PriorWorkSnapshot;
   trustedCommands: TrustedCommandSpec[];
   filesWritten: string[];
 }
@@ -372,6 +379,24 @@ export async function buildRunContextTree(
   });
 
   const topicsBundle = renderTopicsMarkdown(db, projectKey, queryText, policy);
+
+  const matchedRuleSourceBugIds = [
+    ...new Set(
+      ruleSelection.allProjectRules
+        .filter((r) => (ruleSelection.cueScores[r.id] ?? 0) >= 2)
+        .flatMap((r) => r.sourceBugs),
+    ),
+  ];
+  const priorWork = collectPriorWorkSnapshot(db, {
+    projectKey,
+    repoDir: cwd,
+    targetBaseBranch: displayBranch,
+    queryText,
+    excludeItemId: detail?.id ?? null,
+    ruleSourceBugIds: matchedRuleSourceBugIds,
+  });
+  const priorWorkMarkdown = renderPriorWorkMarkdown(priorWork, policy);
+  const priorWorkInlineBlock = renderPriorWorkInlineSummary(priorWork, policy);
 
   const runKey = `${safeSlug(detail?.id ?? projectKey?.split('/').pop() ?? 'run')}_${Date.now()}_${randomBytes(4).toString('hex')}`;
   const rootBase = input.baseDir
@@ -646,6 +671,11 @@ export async function buildRunContextTree(
     );
   }
 
+  // 4b. PRIOR_WORK.md (related historical/in-flight items & cross-branch commits)
+  if (priorWork.priorItems.length > 0 || priorWork.crossBranchCommits.length > 0) {
+    writeReadOnlyFile(runContextDir, 'PRIOR_WORK.md', priorWorkMarkdown, filesWritten);
+  }
+
   // 5. untrusted/<name>.md
   const untrustedRefs: string[] = [];
   const untrustedInlineParts: string[] = [];
@@ -688,6 +718,9 @@ export async function buildRunContextTree(
       '',
       ...untrustedInlineParts,
     );
+  }
+  if (priorWorkInlineBlock) {
+    inlineSections.push(priorWorkInlineBlock);
   }
 
   // Inject learned `agent_execution` tuning policies & plugin execution guardrails
@@ -805,6 +838,11 @@ export async function buildRunContextTree(
     ...(ruleSelection.allProjectRules.length > 0
       ? [`  - On-demand guardrail index (${ruleSelection.allProjectRules.length}): \`RULES_INDEX.md\``]
       : []),
+    ...(priorWork.priorItems.length > 0 || priorWork.crossBranchCommits.length > 0
+      ? [
+          `  - Prior related fixes & cross-branch commits (${priorWork.priorItems.length} item(s), ${priorWork.crossBranchCommits.length} commit(s)): \`PRIOR_WORK.md\``,
+        ]
+      : []),
     ...(untrustedRefs.length > 0
       ? [`  - External untrusted reports: ${untrustedRefs.map((r) => `\`${r}\``).join(', ')}`]
       : []),
@@ -828,7 +866,14 @@ export async function buildRunContextTree(
   // 7. Outbound Credential Tripwire Check across all written files + missionPrompt + inlineContextBlock
   try {
     assertNoCredentialLeak(
-      [missionPrompt, taskMarkdown, inlineContextBlock, topicsBundle.markdown, JSON.stringify(itemSnapshot)].join('\n'),
+      [
+        missionPrompt,
+        taskMarkdown,
+        inlineContextBlock,
+        topicsBundle.markdown,
+        priorWorkMarkdown,
+        JSON.stringify(itemSnapshot),
+      ].join('\n'),
       {
         db,
         homeDir: input.homeDir,
@@ -874,6 +919,7 @@ export async function buildRunContextTree(
     })),
     indexRules: ruleSelection.indexRules,
     injectedTopicIds: topicsBundle.topicIds,
+    priorWork,
     trustedCommands,
     filesWritten,
   };

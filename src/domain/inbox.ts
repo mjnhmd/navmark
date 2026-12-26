@@ -34,6 +34,11 @@ import { NotFoundError, ValidationError } from './errors.js';
 import { nowIso } from './ids.js';
 import { readInstallation } from './installation.js';
 import { createItem, getItem } from './items.js';
+import {
+  findPriorRelatedItems,
+  loadItemTriageSummaries,
+  type PriorRelatedItem,
+} from './priorWork.js';
 import { redactText, wrapUntrustedSource } from './projectKey.js';
 import {
   INBOX_CHANNEL_TYPES,
@@ -959,7 +964,8 @@ Classify each pending inbox event into ONE action:
      c) The linked external issue tracker snapshot is already closed/resolved and no new defect is reported.
    - IMPORTANT distinction for [SELF] replies: If [SELF] only sent a brief acknowledgment ("ok", "好的", "收到", "我看看") to a bug report or feature request WITHOUT yet delivering the fix/build/answer in subsequent messages, the task is accepted—NOT finished! Classify it as "promote_bug" or "promote_requirement", NOT "resolve".
 3. "duplicate":
-   - Same defect or requirement as an existing tracked item (provide exact duplicateItemId such as "BUG-0001").
+   - Same defect or requirement as an existing tracked item in "Open Items" OR "Recently Released / Historical Related Items" (inspect title, progress, branches, and rootCause — do NOT rely on title alone, as diagnostic items may have generic room/ticket titles).
+   - If the report is an older client version reproducing an already-fixed bug with no new symptom or uncovered gap, choose "duplicate" and provide the exact duplicateItemId (e.g. "BUG-0144" or "BUG-0102").
 4. "promote_bug":
    - Concrete, UNRESOLVED software or build/packaging defect (crash, error, broken UI/flow, malformed build artifact, open bug ticket) with NO closing reply in channel/cross-channel context and NO existing item/session covering it.
    - Diagnostic handoff packet rule: When a direct_chat or @mention (mentionsUser=true) sends a troubleshooting/diagnostic bundle — such as an external diagnostic/AI-analysis report link, log archive (.zip/.log/crash dump), or live room/session/user/device identifiers — treat it as a concrete, UNRESOLVED bug investigation request and ALWAYS choose "promote_bug" (NEVER "keep_pending" merely because the chat body omits written repro steps or project ownership is still uncertain).
@@ -997,6 +1003,7 @@ Confidence & Auto-dispatch rule:
 - Set "confidence": "high" whenever the triage decision is clear from the event and context — in particular, an open external bug ticket (liveTrackerIssue with isClosed=false and assignedToSelf !== false) OR a concrete bug report with mentionsUser=true / direct_chat that clearly maps to a [local-checkout] Registered Project MUST use "confidence": "high" and "shouldAutoDispatch": true. Do NOT downgrade confidence to "medium" merely because the technical root cause has not been investigated yet; automated dispatch exists to perform that investigation.
 - Use "confidence": "medium" ONLY when project ownership is genuinely uncertain or the report lacks concrete symptoms and has no open tracker ticket.
 - Whenever action === "promote_bug", confidence === "high", projectKey matches a [local-checkout] Registered Project (matching accurately via alias, friendly label, deps:, recent item titles, User Tuning Policies, and Project Routing Hints), duplicateItemId is null, matchedSessionId is null, the defect is concrete and unresolved (concrete failure symptoms OR an open liveTrackerIssue assigned to the user or unassigned, i.e. assignedToSelf !== false), and no [AFTER] reply has resolved it, YOU SHOULD set "shouldAutoDispatch": true so the automated coding agent starts investigating right away.
+- Prior-fix check before auto-dispatch: Inspect "Open Items" (including progress/branch/rootCause) and "Recently Released / Historical Related Items". If the incoming bug strongly overlaps an existing fix (same error code/module, especially on an older client version) and does NOT clearly show a brand-new uncovered case or regression on a newer version, prefer "duplicate" (when clearly identical) or set "shouldAutoDispatch": false so the user can confirm instead of blindly re-implementing prior work. When promoting a genuine new gap related to prior work, cite the prior item ID in "reason".
 - Otherwise set "shouldAutoDispatch": false (always false for requirements, low/medium confidence, projects without [local-checkout], duplicates, or issues explicitly assigned to someone else with assignedToSelf === false).`;
 
 export interface InboxTriageBatchResult {
@@ -1129,6 +1136,10 @@ export async function triagePendingInboxEvents(
         "SELECT id, kind, status, title, tracker_key FROM item WHERE status <> 'released' ORDER BY updated_at DESC LIMIT 40",
       )
       .all();
+    const openItemSummaries = loadItemTriageSummaries(
+      db,
+      openItems.map((i) => i.id),
+    );
     const recentSessions = db
       .prepare<{
         session_id: string;
@@ -1419,6 +1430,27 @@ export async function triagePendingInboxEvents(
           ? `## Project Routing Hints\n${redactText(options.routingHints.trim()).slice(0, 1800)}`
           : '';
 
+        const releasedRelatedById = new Map<string, PriorRelatedItem>();
+        for (const cand of remainingForLlm) {
+          const evQuery = [cand.ev.title, extractEventMessagesText(cand.ev).slice(0, 600)]
+            .filter(Boolean)
+            .join('\n');
+          const hits = findPriorRelatedItems(db, {
+            queryText: evQuery,
+            releasedOnly: true,
+            limit: 3,
+          });
+          for (const h of hits) {
+            const prev = releasedRelatedById.get(h.itemId);
+            if (!prev || h.score > prev.score) {
+              releasedRelatedById.set(h.itemId, h);
+            }
+          }
+        }
+        const releasedRelatedItems = [...releasedRelatedById.values()]
+          .sort((a, b) => b.score - a.score || b.updatedAt.localeCompare(a.updatedAt))
+          .slice(0, 8);
+
         const eventBlocks = remainingForLlm.map((cand) => {
           const { ev, sameChannelLines, crossChannelLines, issueSnapshot } = cand;
           const mentionsUser = eventMentionsUser(ev);
@@ -1500,11 +1532,42 @@ export async function triagePendingInboxEvents(
                   '',
                   '### Open Items',
                   openItems
-                    .map(
-                      (i) =>
-                        `- ${i.id} [${i.kind}/${i.status}]${i.tracker_key ? ` (${i.tracker_key})` : ''}: ${redactText(i.title)}`,
-                    )
+                    .map((i) => {
+                      const sum = openItemSummaries.get(i.id);
+                      const branchHint =
+                        sum && sum.branches.length > 0
+                          ? ` | branch: ${sum.branches.slice(0, 2).map((b) => redactText(b)).join(', ')}`
+                          : '';
+                      const progHint = sum?.latestProgress
+                        ? ` | progress: ${redactText(sum.latestProgress.replace(/\s+/g, ' ')).slice(0, 90)}`
+                        : '';
+                      const causeHint = sum?.rootCauseSummary
+                        ? ` | cause: ${redactText(sum.rootCauseSummary.replace(/\s+/g, ' ')).slice(0, 90)}`
+                        : '';
+                      return `- ${i.id} [${i.kind}/${i.status}]${i.tracker_key ? ` (${i.tracker_key})` : ''}: ${redactText(i.title)}${branchHint}${progHint}${causeHint}`;
+                    })
                     .join('\n') || '(none)',
+                  ...(releasedRelatedItems.length > 0
+                    ? [
+                        '',
+                        '### Recently Released / Historical Related Items',
+                        releasedRelatedItems
+                          .map((r) => {
+                            const branchHint =
+                              r.branches.length > 0
+                                ? ` | branch: ${r.branches.slice(0, 2).map((b) => redactText(b.branchName)).join(', ')}`
+                                : '';
+                            const progHint = r.latestProgress
+                              ? ` | progress: ${redactText(r.latestProgress.replace(/\s+/g, ' ')).slice(0, 90)}`
+                              : '';
+                            const causeHint = r.rootCauses[0]
+                              ? ` | cause: ${redactText(`${r.rootCauses[0].category}: ${r.rootCauses[0].mechanism}`.replace(/\s+/g, ' ')).slice(0, 90)}`
+                              : '';
+                            return `- ${r.itemId} [${r.kind}/released]${r.trackerKey ? ` (${r.trackerKey})` : ''}: ${redactText(r.title)}${branchHint}${progHint}${causeHint}`;
+                          })
+                          .join('\n'),
+                      ]
+                    : []),
                   '',
                   '### Active & Recent Agent Sessions',
                   recentSessions

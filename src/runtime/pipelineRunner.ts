@@ -43,6 +43,7 @@ import { NotFoundError, ValidationError } from '../domain/errors.js';
 import { graphItemDetail } from '../domain/graph.js';
 import { readInstallation } from '../domain/installation.js';
 import { pickCheckout } from '../domain/itemContext.js';
+import { saveItemRelation } from '../domain/itemRelations.js';
 import { getItem, reassignItemProject, updateItem } from '../domain/items.js';
 import {
   getInboxEvent,
@@ -108,6 +109,7 @@ import {
   validateEditPayload,
   validateForensicPayload,
   validateReviewPayload,
+  type AlreadyHandledReport,
   type EditStagePayload,
   type ForensicStagePayload,
   type ReviewStagePayload,
@@ -207,6 +209,7 @@ export interface PipelineRunResult {
     | 'wrong_repo'
     | 'rerouted'
     | 'dedup_skipped'
+    | 'already_handled'
     | 'circuit_broken';
   sessionId: string | null;
   forensicSessionId: string | null;
@@ -227,6 +230,7 @@ export interface PipelineRunResult {
   committedFiles: string[];
   harvest: SessionHarvest | null;
   dedupMatch?: PreDispatchDedupMatch | null;
+  alreadyHandled?: AlreadyHandledReport | null;
   wrongRepository?: WrongRepositoryReport | null;
   reroutedTo?: {
     projectKey: string;
@@ -555,26 +559,31 @@ function buildStagePrompt(params: {
       sections.push(
         '## 阶段：只读根因诊断（Forensic）',
         hasInline
-          ? '- 任务摘要与外部线索已内联在下方；直接检索当前工作区代码和 git 历史定位根因（如需额外资料可按需查 `TOPICS.md` / `CODE_POINTERS.md` / `RULES_INDEX.md`）。'
-          : '- 检索当前工作区代码、git 历史及上下文目录中的 `TASK.md` / `RULES_INDEX.md` 定位根因。',
+          ? '- 任务摘要、先验修复线索与外部报告已内联在下方；先核查 `PRIOR_WORK.md`、`git log --all` 及其他活跃分支，确认类似问题是否已在当前分支或未合入分支处理过（并核对报障版本与已修复版本的差异），再定位根因（可按需查 `TOPICS.md` / `CODE_POINTERS.md` / `RULES_INDEX.md`）。'
+          : '- 先核查 `PRIOR_WORK.md`、`git log --all` 及其他活跃分支确认是否已有历史修复，再结合 `TASK.md` / `RULES_INDEX.md` 定位根因。',
+        '- 若确认问题已完全修复（如旧版本复现已修问题）、已有在途修复覆盖、或前置修复位于当前基线缺失的其他分支（仅存增量缺口），在 `alreadyHandled` 中如实填报 `disposition`、关联 Item ID、分支、commit 与依据。',
         '- 仅只读排查，不修改任何文件；若代码证据表明该任务属于其他本地仓库，在 `wrongRepository` 中如实填报。',
       );
     } else {
       sections.push(
         '## Stage: Forensic Diagnosis (READ-ONLY)',
         hasInline
-          ? '- Task details and external reports are inlined below; inspect workspace source and git history to pinpoint the root cause (check `TOPICS.md` / `CODE_POINTERS.md` / `RULES_INDEX.md` if needed).'
-          : '- Inspect workspace source, git history, and `TASK.md` / `RULES_INDEX.md` to pinpoint the root cause.',
+          ? '- Task details, prior-work leads, and external reports are inlined below; FIRST check `PRIOR_WORK.md`, `git log --all`, and other active branches (comparing reported client/service version against existing fixes) to verify whether this defect was already handled before diagnosing further (check `TOPICS.md` / `CODE_POINTERS.md` / `RULES_INDEX.md` if needed).'
+          : '- FIRST check `PRIOR_WORK.md`, `git log --all`, and other active branches to verify whether this defect was already handled, then inspect workspace source and `TASK.md` / `RULES_INDEX.md`.',
+        '- If the defect is already fully fixed (e.g., an older client version hitting a fixed bug), already covered by an open fix, or partially fixed on another branch whose prerequisite commits are missing from the current base branch, report it accurately in `alreadyHandled` with item IDs, branches, commits, and gap details.',
         '- Read-only stage: do not modify files. If code inspection proves this task belongs to another repository, report it in `wrongRepository`.',
       );
     }
   } else if (params.stage === 'edit') {
     if (isZh) {
       sections.push(
-        '## 阶段：定位根因、最小改动并验证（Edit）',
+        '## 阶段：先验修复核查、定位根因与最小改动（Edit）',
+        '- **动手改码前必须先核查「是否已修过 / 已有相关处理」**：先检查下方内联的先验修复线索（完整版见 `PRIOR_WORK.md`）、`TOPICS.md` / `RULES_INDEX.md` 以及 `git log --all` / 其他活跃分支，核对报障版本与最新修复分支的差异：',
+        '  - 若当前分支或其他分支已完全修复（如老版本报障），或已有在途 Item/分支覆盖：**不要修改文件**（保持 `touchedFiles: []`），将 `alreadyHandled.detected` 设为 `true`、`disposition` 设为 `"already_fixed"` 或 `"duplicate_in_progress"`，写明关联 Item ID、分支、commit 与核查依据。',
+        '  - 若前置修复位于其他未合入分支（当前基线缺失前置代码）且仅剩增量缺口：**严禁在过时基线上重写或搬运历史提交**；保持 `touchedFiles: []`，将 `alreadyHandled.detected` 设为 `true`、`disposition` 设为 `"partial_fix_elsewhere"`，清晰说明已覆盖范围、剩余缺口与建议基于哪个分支继续处理，停下交由用户决定。',
         hasInline
-          ? '- 任务详情与线索已内联在下方；请直接分析当前工作区代码、定位真实根因，做出最小精准改动并运行相关测试/构建验证。'
-          : '- 请基于 `TASK.md` 定位根因、做出最小精准改动并运行相关测试/构建验证。',
+          ? '- 确认当前基线确实尚未修复且不存在未合入前置冲突后，再直接分析当前工作区代码、定位真实根因，做出最小精准改动并运行相关测试/构建验证。'
+          : '- 确认当前基线确实尚未修复后，基于 `TASK.md` 定位根因、做出最小精准改动并运行相关测试/构建验证。',
         '- 若触及 `RULES_INDEX.md` 中匹配的模块，修改前先看对应 `rules/RULE-<id>.md` 并在 `openedRuleIds` 填报。',
         '- 若确认目标代码实际在另一仓库，不作无效改动，直接将 `wrongRepository.detected` 设为 `true` 并写明目标 `suggestedProjectKey` 与依据。',
         '- 无需执行 `git commit` / `git push`（由宿主统一校验与提交）。',
@@ -584,10 +593,13 @@ function buildStagePrompt(params: {
       );
     } else {
       sections.push(
-        '## Stage: Implementation & Verification',
+        '## Stage: Prior-Fix Check, Implementation & Verification',
+        '- **BEFORE modifying any files, check whether this bug was already handled**: inspect the inlined prior-work leads (full list in `PRIOR_WORK.md`), `TOPICS.md` / `RULES_INDEX.md`, and `git log --all` / other active branches, comparing the reported version against existing fixes:',
+        '  - If already fully fixed in the current or another branch (e.g., an older client version hitting a fixed defect) or already covered by an open fix: leave `touchedFiles: []` and set `alreadyHandled.detected = true` (`disposition: "already_fixed"` or `"duplicate_in_progress"`) with related item IDs, branches, commits, and concrete evidence.',
+        '  - If prerequisite fixes exist on another unmerged branch missing from the current base branch and only an incremental gap remains: do NOT rewrite or port prior commits onto an outdated base; leave `touchedFiles: []` and set `alreadyHandled.detected = true` (`disposition: "partial_fix_elsewhere"`), explaining what is already covered, the exact remaining gap, and which base branch to build on, then stop for user confirmation.',
         hasInline
-          ? '- Task details are inlined below; pinpoint the root cause in this workspace, apply a minimal targeted fix, and verify with relevant tests/checks.'
-          : '- Pinpoint the root cause from `TASK.md`, apply a minimal targeted fix, and verify with relevant tests/checks.',
+          ? '- Only after confirming no duplicate/unmerged prerequisite conflict, pinpoint the root cause in this workspace, apply a minimal targeted fix, and verify with relevant tests/checks.'
+          : '- Only after confirming no duplicate/unmerged prerequisite conflict, pinpoint the root cause from `TASK.md`, apply a minimal targeted fix, and verify with relevant tests/checks.',
         '- Open matching `rules/RULE-<id>.md` from `RULES_INDEX.md` before modifying guarded modules and report opened IDs in `openedRuleIds`.',
         '- If code evidence proves this task belongs to another repo, leave `touchedFiles: []` and set `wrongRepository.detected = true` with `suggestedProjectKey` and concrete evidence.',
         '- Do not run `git commit` or `git push`; NavMark Host handles trusted verification and clean commits.',
@@ -1099,6 +1111,7 @@ export async function runAgentPipeline(
     let verifyRetriesUsed = 0;
     let reworkRoundsUsed = 0;
     let editWrongRepo: WrongRepositoryReport | null = null;
+    let editAlreadyHandled: AlreadyHandledReport | null = null;
 
     const loadRegisteredProjectsSnapshot = (): ExecutionLearningContext['registeredProjects'] => {
       try {
@@ -1549,6 +1562,205 @@ export async function runAgentPipeline(
       };
     };
 
+    const handleAlreadyHandledExit = async (params: {
+      report: AlreadyHandledReport;
+      sessionId: string;
+      fromStage: 'forensic' | 'edit';
+      preRunmark?: BuiltRunContextTree['preRunmark'];
+    }): Promise<PipelineRunResult> => {
+      const report: AlreadyHandledReport = {
+        ...params.report,
+        detected: true,
+        disposition:
+          params.report.disposition === 'none' ? 'already_fixed' : params.report.disposition,
+        reason:
+          params.report.reason ||
+          editSummary ||
+          forensicBrief?.hypothesis ||
+          'Issue was already handled in prior work.',
+      };
+
+      const itemRefs = report.relatedItemIds.length > 0 ? report.relatedItemIds.join(', ') : '';
+      const branchRefs =
+        report.existingBranches.length > 0 ? report.existingBranches.join(', ') : '';
+      const commitRefs =
+        report.existingCommits.length > 0
+          ? report.existingCommits.map((c) => c.slice(0, 10)).join(', ')
+          : '';
+      const refSummary = [
+        itemRefs ? `关联项: ${itemRefs}` : '',
+        branchRefs ? `分支: ${branchRefs}` : '',
+        commitRefs ? `提交: ${commitRefs}` : '',
+      ]
+        .filter(Boolean)
+        .join('；');
+
+      const dispositionLabel =
+        report.disposition === 'partial_fix_elsewhere'
+          ? '其他分支已有前置修复，存在剩余缺口'
+          : report.disposition === 'duplicate_in_progress'
+            ? '已有在途修复覆盖'
+            : '已修复（无需重复改码）';
+
+      const progressNote = redactText(
+        `修前核查（${dispositionLabel}）：${report.reason}${refSummary ? `（${refSummary}）` : ''}`,
+      ).slice(0, 480);
+
+      const nextStepNote = redactText(
+        report.disposition === 'partial_fix_elsewhere'
+          ? `未在当前基线重写历史提交；请确认是否基于 ${branchRefs || '已有修复分支'} 补齐剩余缺口。`
+          : report.disposition === 'duplicate_in_progress'
+            ? `合并跟踪至 ${itemRefs || branchRefs || '已有在途修复'}，避免重复开发。`
+            : `核对报障版本与已有修复（${branchRefs || itemRefs || commitRefs || '最新分支'}），确认无新缺口后即可关闭。`,
+      ).slice(0, 320);
+
+      const linkedRelations: string[] = [];
+      if (item) {
+        for (const rawRelId of report.relatedItemIds) {
+          const targetId = rawRelId.trim().toUpperCase();
+          if (!targetId || targetId === item.id.toUpperCase()) continue;
+          try {
+            saveItemRelation(db, {
+              sourceItemId: item.id,
+              targetItemId: targetId,
+              kind: report.disposition === 'partial_fix_elsewhere' ? 'related_to' : 'duplicate_of',
+              blocking: false,
+              basis: redactText(`${dispositionLabel}: ${report.reason}`).slice(0, 240),
+            });
+            linkedRelations.push(targetId);
+          } catch {
+            // ignore nonexistent or non-item references reported by the agent
+          }
+        }
+        try {
+          updateItem(
+            db,
+            item.id,
+            {
+              latestProgress: progressNote,
+              nextStep: nextStepNote,
+            },
+            { actor: 'ai', source: 'prior_fix_check' },
+          );
+        } catch {
+          // non-fatal
+        }
+      }
+
+      if (params.fromStage === 'forensic' && !mainSessionId) {
+        mainSessionId = params.sessionId;
+      }
+      const settledSid = mainSessionId ?? params.sessionId;
+      upsertAgentSession(db, {
+        sessionId: settledSid,
+        sessionRole: 'main',
+        runtimePlugin: runtime.id,
+        origin,
+        projectKey: options.projectKey,
+        cwd: workspace.repoRoot,
+        worktreePath: workspace.worktreePath,
+        branch: workspace.branch,
+        itemId: item?.id ?? null,
+        inboxEventRef: effectiveInboxEventRef,
+        title: runTitle,
+        status: 'completed',
+        model: options.model ?? null,
+        settled: true,
+        turnCount: turnCounter,
+        lastAssistantMessage: progressNote,
+        preRunmark: params.preRunmark ?? runCtx.preRunmark,
+        runContextDir: runCtx.runContextDir,
+        metadata: {
+          alreadyHandled: report,
+        },
+      });
+      mainSessionSettled = true;
+      notifyMainSessionStarted(settledSid);
+
+      if (workspace.managedWorktree) {
+        db.prepare(
+          `UPDATE managed_worktree SET status = 'ready_cleanup', updated_at = ? WHERE id = ?`,
+        ).run(nowIso(), workspace.managedWorktree.id);
+      }
+
+      const harvest = await ingestSettledSessionTree(
+        db,
+        {
+          runtimePlugin: runtime.id,
+          mainSessionId: settledSid,
+          childSessionIds,
+          forensicSessionId,
+          forensicBrief,
+          commandsRan,
+          detours,
+          onDemandReadRuleIds: [...openedRuleIds],
+          turnUsages,
+          harvestSource: 'structured_schema',
+        },
+        {
+          injectedTopicIds: runCtx.injectedTopicIds,
+          triggerEvolution: false,
+          runId,
+        },
+      );
+
+      const totalRuntimeTokens = turnUsages.reduce((acc, u) => acc + (u.totalTokens ?? 0), 0);
+      recordAutomationStep(db, {
+        runId,
+        stage: 'guard',
+        module: 'agent_execution',
+        action: 'already_handled_detected',
+        targetKind: item ? 'item' : 'agent_session',
+        targetId: item?.id ?? settledSid,
+        title: `Stopped before editing (${report.disposition}) on ${item?.id ?? options.projectKey}`,
+        reason: progressNote.slice(0, 300),
+        outputJson: {
+          sessionId: settledSid,
+          fromStage: params.fromStage,
+          disposition: report.disposition,
+          relatedItemIds: report.relatedItemIds,
+          linkedRelations,
+          existingBranches: report.existingBranches,
+          existingCommits: report.existingCommits,
+        },
+        model: options.model ?? runtime.id,
+        totalTokens: totalRuntimeTokens,
+        status: report.disposition === 'partial_fix_elsewhere' ? 'warning' : 'skipped',
+      });
+
+      finishAutomationRun(db, runId, {
+        status: 'succeeded',
+        dispatchedCount: 1,
+        totalTokens: totalRuntimeTokens,
+        summary: `Already handled (${report.disposition}): ${report.reason.slice(0, 140)}`,
+      });
+      runFinished = true;
+
+      return {
+        runId,
+        status: 'already_handled',
+        sessionId: settledSid,
+        forensicSessionId,
+        reviewSessionId: null,
+        archivedChildSessionIds,
+        workspace,
+        runContextDir: runCtx.runContextDir,
+        forensicBrief,
+        editSummary: progressNote,
+        initialReviewVerdict: null,
+        finalReviewVerdict: null,
+        reviewFindings: [],
+        commandsRan,
+        allVerifyPassed: true,
+        reworkRoundsUsed: 0,
+        verifyRetriesUsed: 0,
+        commitSha: null,
+        committedFiles: [],
+        harvest,
+        alreadyHandled: report,
+      };
+    };
+
     const maybeArchiveChildSession = async (
       targetRuntime: AgentRuntimePlugin,
       targetPluginId: string,
@@ -1767,6 +1979,15 @@ export async function runAgentPipeline(
         });
       }
 
+      if (parsedForensic?.alreadyHandled?.detected) {
+        await maybeArchiveChildSession(runtime, effectivePluginId, runtimeCtx, forensicSessionId);
+        return handleAlreadyHandledExit({
+          report: parsedForensic.alreadyHandled,
+          sessionId: forensicSessionId,
+          fromStage: 'forensic',
+        });
+      }
+
       if (learningPolicies.length > 0) {
         const forensicHeal = await evaluateLearningPoliciesForStage({
           stage: 'forensic',
@@ -1964,9 +2185,11 @@ export async function runAgentPipeline(
         for (const rid of parsed.openedRuleIds) openedRuleIds.add(rid);
         detours.push(...editDetoursToTrajectory(parsed.detours));
         editWrongRepo = parsed.wrongRepository ?? null;
+        editAlreadyHandled = parsed.alreadyHandled ?? null;
       } else if (rawText.trim()) {
         editSummary = rawText.trim().slice(0, 400);
         editWrongRepo = null;
+        editAlreadyHandled = null;
       }
     };
     consumeEditOutput(editRes.structured, editRes.rawLastMessage);
@@ -1977,6 +2200,18 @@ export async function runAgentPipeline(
       if (latestDiff.changedFiles.length > 0) return null;
       return handleWrongRepositoryExit({
         report: editWrongRepo,
+        sessionId: mainSessionId,
+        fromStage: 'edit',
+        preRunmark: effectivePreRunmark,
+      });
+    };
+
+    const maybeExitAlreadyHandledAfterEdit = async (): Promise<PipelineRunResult | null> => {
+      if (!editAlreadyHandled?.detected || !mainSessionId) return null;
+      const latestDiff = getCleanWorkspaceDiff(db, mainSessionId, { securityPolicy });
+      if (latestDiff.changedFiles.length > 0) return null;
+      return handleAlreadyHandledExit({
+        report: editAlreadyHandled,
         sessionId: mainSessionId,
         fromStage: 'edit',
         preRunmark: effectivePreRunmark,
@@ -2069,6 +2304,11 @@ export async function runAgentPipeline(
       return initialWrongRepoExit;
     }
 
+    const initialAlreadyHandledExit = await maybeExitAlreadyHandledAfterEdit();
+    if (initialAlreadyHandledExit) {
+      return initialAlreadyHandledExit;
+    }
+
     const preCheckDiff = getCleanWorkspaceDiff(db, mainSessionId, { securityPolicy });
 
     if (learningPolicies.length > 0) {
@@ -2117,6 +2357,10 @@ export async function runAgentPipeline(
         const retryWrongRepoExit = await maybeExitWrongRepoAfterEdit();
         if (retryWrongRepoExit) {
           return retryWrongRepoExit;
+        }
+        const retryAlreadyHandledExit = await maybeExitAlreadyHandledAfterEdit();
+        if (retryAlreadyHandledExit) {
+          return retryAlreadyHandledExit;
         }
       } else if (editHeal?.kind === 'mark_item_blocked' && item) {
         try {
@@ -2248,6 +2492,10 @@ export async function runAgentPipeline(
       const verifyWrongRepoExit = await maybeExitWrongRepoAfterEdit();
       if (verifyWrongRepoExit) {
         return verifyWrongRepoExit;
+      }
+      const verifyAlreadyHandledExit = await maybeExitAlreadyHandledAfterEdit();
+      if (verifyAlreadyHandledExit) {
+        return verifyAlreadyHandledExit;
       }
 
       invalidateStaleVerificationsOnEdit(db, {
@@ -2468,6 +2716,10 @@ export async function runAgentPipeline(
         const reworkWrongRepoExit = await maybeExitWrongRepoAfterEdit();
         if (reworkWrongRepoExit) {
           return reworkWrongRepoExit;
+        }
+        const reworkAlreadyHandledExit = await maybeExitAlreadyHandledAfterEdit();
+        if (reworkAlreadyHandledExit) {
+          return reworkAlreadyHandledExit;
         }
 
         invalidateStaleVerificationsOnEdit(db, {
@@ -2876,6 +3128,30 @@ export async function dispatchInboxEventToRuntime(
       handlingReason: `自动派发去重跳过：命中已有会话「${match.title.slice(0, 80)}」（${match.sessionId}）`,
       linkedItemId: promoted.item.id,
       dispatchedSessionId: match.sessionId,
+    });
+  } else if (pipeline.status === 'already_handled' && pipeline.alreadyHandled) {
+    const ah = pipeline.alreadyHandled;
+    let duplicateItemId: string | null = null;
+    if (ah.disposition !== 'partial_fix_elsewhere' && ah.relatedItemIds.length > 0) {
+      for (const relId of ah.relatedItemIds) {
+        if (relId === promoted.item.id) continue;
+        try {
+          duplicateItemId = getItem(db, relId).id;
+          break;
+        } catch {
+          // skip invalid id
+        }
+      }
+    }
+    finalEvent = updateInboxEventStatus(db, existingEvent.id, {
+      handlingStatus: 'processed',
+      handlingSource: origin === 'navmark_auto' ? 'ai' : 'human',
+      handlingReason:
+        pipeline.editSummary ??
+        `Already handled (${ah.disposition}): ${ah.reason.slice(0, 200)}`,
+      linkedItemId: promoted.item.id,
+      ...(duplicateItemId ? { duplicateItemId } : {}),
+      ...(pipeline.sessionId ? { dispatchedSessionId: pipeline.sessionId } : {}),
     });
   } else if (pipeline.sessionId) {
     finalEvent = updateInboxEventStatus(db, existingEvent.id, {

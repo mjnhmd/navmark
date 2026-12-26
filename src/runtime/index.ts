@@ -84,6 +84,8 @@ export {
   validateEditPayload,
   validateForensicPayload,
   validateReviewPayload,
+  type AlreadyHandledDisposition,
+  type AlreadyHandledReport,
   type EditStagePayload,
   type ForensicStagePayload,
   type ReviewStagePayload,

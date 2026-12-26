@@ -19,9 +19,25 @@ export interface WrongRepositoryReport {
   reason: string;
 }
 
+export type AlreadyHandledDisposition =
+  | 'none'
+  | 'already_fixed'
+  | 'duplicate_in_progress'
+  | 'partial_fix_elsewhere';
+
+export interface AlreadyHandledReport {
+  detected: boolean;
+  disposition: AlreadyHandledDisposition;
+  relatedItemIds: string[];
+  existingBranches: string[];
+  existingCommits: string[];
+  reason: string;
+}
+
 export interface ForensicStagePayload extends ForensicBriefPayload {
   openedRuleIds: number[];
   wrongRepository?: WrongRepositoryReport;
+  alreadyHandled?: AlreadyHandledReport;
 }
 
 export interface EditStagePayload {
@@ -35,6 +51,7 @@ export interface EditStagePayload {
     detail: string;
   }>;
   wrongRepository?: WrongRepositoryReport;
+  alreadyHandled?: AlreadyHandledReport;
 }
 
 export interface ReviewStagePayload {
@@ -71,6 +88,52 @@ const WRONG_REPOSITORY_SCHEMA: Record<string, unknown> = {
   },
 };
 
+const ALREADY_HANDLED_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  additionalProperties: false,
+  required: [
+    'detected',
+    'disposition',
+    'relatedItemIds',
+    'existingBranches',
+    'existingCommits',
+    'reason',
+  ],
+  properties: {
+    detected: {
+      type: 'boolean',
+      description:
+        'True ONLY when codebase/git/ledger inspection proves this bug is already fixed, already being worked on in another open item/branch, or partially fixed on another branch whose prerequisite commits are missing from the current base branch (so editing here would duplicate prior fixes).',
+    },
+    disposition: {
+      type: 'string',
+      enum: ['none', 'already_fixed', 'duplicate_in_progress', 'partial_fix_elsewhere'],
+      description:
+        'none when detected=false; already_fixed when existing code/branch fully fixes the reported symptom (e.g. older client version hitting a fixed bug); duplicate_in_progress when an active fix already covers it; partial_fix_elsewhere when prerequisite fixes live on another branch missing from current base and a gap remains (stop and report instead of rewriting prior commits).',
+    },
+    relatedItemIds: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Existing NavMark item IDs (e.g. BUG-0144) that already address or partially address this bug.',
+    },
+    existingBranches: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Git branch names containing the existing or prerequisite fix.',
+    },
+    existingCommits: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Commit SHAs containing the existing or prerequisite fix.',
+    },
+    reason: {
+      type: 'string',
+      description:
+        'Concrete evidence comparing the reported symptom/client version against existing fixes, branches, commits, and any remaining gap (empty string when detected=false).',
+    },
+  },
+};
+
 export const FORENSIC_STAGE_SCHEMA: Record<string, unknown> = {
   type: 'object',
   additionalProperties: false,
@@ -81,6 +144,7 @@ export const FORENSIC_STAGE_SCHEMA: Record<string, unknown> = {
     'logSources',
     'openedRuleIds',
     'wrongRepository',
+    'alreadyHandled',
   ],
   properties: {
     hypothesis: {
@@ -108,6 +172,7 @@ export const FORENSIC_STAGE_SCHEMA: Record<string, unknown> = {
       description: 'Numeric IDs of any rules/RULE-<id>.md files opened during investigation.',
     },
     wrongRepository: WRONG_REPOSITORY_SCHEMA,
+    alreadyHandled: ALREADY_HANDLED_SCHEMA,
   },
 };
 
@@ -121,6 +186,7 @@ export const EDIT_STAGE_SCHEMA: Record<string, unknown> = {
     'openedRuleIds',
     'detours',
     'wrongRepository',
+    'alreadyHandled',
   ],
   properties: {
     summary: {
@@ -163,6 +229,7 @@ export const EDIT_STAGE_SCHEMA: Record<string, unknown> = {
       },
     },
     wrongRepository: WRONG_REPOSITORY_SCHEMA,
+    alreadyHandled: ALREADY_HANDLED_SCHEMA,
   },
 };
 
@@ -269,6 +336,40 @@ function parseWrongRepository(raw: unknown): WrongRepositoryReport | undefined {
   return { detected, suggestedProjectKey, reason };
 }
 
+const VALID_ALREADY_HANDLED_DISPOSITIONS = new Set<AlreadyHandledDisposition>([
+  'none',
+  'already_fixed',
+  'duplicate_in_progress',
+  'partial_fix_elsewhere',
+]);
+
+function parseAlreadyHandled(raw: unknown): AlreadyHandledReport | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const detected = rec.detected === true;
+  const rawDisp = typeof rec.disposition === 'string' ? rec.disposition.trim() : '';
+  const validDisp = VALID_ALREADY_HANDLED_DISPOSITIONS.has(rawDisp as AlreadyHandledDisposition)
+    ? (rawDisp as AlreadyHandledDisposition)
+    : null;
+  const disposition: AlreadyHandledDisposition = !detected
+    ? 'none'
+    : validDisp && validDisp !== 'none'
+      ? validDisp
+      : 'already_fixed';
+  const relatedItemIds = [...new Set(toStringArray(rec.relatedItemIds, 10).map((id) => id.toUpperCase()))];
+  const existingBranches = [...new Set(toStringArray(rec.existingBranches, 10))];
+  const existingCommits = [...new Set(toStringArray(rec.existingCommits, 10))];
+  const reason = typeof rec.reason === 'string' ? rec.reason.trim().slice(0, 600) : '';
+  return {
+    detected,
+    disposition,
+    relatedItemIds,
+    existingBranches,
+    existingCommits,
+    reason,
+  };
+}
+
 export function validateForensicPayload(
   candidate: unknown,
   fallbackRawText = '',
@@ -277,14 +378,20 @@ export function validateForensicPayload(
   if (!obj) return null;
   const hypothesis = typeof obj.hypothesis === 'string' ? obj.hypothesis.trim() : '';
   const wrongRepository = parseWrongRepository(obj.wrongRepository);
-  if (!hypothesis && !wrongRepository?.detected) return null;
+  const alreadyHandled = parseAlreadyHandled(obj.alreadyHandled);
+  if (!hypothesis && !wrongRepository?.detected && !alreadyHandled?.detected) return null;
   return {
-    hypothesis: hypothesis || wrongRepository?.reason || 'Detected wrong repository',
+    hypothesis:
+      hypothesis ||
+      wrongRepository?.reason ||
+      alreadyHandled?.reason ||
+      'Completed forensic inspection',
     keyEvidence: toStringArray(obj.keyEvidence, 16),
     suspectFiles: toStringArray(obj.suspectFiles, 20),
     logSources: toStringArray(obj.logSources, 12),
     openedRuleIds: toIntArray(obj.openedRuleIds, 24),
     ...(wrongRepository ? { wrongRepository } : {}),
+    ...(alreadyHandled ? { alreadyHandled } : {}),
   };
 }
 
@@ -296,7 +403,15 @@ export function validateEditPayload(
   if (!obj) return null;
   const summary = typeof obj.summary === 'string' ? obj.summary.trim() : '';
   const wrongRepository = parseWrongRepository(obj.wrongRepository);
-  if (!summary && !Array.isArray(obj.touchedFiles) && !wrongRepository?.detected) return null;
+  const alreadyHandled = parseAlreadyHandled(obj.alreadyHandled);
+  if (
+    !summary &&
+    !Array.isArray(obj.touchedFiles) &&
+    !wrongRepository?.detected &&
+    !alreadyHandled?.detected
+  ) {
+    return null;
+  }
 
   const detours: EditStagePayload['detours'] = [];
   if (Array.isArray(obj.detours)) {
@@ -316,13 +431,20 @@ export function validateEditPayload(
   }
 
   return {
-    summary: summary || (wrongRepository?.detected ? wrongRepository.reason || 'Detected wrong repository' : 'Completed stage edits'),
+    summary:
+      summary ||
+      (wrongRepository?.detected
+        ? wrongRepository.reason || 'Detected wrong repository'
+        : alreadyHandled?.detected
+          ? alreadyHandled.reason || 'Detected already handled issue'
+          : 'Completed stage edits'),
     rootCauseMechanism:
       typeof obj.rootCauseMechanism === 'string' ? obj.rootCauseMechanism.trim() : '',
     touchedFiles: toStringArray(obj.touchedFiles, 50),
     openedRuleIds: toIntArray(obj.openedRuleIds, 24),
     detours,
     ...(wrongRepository ? { wrongRepository } : {}),
+    ...(alreadyHandled ? { alreadyHandled } : {}),
   };
 }
 
