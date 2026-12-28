@@ -1,3 +1,7 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -465,5 +469,91 @@ describe('Orca runtime adapter', () => {
     const revLaunch = seenCommands.find((c) => c[0] === 'agent' && c[1] === 'launch')!;
     expect(revLaunch[revLaunch.indexOf('--agent') + 1]).toBe('claude');
     expect(revLaunch).not.toContain('--model');
+  });
+
+  it('rejects disableTools: true before invoking Orca CLI', async () => {
+    let called = false;
+    const execImpl: OrcaExecFn = async () => {
+      called = true;
+      return okJson({});
+    };
+
+    const rt = createOrcaRuntime({ execImpl, pollIntervalMs: 20 });
+    await expect(
+      rt.executeStage(
+        makeStageReq({ stage: 'review', readOnly: true, disableTools: true }),
+        makeRuntimeCtx(),
+      ),
+    ).rejects.toThrow(/disableTools/i);
+    expect(called).toBe(false);
+  });
+
+  it('reports explicit read-only warning on clean review and fails closed when a read-only Orca stage mutates the workspace', async () => {
+    const tmpRepo = mkdtempSync(join(tmpdir(), 'navmark-orca-ro-'));
+    try {
+      const git = (args: string[]) =>
+        spawnSync('git', args, { cwd: tmpRepo, encoding: 'utf8' });
+      expect(git(['init']).status).toBe(0);
+      expect(git(['config', 'user.email', 'test@navmark.local']).status).toBe(0);
+      expect(git(['config', 'user.name', 'NavMark Test']).status).toBe(0);
+      writeFileSync(join(tmpRepo, 'app.ts'), 'export const v = 1;\n', 'utf8');
+      expect(git(['add', '.']).status).toBe(0);
+      expect(git(['commit', '-m', 'init']).status).toBe(0);
+
+      let mutateDuringReview = false;
+      const execImpl: OrcaExecFn = async (_bin, args) => {
+        const key = args.slice(0, 2).join(' ');
+        if (key === 'repo list') {
+          return okJson({ repos: [{ id: 'r1', path: tmpRepo }] });
+        }
+        if (key === 'agent launch') {
+          if (mutateDuringReview) {
+            writeFileSync(join(tmpRepo, 'app.ts'), 'export const v = 999;\n', 'utf8');
+          }
+          return okJson({ outcome: { kind: 'structured', sessionId: 'sess-ro-1' } });
+        }
+        if (key === 'chat rename') return okJson({ applied: true });
+        if (key === 'agent show') return okJson({ places: [{ state: 'done' }] });
+        if (key === 'agent read') {
+          return okJson({
+            state: 'done',
+            entries: [
+              {
+                role: 'assistant',
+                text: '```navmark-stage-json\n{"verdict":"pass","summary":"LGTM","findings":[],"openedRuleIds":[]}\n```',
+              },
+            ],
+          });
+        }
+        throw new Error(`unexpected command: ${args.join(' ')}`);
+      };
+
+      const rt = createOrcaRuntime({
+        execImpl,
+        pollIntervalMs: 20,
+        reviewAgent: 'claude',
+      });
+
+      const cleanRes = await rt.executeStage(
+        makeStageReq({ stage: 'review', readOnly: true, cwd: tmpRepo }),
+        makeRuntimeCtx(),
+      );
+      expect(cleanRes.effectiveMode).toMatchObject({
+        requested: 'read-only',
+        actual: 'full-access',
+        lowered: false,
+      });
+      expect(cleanRes.effectiveMode?.warning).toMatch(/read-only sandbox/i);
+
+      mutateDuringReview = true;
+      await expect(
+        rt.executeStage(
+          makeStageReq({ stage: 'review', readOnly: true, cwd: tmpRepo }),
+          makeRuntimeCtx(),
+        ),
+      ).rejects.toThrow(/mutated workspace.*app\.ts/i);
+    } finally {
+      rmSync(tmpRepo, { recursive: true, force: true });
+    }
   });
 });

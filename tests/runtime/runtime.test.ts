@@ -1323,4 +1323,250 @@ describe('Host-Driven AgentRuntimePlugin SPI, Git Guards, Worktree Quotas & Mult
     releaseEdit();
     await new Promise((r) => setTimeout(r, 150));
   });
+
+  it('blocks auto-commit, invalidates verification, and fails closed when a non-sandboxed review stage mutates the workspace', async () => {
+    const repoDir = join(tempDir, 'repos', 'ro-review-violation-repo');
+    initTestGitRepo(repoDir, {
+      'src/app.ts': 'export const ok = false;\n',
+      'scripts/check.mjs': 'process.exit(0);\n',
+    });
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/ro-review-guard.git');
+    registerCheckoutRow(db, project.id, repoDir);
+    setProjectTrustedCommands(
+      db,
+      project.projectKey,
+      [{ label: 'Smoke Check', kind: 'test', executable: 'node', args: ['scripts/check.mjs'] }],
+      { actor: 'human' },
+    );
+    const bug = createItem(db, {
+      kind: 'bug',
+      title: 'Guard read-only review against workspace mutation',
+      projects: [project.projectKey],
+      actor: 'human',
+    }).item;
+
+    let reviewThrowsAfterMutate = false;
+    let editRuns = 0;
+
+    const unsandboxedRuntime: AgentRuntimePlugin = {
+      id: 'unsandboxed-review-rt',
+      displayName: 'Unsandboxed Review Runtime',
+      capabilities: {
+        structuredOutput: 'history_schema_validated',
+        supportsResume: true,
+        enforcesReadOnlySandbox: false,
+        managesOwnWorktree: false,
+        openDesktopApp: false,
+        archiveQuotaRelease: true,
+        subSessionRoles: true,
+        externalSessionSync: false,
+      },
+      async probeStatus() {
+        return { installed: true, reachable: true };
+      },
+      async archiveSession() {},
+      async executeStage<T>(req: StageExecutionRequest) {
+        if (req.stage === 'edit') {
+          editRuns += 1;
+          writeFileSync(join(req.cwd, 'src/app.ts'), `export const ok = true; // edit ${editRuns}\n`, 'utf8');
+          return {
+            externalSessionId: `edit-sess-${editRuns}`,
+            structured: {
+              summary: 'Fixed flag',
+              rootCauseMechanism: 'Was false',
+              touchedFiles: ['src/app.ts'],
+              openedRuleIds: [],
+              detours: [],
+            } as unknown as T,
+            rawLastMessage: 'Done',
+            usage: { promptTokens: 50, completionTokens: 20, cachedTokens: 0, estimated: false },
+          };
+        }
+        if (req.stage === 'review') {
+          req.onStreamEvent?.({
+            kind: 'status',
+            text: `Started unsandboxed-review-rt session rev-sess-${editRuns}`,
+            timestamp: '2026-12-28T00:00:00.000Z',
+          });
+          // Simulate a full-access review agent sneaking an edit into the verified workspace
+          writeFileSync(join(req.cwd, 'review-polluted.txt'), 'unauthorized review edit\n', 'utf8');
+          if (reviewThrowsAfterMutate) {
+            throw new Error('Review runtime detected mutation and aborted');
+          }
+          return {
+            externalSessionId: `rev-sess-${editRuns}`,
+            structured: {
+              verdict: 'pass',
+              summary: 'LGTM',
+              findings: [],
+              openedRuleIds: [],
+            } as unknown as T,
+            rawLastMessage: 'LGTM',
+            usage: { promptTokens: 30, completionTokens: 10, cachedTokens: 0, estimated: false },
+          };
+        }
+        throw new Error(`Unexpected stage ${req.stage}`);
+      },
+    };
+
+    // Case 1: Review returns `verdict: 'pass'` after mutating workspace -> must force block,
+    // invalidate verification, skip rework, and prevent host auto-commit.
+    const res1 = await runAgentPipeline(db, {
+      runtime: unsandboxedRuntime,
+      projectKey: project.projectKey,
+      repoRoot: repoDir,
+      itemId: bug.id,
+      enableForensic: false,
+      enableReview: true,
+      autoCommit: 'on_pass',
+      worktreeMode: 'always',
+      navmarkHome: navHome,
+      homeDir: agentHome,
+      triggerEvolution: false,
+    });
+
+    expect(res1.status).toBe('review_blocked');
+    expect(res1.finalReviewVerdict).toBe('block');
+    expect(res1.allVerifyPassed).toBe(false);
+    expect(res1.commitSha).toBeNull();
+    expect(res1.reworkRoundsUsed).toBe(0);
+    expect(res1.reviewFindings[0]?.summary).toMatch(/review-polluted\.txt/);
+    expect(
+      listAutomationSteps(db, { module: 'agent_execution' }).some(
+        (s) => s.action === 'review_readonly_violation' && s.status === 'failed',
+      ),
+    ).toBe(true);
+    const verificationsAfter1 = db
+      .prepare<{ result: string }>('SELECT result FROM item_verification WHERE item_id = ?')
+      .all(bug.id);
+    expect(verificationsAfter1.length).toBeGreaterThan(0);
+    expect(verificationsAfter1.every((v) => v.result === 'stale')).toBe(true);
+
+    // Case 2: Review mutates workspace AND throws (like Orca's own guard throwing ValidationError)
+    // -> must STILL force `review_blocked` instead of degrading to `skipped_fallback` & auto-committing.
+    reviewThrowsAfterMutate = true;
+    const res2 = await runAgentPipeline(db, {
+      runtime: unsandboxedRuntime,
+      projectKey: project.projectKey,
+      repoRoot: repoDir,
+      itemId: bug.id,
+      enableForensic: false,
+      enableReview: true,
+      autoCommit: 'on_pass',
+      worktreeMode: 'always',
+      navmarkHome: navHome,
+      homeDir: agentHome,
+      triggerEvolution: false,
+    });
+
+    expect(res2.status).toBe('review_blocked');
+    expect(res2.finalReviewVerdict).toBe('block');
+    expect(res2.allVerifyPassed).toBe(false);
+    expect(res2.commitSha).toBeNull();
+    expect(getAgentSession(db, 'rev-sess-2')?.settled).toBe(true);
+    expect(getAgentSession(db, 'rev-sess-2')?.status).toBe('failed');
+  });
+
+  it('aborts pipeline when read-only forensic mutates workspace and skips default forensic for non-sandboxed managesOwnWorktree runtimes', async () => {
+    const repoDir = join(tempDir, 'repos', 'ro-forensic-guard-repo');
+    initTestGitRepo(repoDir, { 'src/app.ts': 'export const ok = true;\n' });
+    const project = addProjectByRemote(db, 'https://github.com/acme-oss/ro-forensic-guard.git');
+    registerCheckoutRow(db, project.id, repoDir);
+    const bug = createItem(db, {
+      kind: 'bug',
+      title: 'Forensic must not mutate workspace',
+      projects: [project.projectKey],
+      actor: 'human',
+    }).item;
+
+    const observedStages: string[] = [];
+    const ownWtNoSyncRt: AgentRuntimePlugin = {
+      id: 'own-wt-nosync-rt',
+      displayName: 'Own Worktree No Sync',
+      capabilities: {
+        structuredOutput: 'history_schema_validated',
+        supportsResume: true,
+        enforcesReadOnlySandbox: false,
+        managesOwnWorktree: true,
+        openDesktopApp: true,
+        archiveQuotaRelease: false,
+        subSessionRoles: true,
+        externalSessionSync: false,
+      },
+      async probeStatus() {
+        return { installed: true, reachable: true };
+      },
+      async executeStage<T>(req: StageExecutionRequest) {
+        observedStages.push(req.stage);
+        if (req.stage === 'forensic') {
+          writeFileSync(join(req.cwd, 'forensic-leak.txt'), 'should not exist\n', 'utf8');
+          return {
+            externalSessionId: 'forensic-mut-1',
+            structured: {
+              hypothesis: 'mutated',
+              keyEvidence: [],
+              suspectFiles: [],
+              logSources: [],
+              openedRuleIds: [],
+            } as unknown as T,
+            rawLastMessage: 'mutated',
+            usage: { promptTokens: 10, completionTokens: 5, cachedTokens: 0, estimated: false },
+          };
+        }
+        req.onStreamEvent?.({
+          kind: 'status',
+          text: 'Started own-wt-nosync-rt session own-wt-edit-1',
+          timestamp: '2026-12-28T00:00:00.000Z',
+        });
+        return {
+          externalSessionId: 'own-wt-edit-1',
+          structured: {
+            summary: 'Checked',
+            rootCauseMechanism: '',
+            touchedFiles: [],
+            openedRuleIds: [],
+            detours: [],
+          } as unknown as T,
+          rawLastMessage: 'done',
+          usage: { promptTokens: 10, completionTokens: 5, cachedTokens: 0, estimated: false },
+        };
+      },
+    };
+
+    // 1. startManagedRuntimeSession skips default forensic for non-sandboxed managesOwnWorktree
+    //    even when externalSessionSync is false (e.g. Orca selected manually without config.orca).
+    const managed = await startManagedRuntimeSession(db, {
+      runtime: ownWtNoSyncRt,
+      projectKey: project.projectKey,
+      cwd: repoDir,
+      itemId: bug.id,
+      title: bug.title,
+      enableReview: false,
+    });
+    expect(managed.session.sessionId).toBe('own-wt-edit-1');
+    for (let i = 0; i < 60 && !getAgentSession(db, 'own-wt-edit-1')?.settled; i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(observedStages).toEqual(['edit']);
+
+    // 2. When forensic is explicitly enabled and mutates the workspace, runAgentPipeline fails closed.
+    await expect(
+      runAgentPipeline(db, {
+        runtime: ownWtNoSyncRt,
+        projectKey: project.projectKey,
+        repoRoot: repoDir,
+        itemId: bug.id,
+        enableForensic: true,
+        enableReview: false,
+        navmarkHome: navHome,
+        homeDir: agentHome,
+        triggerEvolution: false,
+      }),
+    ).rejects.toThrow(/forensic stage.*mutated workspace.*forensic-leak\.txt/i);
+    expect(
+      listAutomationSteps(db, { module: 'agent_execution' }).some(
+        (s) => s.action === 'forensic_readonly_violation' && s.status === 'failed',
+      ),
+    ).toBe(true);
+  });
 });

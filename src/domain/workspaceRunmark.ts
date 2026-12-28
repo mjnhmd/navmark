@@ -373,3 +373,68 @@ export function explainRunmarkStaleness(
     changedReasons: reasons,
   };
 }
+
+export interface ReadOnlyWorkspaceMutation {
+  violated: boolean;
+  headChanged: boolean;
+  branchChanged: boolean;
+  mutatedFiles: string[];
+  summary: string;
+}
+
+/**
+ * Compare pre- and post-stage `WorkspaceRunmark` snapshots for a read-only stage (`forensic` / `review`).
+ * Detects any tracked/untracked file modification, addition, deletion, git commit (`HEAD` move), or
+ * branch switch performed by a non-sandboxed runtime.
+ */
+export function detectReadOnlyWorkspaceMutation(
+  before: WorkspaceRunmark,
+  after: WorkspaceRunmark,
+): ReadOnlyWorkspaceMutation {
+  const headChanged = before.headSha !== after.headSha;
+  const branchChanged = before.branch !== after.branch;
+  const allPaths = new Set<string>([
+    ...Object.keys(before.dirtyFileHashes),
+    ...Object.keys(after.dirtyFileHashes),
+  ]);
+  const mutatedFiles: string[] = [];
+  for (const file of allPaths) {
+    if (before.dirtyFileHashes[file] !== after.dirtyFileHashes[file]) {
+      mutatedFiles.push(file);
+    }
+  }
+  mutatedFiles.sort();
+
+  const violated =
+    headChanged ||
+    branchChanged ||
+    mutatedFiles.length > 0 ||
+    before.codeFingerprint !== after.codeFingerprint;
+
+  const parts: string[] = [];
+  if (headChanged) {
+    parts.push(
+      `HEAD ${(before.headSha ?? 'none').slice(0, 8)} -> ${(after.headSha ?? 'none').slice(0, 8)}`,
+    );
+  }
+  if (branchChanged) {
+    parts.push(`branch ${before.branch ?? 'detached'} -> ${after.branch ?? 'detached'}`);
+  }
+  if (mutatedFiles.length > 0) {
+    const preview = mutatedFiles.slice(0, 6).join(', ');
+    parts.push(
+      `files(${mutatedFiles.length}): ${preview}${mutatedFiles.length > 6 ? ', ...' : ''}`,
+    );
+  }
+  if (violated && parts.length === 0) {
+    parts.push('workspace codeFingerprint changed');
+  }
+
+  return {
+    violated,
+    headChanged,
+    branchChanged,
+    mutatedFiles,
+    summary: parts.join('; '),
+  };
+}

@@ -13,6 +13,10 @@ import { dirname, resolve } from 'node:path';
 
 import { ValidationError } from '../../domain/errors.js';
 import { readInstallation, type InstallationOrcaConfig } from '../../domain/installation.js';
+import {
+  captureWorkspaceRunmark,
+  detectReadOnlyWorkspaceMutation,
+} from '../../domain/workspaceRunmark.js';
 import type {
   AgentRuntimePlugin,
   PipelineStageRole,
@@ -728,11 +732,46 @@ export function createOrcaRuntime(options: OrcaAdapterOptions = {}): AgentRuntim
       const isReviewStage = req.stage === 'review';
       const effectiveReadOnly = req.readOnly || isReviewStage;
 
+      if (req.disableTools) {
+        throw new ValidationError(
+          'Orca runtime runs in full-access mode and cannot enforce `disableTools: true`; use a sandboxed CLI runtime such as `claude-cli`.',
+        );
+      }
+
+      const buildEffectiveMode = (): NonNullable<StageExecutionResult<T>['effectiveMode']> =>
+        effectiveReadOnly
+          ? {
+              requested: 'read-only',
+              actual: 'full-access',
+              lowered: false,
+              warning:
+                'Orca CLI runs in full-access mode without a read-only sandbox; read-only compliance was verified via workspace runmark.',
+            }
+          : {
+              requested: 'full-access',
+              actual: 'full-access',
+              lowered: false,
+            };
+
+      const assertReadOnlyWorkspaceUnchanged = (
+        workspacePath: string | null,
+        preRunmark: ReturnType<typeof captureWorkspaceRunmark> | null,
+      ): void => {
+        if (!effectiveReadOnly || !workspacePath || !preRunmark) return;
+        const postRunmark = captureWorkspaceRunmark(workspacePath);
+        const mutation = detectReadOnlyWorkspaceMutation(preRunmark, postRunmark);
+        if (mutation.violated) {
+          throw new ValidationError(
+            `Orca read-only stage '${req.stage}' mutated workspace (${mutation.summary})`,
+          );
+        }
+      };
+
       const stagePrompt = [
         req.missionPrompt,
         '',
         effectiveReadOnly
-          ? '【只读约束】不要修改源码、配置或执行 git 写操作。'
+          ? '【严格只读约束 / STRICT READ-ONLY】禁止修改、新建或删除任何文件，禁止执行会改动工作区或 Git 状态（add/commit/checkout/reset/clean/stash/push）的命令；宿主会在评审结束后校验工作区指纹，任何写入都将导致本次只读阶段直接阻断并使验证失效。'
           : '【本地约束】本地修改与验证后不要 git push，不要发送外部消息。',
         '',
         '【结构化结尾】完成后在回复末尾附一个 `navmark-stage-json` 代码块（字段须完整有效）：',
@@ -742,6 +781,11 @@ export function createOrcaRuntime(options: OrcaAdapterOptions = {}): AgentRuntim
       const resumeId = req.resumeExternalSessionId?.trim();
       if (resumeId) {
         const sessionId = normalizeOrcaSessionId(resumeId);
+        const resumeWorkspacePath = existsSync(req.cwd) ? resolve(req.cwd) : null;
+        const preReadOnlyRunmark =
+          effectiveReadOnly && resumeWorkspacePath
+            ? captureWorkspaceRunmark(resumeWorkspacePath)
+            : null;
         const beforeSnap = await readLatestAssistantReply(
           cfg.binary,
           sessionId,
@@ -814,17 +858,15 @@ export function createOrcaRuntime(options: OrcaAdapterOptions = {}): AgentRuntim
           lastAssistantMessage = settled.lastAssistantMessage;
         }
 
+        assertReadOnlyWorkspaceUnchanged(resumeWorkspacePath, preReadOnlyRunmark);
+
         const structured = extractOrcaStageStructuredOutput(lastAssistantMessage) as T | null;
         return {
           externalSessionId: sessionId,
           structured,
           rawLastMessage: lastAssistantMessage,
           usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0, estimated: true },
-          effectiveMode: {
-            requested: effectiveReadOnly ? 'read-only-prompt' : 'full-access',
-            actual: 'full-access',
-            lowered: false,
-          },
+          effectiveMode: buildEffectiveMode(),
         };
       }
 
@@ -865,6 +907,8 @@ export function createOrcaRuntime(options: OrcaAdapterOptions = {}): AgentRuntim
       let sessionId = '';
       let worktreePathOverride: string | null | undefined = undefined;
       let effectiveBaseBranch: string | null | undefined = undefined;
+      let readOnlyWorkspacePath: string | null = null;
+      let preReadOnlyRunmark: ReturnType<typeof captureWorkspaceRunmark> | null = null;
 
       if (!effectiveReadOnly) {
         const wtName = sanitizeWorktreeName(req.itemId, req.projectKey, req.runId);
@@ -924,6 +968,10 @@ export function createOrcaRuntime(options: OrcaAdapterOptions = {}): AgentRuntim
       } else {
         // Read-only forensic / review stage attaches directly to the existing workspace (no extra worktree).
         const targetWorktreePath = existsSync(req.cwd) ? resolve(req.cwd) : registeredRepoPath;
+        if (existsSync(targetWorktreePath)) {
+          readOnlyWorkspacePath = targetWorktreePath;
+          preReadOnlyRunmark = captureWorkspaceRunmark(targetWorktreePath);
+        }
         const launchInWorkspace = async () =>
           runJson<OrcaAgentLaunchResult>(
             cfg.binary,
@@ -994,6 +1042,8 @@ export function createOrcaRuntime(options: OrcaAdapterOptions = {}): AgentRuntim
         },
       });
 
+      assertReadOnlyWorkspaceUnchanged(readOnlyWorkspacePath, preReadOnlyRunmark);
+
       const structured = extractOrcaStageStructuredOutput(settled.lastAssistantMessage) as T | null;
 
       return {
@@ -1001,11 +1051,7 @@ export function createOrcaRuntime(options: OrcaAdapterOptions = {}): AgentRuntim
         structured,
         rawLastMessage: settled.lastAssistantMessage,
         usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0, estimated: true },
-        effectiveMode: {
-          requested: effectiveReadOnly ? 'read-only-prompt' : 'full-access',
-          actual: 'full-access',
-          lowered: false,
-        },
+        effectiveMode: buildEffectiveMode(),
         ...(worktreePathOverride !== undefined ? { worktreePathOverride } : {}),
         ...(effectiveBaseBranch !== undefined ? { effectiveBaseBranch } : {}),
       };

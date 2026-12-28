@@ -86,7 +86,11 @@ import {
   commitCleanSessionChanges,
   getCleanWorkspaceDiff,
 } from '../domain/workspaceGitReview.js';
-import { computeCodeFingerprint } from '../domain/workspaceRunmark.js';
+import {
+  captureWorkspaceRunmark,
+  computeCodeFingerprint,
+  detectReadOnlyWorkspaceMutation,
+} from '../domain/workspaceRunmark.js';
 import { PLUGIN_TIMEOUT_DEFAULTS, withPluginBoundary } from '../plugins/boundary.js';
 import { createRuntimeContext, createRuntimeSyncContext } from '../plugins/context.js';
 import type { PluginRegistry } from '../plugins/registry.js';
@@ -100,6 +104,7 @@ import type {
   PluginSecurityPolicy,
   RuntimeStreamEvent,
   SelfHealAction,
+  StageExecutionResult,
 } from '../shared/pluginSdk.js';
 import { installReadOnlyGitHooksGuard } from './gitGuard.js';
 import {
@@ -1811,7 +1816,11 @@ export async function runAgentPipeline(
       targetCtx: ReturnType<typeof createRuntimeContext>,
       childId: string,
     ) => {
-      if (!targetRuntime.capabilities.archiveQuotaRelease || !targetRuntime.archiveSession) {
+      if (
+        !targetRuntime.capabilities.archiveQuotaRelease ||
+        !targetRuntime.archiveSession ||
+        archivedChildSessionIds.includes(childId)
+      ) {
         return;
       }
       const archived = await withPluginBoundary<boolean>({
@@ -1961,6 +1970,29 @@ export async function runAgentPipeline(
           estimated: res.usage.estimated,
         });
         return res;
+      } catch (stageErr) {
+        if (earlyStartedSid && earlyStartedSid !== mainSessionId) {
+          if (!childSessionIds.includes(earlyStartedSid)) {
+            childSessionIds.push(earlyStartedSid);
+          }
+          if (params.stage === 'review') {
+            reviewSessionId = earlyStartedSid;
+          } else if (params.stage === 'forensic') {
+            forensicSessionId = earlyStartedSid;
+          }
+          try {
+            updateAgentSessionStatus(db, earlyStartedSid, {
+              status: 'failed',
+              settled: true,
+              lastAssistantMessage: redactText(
+                stageErr instanceof Error ? stageErr.message : String(stageErr),
+              ).slice(0, 600),
+            });
+          } catch {
+            // non-fatal
+          }
+        }
+        throw stageErr;
       } finally {
         cleanup();
       }
@@ -1977,20 +2009,66 @@ export async function runAgentPipeline(
         runContextDir: runCtx.runContextDir,
         locale: promptLocale,
       });
-      const forensicRes = await runSingleStage<ForensicStagePayload>({
-        stageRuntime: runtime,
-        stageCtx: runtimeCtx,
-        stage: 'forensic',
-        readOnly: true,
-        schema: FORENSIC_STAGE_SCHEMA,
-        prompt: forensicPrompt,
-        modelOverride: options.model,
-      });
-      forensicSessionId = forensicRes.externalSessionId;
+      const preForensicRunmark = captureWorkspaceRunmark(workspace.cwd);
+      let forensicRes: StageExecutionResult<ForensicStagePayload> | undefined;
+      let forensicErr: unknown = null;
+      try {
+        forensicRes = await runSingleStage<ForensicStagePayload>({
+          stageRuntime: runtime,
+          stageCtx: runtimeCtx,
+          stage: 'forensic',
+          readOnly: true,
+          schema: FORENSIC_STAGE_SCHEMA,
+          prompt: forensicPrompt,
+          modelOverride: options.model,
+        });
+      } catch (err) {
+        forensicErr = err;
+      }
+      const postForensicRunmark = captureWorkspaceRunmark(workspace.cwd);
+      const forensicMutation = detectReadOnlyWorkspaceMutation(
+        preForensicRunmark,
+        postForensicRunmark,
+      );
+      if (forensicMutation.violated) {
+        const failedForensicId = forensicRes?.externalSessionId ?? forensicSessionId;
+        recordAutomationStep(db, {
+          runId,
+          stage: 'guard',
+          module: 'agent_execution',
+          action: 'forensic_readonly_violation',
+          targetKind: item ? 'item' : 'agent_session',
+          targetId: item?.id ?? failedForensicId ?? options.projectKey,
+          title: `Read-only forensic stage mutated workspace (${runtime.id})`,
+          reason: forensicMutation.summary,
+          outputJson: {
+            runtimeId: runtime.id,
+            forensicSessionId: failedForensicId,
+            enforcesReadOnlySandbox: runtime.capabilities.enforcesReadOnlySandbox,
+            headChanged: forensicMutation.headChanged,
+            branchChanged: forensicMutation.branchChanged,
+            preHeadSha: preForensicRunmark.headSha,
+            postHeadSha: postForensicRunmark.headSha,
+            mutatedFiles: forensicMutation.mutatedFiles,
+          },
+          status: 'failed',
+        });
+        if (failedForensicId) {
+          await maybeArchiveChildSession(runtime, effectivePluginId, runtimeCtx, failedForensicId);
+        }
+        throw new ValidationError(
+          `Read-only forensic stage (${runtime.id}) violated read-only invariant and mutated workspace (${forensicMutation.summary}); aborted to protect workspace integrity.`,
+        );
+      }
+      if (forensicErr !== null) {
+        throw forensicErr;
+      }
+      const forensicResult = forensicRes!;
+      forensicSessionId = forensicResult.externalSessionId;
 
       const parsedForensic = validateForensicPayload(
-        forensicRes.structured,
-        forensicRes.rawLastMessage,
+        forensicResult.structured,
+        forensicResult.rawLastMessage,
       );
       if (parsedForensic) {
         for (const rid of parsedForensic.openedRuleIds) openedRuleIds.add(rid);
@@ -2005,9 +2083,9 @@ export async function runAgentPipeline(
           'FORENSIC_BRIEF.json',
           `${JSON.stringify(forensicBrief, null, 2)}\n`,
         );
-      } else if (forensicRes.rawLastMessage.trim()) {
+      } else if (forensicResult.rawLastMessage.trim()) {
         forensicBrief = {
-          hypothesis: forensicRes.rawLastMessage.trim().slice(0, 600),
+          hypothesis: forensicResult.rawLastMessage.trim().slice(0, 600),
           keyEvidence: [],
           suspectFiles: [],
           logSources: [],
@@ -2037,7 +2115,7 @@ export async function runAgentPipeline(
           stage: 'forensic',
           sessionId: forensicSessionId,
           summary: forensicBrief?.hypothesis ?? '',
-          rawLastMessage: forensicRes.rawLastMessage,
+          rawLastMessage: forensicResult.rawLastMessage,
           changedFiles: [],
           wrongRepository: parsedForensic?.wrongRepository ?? null,
           reviewVerdict: null,
@@ -2086,7 +2164,7 @@ export async function runAgentPipeline(
 
       if (workspace.downgradedReadOnly) {
         // Read-only downgraded run ends cleanly after forensic diagnosis
-        mainSessionId = forensicRes.externalSessionId;
+        mainSessionId = forensicResult.externalSessionId;
         upsertAgentSession(db, {
           sessionId: mainSessionId,
           sessionRole: 'main',
@@ -2103,7 +2181,7 @@ export async function runAgentPipeline(
           model: options.model ?? null,
           settled: true,
           turnCount: turnCounter,
-          lastAssistantMessage: forensicBrief?.hypothesis ?? forensicRes.rawLastMessage,
+          lastAssistantMessage: forensicBrief?.hypothesis ?? forensicResult.rawLastMessage,
           preRunmark: runCtx.preRunmark,
           runContextDir: runCtx.runContextDir,
         });
@@ -2576,6 +2654,8 @@ export async function runAgentPipeline(
     // ========================================================================
     // Stage 4: Optional Independent Adversarial Review (`review?`) + Rework Loop
     // ========================================================================
+    let reviewMutatedWorkspace = false;
+
     const executeReviewRound = async (
       isReworkVerification: boolean,
     ): Promise<ReviewStagePayload> => {
@@ -2621,7 +2701,9 @@ export async function runAgentPipeline(
           : undefined,
       });
 
-      let revRes;
+      const preReviewRunmark = captureWorkspaceRunmark(workspace.cwd);
+      let revRes: StageExecutionResult<ReviewStagePayload> | undefined;
+      let revErr: unknown = null;
       try {
         revRes = await runSingleStage<ReviewStagePayload>({
           stageRuntime: reviewRuntime,
@@ -2632,7 +2714,99 @@ export async function runAgentPipeline(
           prompt: reviewPrompt,
           modelOverride: options.reviewModel ?? undefined,
         });
-      } catch (revErr) {
+      } catch (err) {
+        revErr = err;
+      }
+
+      const postReviewRunmark = captureWorkspaceRunmark(workspace.cwd);
+      const reviewMutation = detectReadOnlyWorkspaceMutation(preReviewRunmark, postReviewRunmark);
+
+      if (revRes) {
+        reviewSessionId = revRes.externalSessionId;
+        if (
+          reviewSessionId &&
+          reviewSessionId !== mainSessionId &&
+          !childSessionIds.includes(reviewSessionId)
+        ) {
+          childSessionIds.push(reviewSessionId);
+          upsertAgentSession(db, {
+            sessionId: reviewSessionId,
+            parentSessionId: mainSessionId,
+            sessionRole: 'review',
+            runtimePlugin: reviewRuntime.id,
+            origin,
+            projectKey: options.projectKey,
+            cwd: workspace.repoRoot,
+            worktreePath: workspace.worktreePath,
+            branch: workspace.branch,
+            itemId: item?.id ?? null,
+            title: `[Review] ${runTitle}`,
+            status: reviewMutation.violated ? 'failed' : 'completed',
+            model: options.reviewModel ?? null,
+            settled: true,
+            ephemeralReadonly: true,
+            turnCount: 1,
+            lastAssistantMessage: revRes.rawLastMessage.slice(0, 600),
+          });
+        }
+
+        await maybeArchiveChildSession(
+          reviewRuntime,
+          effectiveReviewPluginId,
+          reviewRuntimeCtx,
+          revRes.externalSessionId,
+        );
+      } else if (reviewSessionId && reviewSessionId !== mainSessionId) {
+        await maybeArchiveChildSession(
+          reviewRuntime,
+          effectiveReviewPluginId,
+          reviewRuntimeCtx,
+          reviewSessionId,
+        );
+      }
+
+      if (reviewMutation.violated) {
+        reviewMutatedWorkspace = true;
+        invalidateStaleVerificationsOnEdit(db, {
+          ...(item ? { itemId: item.id } : {}),
+          workspaceDir: workspace.cwd,
+        });
+        recordAutomationStep(db, {
+          runId,
+          stage: 'guard',
+          module: 'agent_execution',
+          action: 'review_readonly_violation',
+          targetKind: item ? 'item' : 'agent_session',
+          targetId: item?.id ?? mainSessionId!,
+          title: `Read-only review stage mutated workspace (${reviewRuntime.id})`,
+          reason: reviewMutation.summary,
+          outputJson: {
+            reviewRuntimeId: reviewRuntime.id,
+            reviewSessionId,
+            enforcesReadOnlySandbox: reviewRuntime.capabilities.enforcesReadOnlySandbox,
+            headChanged: reviewMutation.headChanged,
+            branchChanged: reviewMutation.branchChanged,
+            preHeadSha: preReviewRunmark.headSha,
+            postHeadSha: postReviewRunmark.headSha,
+            mutatedFiles: reviewMutation.mutatedFiles,
+          },
+          status: 'failed',
+        });
+        return {
+          verdict: 'block',
+          summary: `Read-only review stage (${reviewRuntime.id}) violated read-only constraint and mutated workspace (${reviewMutation.summary}); verification invalidated and auto-commit blocked.`,
+          findings: [
+            {
+              severity: 'must_fix' as const,
+              file: reviewMutation.mutatedFiles[0] ?? '.git/HEAD',
+              summary: `Review runtime '${reviewRuntime.id}' (enforcesReadOnlySandbox=${String(reviewRuntime.capabilities.enforcesReadOnlySandbox)}) modified workspace during read-only review (${reviewMutation.summary}). Prior verification was invalidated and auto-commit blocked.`,
+            },
+          ],
+          openedRuleIds: [],
+        };
+      }
+
+      if (revErr !== null) {
         const msg = redactText(revErr instanceof Error ? revErr.message : String(revErr)).slice(0, 320);
         recordAutomationStep(db, {
           runId,
@@ -2653,45 +2827,14 @@ export async function runAgentPipeline(
         };
       }
 
-      reviewSessionId = revRes.externalSessionId;
-      if (reviewSessionId && reviewSessionId !== mainSessionId && !childSessionIds.includes(reviewSessionId)) {
-        childSessionIds.push(reviewSessionId);
-        upsertAgentSession(db, {
-          sessionId: reviewSessionId,
-          parentSessionId: mainSessionId,
-          sessionRole: 'review',
-          runtimePlugin: reviewRuntime.id,
-          origin,
-          projectKey: options.projectKey,
-          cwd: workspace.repoRoot,
-          worktreePath: workspace.worktreePath,
-          branch: workspace.branch,
-          itemId: item?.id ?? null,
-          title: `[Review] ${runTitle}`,
-          status: 'completed',
-          model: options.reviewModel ?? null,
-          settled: true,
-          ephemeralReadonly: true,
-          turnCount: 1,
-          lastAssistantMessage: revRes.rawLastMessage.slice(0, 600),
-        });
-      }
-
-      await maybeArchiveChildSession(
-        reviewRuntime,
-        effectiveReviewPluginId,
-        reviewRuntimeCtx,
-        revRes.externalSessionId,
-      );
-
-      const parsed = validateReviewPayload(revRes.structured, revRes.rawLastMessage);
+      const parsed = validateReviewPayload(revRes!.structured, revRes!.rawLastMessage);
       if (parsed) {
         for (const rid of parsed.openedRuleIds) openedRuleIds.add(rid);
         return parsed;
       }
       return {
         verdict: 'skipped_fallback',
-        summary: revRes.rawLastMessage.trim().slice(0, 360) || 'Review completed without structured payload',
+        summary: revRes!.rawLastMessage.trim().slice(0, 360) || 'Review completed without structured payload',
         findings: [],
         openedRuleIds: [],
       };
@@ -2724,6 +2867,7 @@ export async function runAgentPipeline(
 
       while (
         currentReview.verdict === 'block' &&
+        !reviewMutatedWorkspace &&
         reworkRoundsUsed < maxReworkRounds &&
         runtime.capabilities.supportsResume
       ) {
@@ -2906,6 +3050,7 @@ export async function runAgentPipeline(
     if (
       autoCommitMode === 'on_pass' &&
       verifyPass.allPassed &&
+      !reviewMutatedWorkspace &&
       finalReviewVerdict !== 'block'
     ) {
       const preCommitDiff = getCleanWorkspaceDiff(db, mainSessionId, { securityPolicy });
@@ -3076,7 +3221,7 @@ export async function runAgentPipeline(
       finalReviewVerdict,
       reviewFindings,
       commandsRan,
-      allVerifyPassed: verifyPass.allPassed,
+      allVerifyPassed: verifyPass.allPassed && !reviewMutatedWorkspace,
       reworkRoundsUsed,
       verifyRetriesUsed,
       commitSha,
@@ -3586,7 +3731,8 @@ export async function startManagedRuntimeSession(
   // depth-1 edit sessions; skip upfront forensic by default while keeping Host-driven Stage 4
   // independent review enabled so NavMark Host fans out depth-0 -> depth-1 review cleanly.
   const isExternalControlPlane = Boolean(
-    opts.runtime.capabilities.externalSessionSync &&
+    (opts.runtime.capabilities.externalSessionSync ||
+      opts.runtime.capabilities.managesOwnWorktree) &&
       !opts.runtime.capabilities.enforcesReadOnlySandbox,
   );
 
