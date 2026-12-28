@@ -1043,3 +1043,72 @@ export function backfillMemoryVerdictsOnRollback(
 
   return toRevoke.length;
 }
+
+/**
+ * Positive T+7d survival backfill: when a coding session's changes survive cleanly on the
+ * default branch (`survivalRate >= 0.75`, zero reverts, zero follow-up fix commits), settle
+ * still-`pending` in-scope memory assets (`scopeOverlapped === true && codeRefFresh !== false`)
+ * as `helped` via the unified delta settlement path. Never overwrites existing judge/human verdicts.
+ */
+export function backfillMemoryVerdictsOnHighSurvival(
+  db: Db,
+  params: {
+    sessionId: string;
+    survivalRate: number;
+    defaultBranch: string;
+    runId?: string | null;
+  },
+): number {
+  const latestEval = db
+    .prepare<{ id: number; project_key: string | null }>(
+      'SELECT id, project_key FROM latest_session_eval WHERE session_id = ? LIMIT 1',
+    )
+    .get(params.sessionId);
+  if (!latestEval) return 0;
+
+  const allRows = db
+    .prepare<Record<string, unknown>>(
+      `SELECT * FROM session_memory_eval
+        WHERE session_id = ?
+        ORDER BY eval_id DESC, id DESC`,
+    )
+    .all(params.sessionId)
+    .map(mapMemoryEvalRow);
+
+  const latestByAsset = new Map<string, SessionMemoryEvalRecord>();
+  for (const row of allRows) {
+    const key = `${row.assetKind}:${row.assetId}`;
+    if (!latestByAsset.has(key)) {
+      latestByAsset.set(key, row);
+    }
+  }
+
+  const eligible = [...latestByAsset.values()].filter(
+    (m) =>
+      m.verdict === 'pending' &&
+      m.scopeOverlapped === true &&
+      m.codeRefFresh !== false,
+  );
+  if (eligible.length === 0) return 0;
+
+  const pct = Math.round(params.survivalRate * 100);
+  settleSessionMemoryVerdicts(db, {
+    evalId: latestEval.id,
+    sessionId: params.sessionId,
+    projectKey: latestEval.project_key,
+    runId: params.runId,
+    entries: eligible.map((m) => ({
+      assetKind: m.assetKind,
+      assetId: m.assetId,
+      mountMode: m.mountMode,
+      codeRefFresh: m.codeRefFresh,
+      scopeOverlapped: m.scopeOverlapped,
+      modelComplied: m.modelComplied,
+      verdict: 'helped',
+      evalSource: 'survival_backfill',
+      evidence: `T+7d code survival ${pct}% on ${params.defaultBranch} with 0 reverts and 0 follow-up fixes`,
+    })),
+  });
+
+  return eligible.length;
+}

@@ -35,7 +35,10 @@ import { recordAutomationStep } from './automationAudit.js';
 import { computeFileContext3Shingles } from './evalSnapshot.js';
 import { nowIso } from './ids.js';
 import { getSessionEvalById, getSessionHarvest } from './sessionHarvest.js';
-import { backfillMemoryVerdictsOnRollback } from './sessionMemoryEval.js';
+import {
+  backfillMemoryVerdictsOnHighSurvival,
+  backfillMemoryVerdictsOnRollback,
+} from './sessionMemoryEval.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -713,6 +716,19 @@ export function inspectSessionCodeSurvival(
       : `Low code survival (${Math.round((computedRate ?? 0) * 100)}%) detected on ${defaultBranch}`;
     const res = applySurvivalRollbackBackfill(db, evalRec, reason, options.runId);
     fnPenalizedReviews = res.fnPenalizedReviews;
+  } else if (
+    survivalMethod !== 'unmerged_pending' &&
+    !reverted &&
+    followupFixCommits === 0 &&
+    computedRate !== null &&
+    computedRate >= 0.75
+  ) {
+    backfillMemoryVerdictsOnHighSurvival(db, {
+      sessionId: evalRec.sessionId,
+      survivalRate: computedRate,
+      defaultBranch: defaultBranch ?? 'default',
+      runId: options.runId,
+    });
   }
 
   return {

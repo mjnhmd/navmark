@@ -44,6 +44,7 @@ import { refreshHistory, type HistoryRefreshResult } from './history.js';
 import { redactText } from './projectKey.js';
 import { enqueueOutboxSafe } from './outbox.js';
 import { enforceRuleDarwinism } from './ruleAttribution.js';
+import { extractNarrowTokensFromScope, sanitizeCueGlobs } from './rules.js';
 
 export type SelfHealTrigger = 'schedule' | 'maintenance' | 'manual' | 'startup';
 export type SelfHealIssueSeverity = 'info' | 'warning' | 'critical';
@@ -412,6 +413,157 @@ export function pruneAgedEvalPayloads(
   }
 }
 
+export function healDirtyRuleCues(
+  db: Db,
+  dryRun: boolean,
+): SelfHealIssueReport | null {
+  let rows: Array<{
+    id: number;
+    project_key: string | null;
+    cue: string;
+    cue_globs_json: string;
+    scope: string | null;
+    source_bugs: string;
+    false_trigger_count: number;
+  }> = [];
+  try {
+    rows = db
+      .prepare<{
+        id: number;
+        project_key: string | null;
+        cue: string;
+        cue_globs_json: string;
+        scope: string | null;
+        source_bugs: string;
+        false_trigger_count: number;
+      }>(
+        `SELECT id, project_key, cue, cue_globs_json, scope, source_bugs, false_trigger_count
+           FROM rule
+          WHERE status IN ('active', 'candidate')`,
+      )
+      .all();
+  } catch {
+    return null;
+  }
+  if (rows.length === 0) return null;
+
+  const projects = db
+    .prepare<{ project_key: string; repo: string }>('SELECT project_key, repo FROM project')
+    .all();
+  const repoToKey = new Map<string, string>();
+  for (const p of projects) {
+    if (p.repo) repoToKey.set(p.repo.toLowerCase(), p.project_key);
+  }
+
+  let fixed = 0;
+  const now = new Date().toISOString();
+
+  for (const r of rows) {
+    let rawGlobs: string[] = [];
+    try {
+      const parsed = JSON.parse(r.cue_globs_json || '[]') as unknown;
+      if (Array.isArray(parsed)) rawGlobs = parsed.map((v) => String(v));
+    } catch {
+      rawGlobs = [];
+    }
+    const cleanGlobs = sanitizeCueGlobs(rawGlobs, 16);
+    const hadNoiseGlobs = cleanGlobs.length < rawGlobs.length;
+
+    let nextProjectKey = r.project_key?.trim() || null;
+    let inferredProject = false;
+    if (!nextProjectKey) {
+      // 1. Prefer explicit registered repo name at the start of `scope` (e.g. `xiaobanke-pc · ...` or `xhsrpa ...`)
+      const scopeRepoMatch = /^([a-z0-9_.-]+)(?:\s*[·/:]|\s+)/i.exec((r.scope ?? '').trim());
+      if (scopeRepoMatch?.[1]) {
+        const hit = repoToKey.get(scopeRepoMatch[1].toLowerCase());
+        if (hit) {
+          nextProjectKey = hit;
+          inferredProject = true;
+        }
+      }
+      // 2. Fallback to unique project linked by `source_bugs`
+      if (!nextProjectKey) {
+        let bugIds: string[] = [];
+        try {
+          const parsed = JSON.parse(r.source_bugs || '[]') as unknown;
+          if (Array.isArray(parsed)) bugIds = parsed.map((b) => String(b)).filter(Boolean);
+        } catch {
+          bugIds = [];
+        }
+        if (bugIds.length > 0) {
+          const ph = bugIds.map(() => '?').join(',');
+          const bugProjs = db
+            .prepare<{ project_key: string }>(
+              `SELECT DISTINCT p.project_key
+                 FROM item_project ip
+                 JOIN project p ON p.id = ip.project_id
+                WHERE ip.item_id IN (${ph})`,
+            )
+            .all(...bugIds)
+            .map((x) => x.project_key);
+          if (bugProjs.length === 1) {
+            nextProjectKey = bugProjs[0]!;
+            inferredProject = true;
+          }
+        }
+      }
+    }
+
+    const nextGlobs =
+      cleanGlobs.length > 0 ? cleanGlobs : extractNarrowTokensFromScope(r.scope, 6);
+    const globsChanged =
+      hadNoiseGlobs || (cleanGlobs.length === 0 && nextGlobs.length > 0);
+    const curCue = (r.cue ?? '').trim();
+    const nextCue =
+      curCue.length > 0
+        ? curCue
+        : r.scope?.trim()
+          ? r.scope.trim().slice(0, 140)
+          : '';
+    const cueChanged = nextCue !== curCue;
+
+    if (!hadNoiseGlobs && !inferredProject && !globsChanged && !cueChanged) {
+      continue;
+    }
+
+    fixed += 1;
+    if (!dryRun) {
+      // When dirty OS/lockfile globs (e.g. .DS_Store) polluted false_trigger_count, reset the
+      // spurious penalty so the cleaned rule can participate fairly again.
+      const nextFalseTrigger = hadNoiseGlobs ? 0 : r.false_trigger_count;
+      db.prepare(
+        `UPDATE rule
+            SET project_key = ?,
+                cue = ?,
+                cue_globs_json = ?,
+                false_trigger_count = ?,
+                updated_at = ?
+          WHERE id = ?`,
+      ).run(
+        nextProjectKey,
+        nextCue,
+        JSON.stringify(nextGlobs),
+        nextFalseTrigger,
+        now,
+        r.id,
+      );
+    }
+  }
+
+  if (fixed === 0) return null;
+  return {
+    code: 'dirty_rule_cues_healed',
+    tier: 1,
+    severity: 'info',
+    title: dryRun
+      ? `${fixed} rule(s) have noise globs, empty cue, or unbound project_key`
+      : `Cleaned noise globs / backfilled scope cues & project keys on ${fixed} rule(s)`,
+    detail: 'Removed OS/lockfile globs, extracted narrow scope symbols, and bound project_key',
+    action: dryRun ? 'detected_only' : 'auto_fixed',
+    fixedCount: dryRun ? 0 : fixed,
+  };
+}
+
 function healSessionProjectKeys(db: Db, dryRun: boolean): SelfHealIssueReport | null {
   const unbound = db
     .prepare<{ session_id: string; cwd: string }>(
@@ -605,6 +757,13 @@ export async function runSelfHealPatrol(
   if (pruneIssue) {
     issues.push(pruneIssue);
     autoFixedCount += pruneIssue.fixedCount ?? 0;
+  }
+
+  // 4c. Tier-1 Dirty Rule Cue / Unbound Project Key Cleanup
+  const dirtyRuleIssue = healDirtyRuleCues(db, dryRun);
+  if (dirtyRuleIssue) {
+    issues.push(dirtyRuleIssue);
+    autoFixedCount += dirtyRuleIssue.fixedCount ?? 0;
   }
 
   // 5. Tier-1 Stale Collect Status for Deleted Paths

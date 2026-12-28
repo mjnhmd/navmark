@@ -350,6 +350,158 @@ export interface CreateRuleInput {
   actor?: Actor;
 }
 
+const NOISE_GLOB_EXACT_NAMES = new Set([
+  '.ds_store',
+  'thumbs.db',
+  'desktop.ini',
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'podfile.lock',
+  'pubspec.lock',
+  'gradle.lockfile',
+  'cargo.lock',
+  'poetry.lock',
+  'composer.lock',
+  'gemfile.lock',
+]);
+
+const GENERIC_BARE_FILENAMES = new Set([
+  'index.ts',
+  'index.tsx',
+  'index.js',
+  'index.jsx',
+  'main.ts',
+  'main.js',
+  'main.dart',
+  'main.kt',
+  'app.tsx',
+  'app.ts',
+  'readme.md',
+  'changelog.md',
+  'package.json',
+  'tsconfig.json',
+  'build.gradle',
+  'build.gradle.kts',
+  'settings.gradle',
+  'settings.gradle.kts',
+  'pubspec.yaml',
+  'podfile',
+  'cmakelists.txt',
+]);
+
+const NOISE_GLOB_DIR_RE =
+  /(?:^|\/)(?:\.git|\.gradle|\.idea|\.vscode|\.dart_tool|node_modules|dist|build|target|out|\.next|__pycache__|pods|deriveddata)(?:\/|$)/i;
+
+const NOISE_GLOB_EXT_RE = /\.(?:lock|swp|swo|tmp|bak|orig|pyc|class|o|so|dylib|a|apk|ipa|zip|tar|gz|png|jpg|jpeg|gif|webp|ico|pdf|mp3|mp4|wav)$/i;
+
+/**
+ * Returns true if a rule `cueGlob` token is OS/build/lockfile junk or an overly generic
+ * bare filename that causes widespread false-positive rule triggers.
+ */
+export function isNoiseCueGlob(raw: string): boolean {
+  const norm = raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\*+/g, '').trim();
+  if (norm.length < 3) return true;
+  const lower = norm.toLowerCase();
+  const base = lower.split('/').pop() ?? lower;
+  if (!base || base.startsWith('~$')) return true;
+  if (NOISE_GLOB_EXACT_NAMES.has(base)) return true;
+  if (NOISE_GLOB_DIR_RE.test(lower)) return true;
+  if (NOISE_GLOB_EXT_RE.test(base)) return true;
+  // Reject generic bare filenames unless anchored with a parent directory segment
+  if (!lower.includes('/') && GENERIC_BARE_FILENAMES.has(base)) return true;
+  return false;
+}
+
+export function sanitizeCueGlobs(
+  rawGlobs: readonly string[] | null | undefined,
+  max = 16,
+): string[] {
+  if (!rawGlobs || rawGlobs.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of rawGlobs) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed || isNoiseCueGlob(trimmed)) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+const SCOPE_NOISE_TOKENS = new Set([
+  'android',
+  'ios',
+  'macos',
+  'windows',
+  'linux',
+  'flutter',
+  'electron',
+  'webview',
+  'webrtc',
+  'client',
+  'server',
+  'frontend',
+  'backend',
+  'module',
+  'service',
+  'component',
+  'common',
+  'utils',
+  'helper',
+  'config',
+  'default',
+  'release',
+  'branch',
+  'debug',
+  'error',
+  'status',
+  'state',
+  'index',
+  'video',
+  'audio',
+  'media',
+  'render',
+]);
+
+/**
+ * Deterministically extracts concrete file names, module names, or technical symbols
+ * (CamelCase / snake_case / dotted filenames) from a rule's `scope` string.
+ */
+export function extractNarrowTokensFromScope(
+  scope: string | null | undefined,
+  max = 6,
+): string[] {
+  if (!scope || !scope.trim()) return [];
+  // Drop leading repo label like `course-classrooom · ...` so repo names do not match every file
+  const stripped = scope.replace(/^[a-z0-9_.-]+\s*[·:]\s*/i, '');
+  const candidates: string[] = [];
+
+  // 1. Concrete file names with extensions (e.g. ClueDataMapper.xml, repeatable_pager_bar.dart)
+  for (const m of stripped.matchAll(
+    /\b[A-Za-z0-9_/-]+\.(?:ts|tsx|js|jsx|kt|java|dart|swift|mm|m|cpp|cc|h|hpp|xml|py|go|rs|vue|html|css|sh)\b/g,
+  )) {
+    candidates.push(m[0]);
+  }
+  // 2. Dotted symbols like XhsUtils.recognizeMsgList or XBKSodaSDK.init
+  for (const m of stripped.matchAll(/\b[A-Za-z][A-Za-z0-9_]{2,}\.[A-Za-z][A-Za-z0-9_]{2,}\b/g)) {
+    candidates.push(m[0].split('.')[0]!);
+  }
+  // 3. CamelCase / PascalCase identifiers or snake_case identifiers with >= 6 chars
+  for (const m of stripped.matchAll(/\b(?:[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*|[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*|[a-z0-9]+_[a-z0-9_]+)\b/g)) {
+    const tok = m[0];
+    if (tok.length >= 5 && !SCOPE_NOISE_TOKENS.has(tok.toLowerCase())) {
+      candidates.push(tok);
+    }
+  }
+
+  return sanitizeCueGlobs(candidates, max);
+}
+
 export function createRule(db: Db, input: CreateRuleInput): Rule {
   const title = input.title.trim();
   const mechanism = input.mechanism.trim();
@@ -366,9 +518,7 @@ export function createRule(db: Db, input: CreateRuleInput): Rule {
   const dimension: RuleDimension = input.dimension === 'inv' ? 'inv' : 'dom';
   const propagation: RulePropagation = input.propagation === 'cross_repo' ? 'cross_repo' : 'local';
   const cue = (input.cue ?? '').trim();
-  const cueGlobs = [
-    ...new Set((input.cueGlobs ?? []).map((g) => g.trim()).filter(Boolean)),
-  ].slice(0, 16);
+  const cueGlobs = sanitizeCueGlobs(input.cueGlobs, 16);
   const codeRefs = (input.codeRefs ?? []).slice(0, 16);
   const confidence: RuleConfidence =
     input.confidence === 'high' || input.confidence === 'medium' || input.confidence === 'low'
@@ -467,8 +617,8 @@ export function updateRuleCue(
   const nextCue = patch.cue !== undefined ? patch.cue.trim() : (row.cue ?? '');
   const nextGlobs =
     patch.cueGlobs !== undefined
-      ? [...new Set(patch.cueGlobs.map((g) => g.trim()).filter(Boolean))].slice(0, 16)
-      : parseStringList(row.cue_globs_json);
+      ? sanitizeCueGlobs(patch.cueGlobs, 16)
+      : sanitizeCueGlobs(parseStringList(row.cue_globs_json), 16);
   const nextPropagation: RulePropagation =
     patch.propagation !== undefined
       ? patch.propagation

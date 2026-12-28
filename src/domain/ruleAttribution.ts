@@ -23,7 +23,15 @@ import { fileDigest, readableCheckouts } from './codeProbe.js';
 import { nowIso } from './ids.js';
 import { readInstallation } from './installation.js';
 import { redactText, stripPromptControlChars } from './projectKey.js';
-import { computeRuleUtility, listRules, retireRule, updateRuleCue } from './rules.js';
+import {
+  computeRuleUtility,
+  extractNarrowTokensFromScope,
+  isNoiseCueGlob,
+  listRules,
+  retireRule,
+  sanitizeCueGlobs,
+  updateRuleCue,
+} from './rules.js';
 import type {
   Rule,
   RuleEvaluation,
@@ -81,6 +89,15 @@ export interface RuleCueMatchDetails {
 
 const ASCII_TECH_TOKEN_RE = /^[a-z0-9_]+$/;
 
+const GENERIC_RULE_STOPWORDS = new Set([
+  'fix', 'bug', 'error', 'errors', 'issue', 'issues', 'update', 'check', 'test', 'tests',
+  'state', 'status', 'data', 'page', 'code', 'config', 'file', 'files', 'build', 'run',
+  'init', 'load', 'open', 'close', 'start', 'stop', 'call', 'make', 'need', 'must',
+  '修复', '问题', '异常', '错误', '失败', '优化', '处理', '支持', '页面', '状态', '数据',
+  '配置', '代码', '测试', '逻辑', '版本', '接口', '日志', '方法', '功能', '模块', '链路',
+  '排查', '确认', '修改', '新增', '删除', '避免', '禁止', '必须', '需要', '导致',
+]);
+
 export function evaluateRuleCueMatch(
   rule: Rule,
   queryTokens: string[],
@@ -89,7 +106,10 @@ export function evaluateRuleCueMatch(
 ): RuleCueMatchDetails {
   let score = 0;
   let globMatched = false;
-  const globs = (rule.cueGlobs ?? []).map(normalizePathToken).filter((g) => g.length >= 2);
+  const globs = (rule.cueGlobs ?? [])
+    .filter((raw) => !isNoiseCueGlob(raw))
+    .map(normalizePathToken)
+    .filter((g) => g.length >= 3);
   for (const glob of globs) {
     if (targetPathsLower.some((p) => p.includes(glob) || glob.includes(p))) {
       score += 4;
@@ -107,13 +127,18 @@ export function evaluateRuleCueMatch(
   let cueTokenMatches = 0;
   for (const tok of queryTokens) {
     if (tok.length < 2) continue;
+    const isGeneric = GENERIC_RULE_STOPWORDS.has(tok);
     if (cueHay.includes(tok)) {
+      if (isGeneric) {
+        score += 0.25;
+        continue;
+      }
       score += tok.length >= 4 ? 1.5 : 1;
       cueTokenMatches += 1;
       if (tok.length >= 4 && ASCII_TECH_TOKEN_RE.test(tok)) {
         cueAsciiTechMatches += 1;
       }
-    } else if (bodyHay.includes(tok) && tok.length >= 4) {
+    } else if (!isGeneric && bodyHay.includes(tok) && tok.length >= 4) {
       score += 0.5;
     }
   }
@@ -885,7 +910,7 @@ function deriveNarrowGlobsFromSourceBugs(db: Db, sourceBugs: string[]): string[]
   } catch {
     return [];
   }
-  return [...globs].slice(0, 8);
+  return sanitizeCueGlobs([...globs], 8);
 }
 
 function areAllRuleCodeRefsDeleted(db: Db, rule: Rule): boolean {
@@ -1014,14 +1039,10 @@ export function enforceRuleDarwinism(
       continue;
     }
 
-    if (falseTriggers >= 5 && (rule.cueGlobs?.length ?? 0) === 0) {
+    if (falseTriggers >= 5 && sanitizeCueGlobs(rule.cueGlobs, 16).length === 0) {
       const derivedGlobs = deriveNarrowGlobsFromSourceBugs(db, rule.sourceBugs);
-      const fallbackToken = (rule.scope ?? '')
-        .split(/[\s·/,，、]+/)
-        .map((s) => s.trim())
-        .find((s) => s.length >= 4 && /[A-Za-z_]/.test(s));
-      const nextGlobs =
-        derivedGlobs.length > 0 ? derivedGlobs : fallbackToken ? [fallbackToken] : [];
+      const scopeGlobs = extractNarrowTokensFromScope(rule.scope, 6);
+      const nextGlobs = derivedGlobs.length > 0 ? derivedGlobs : scopeGlobs;
       if (nextGlobs.length > 0) {
         const updated = updateRuleCue(db, rule.id, {
           cueGlobs: nextGlobs,

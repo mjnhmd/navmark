@@ -48,6 +48,7 @@ import {
   listRules,
   retireRule,
   rootCausesForItem,
+  sanitizeCueGlobs,
 } from './rules.js';
 import type {
   Actor,
@@ -884,10 +885,12 @@ export async function synthesizeCandidateRules(
         typeof rec.cue === 'string' ? redactText(rec.cue.trim()).slice(0, 140) : '';
       const hasValidCue = cue.length >= 8;
       const cueGlobs = Array.isArray(rec.cueGlobs)
-        ? rec.cueGlobs
-            .filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
-            .map((g) => redactText(g.trim()).slice(0, 80))
-            .slice(0, 10)
+        ? sanitizeCueGlobs(
+            rec.cueGlobs
+              .filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
+              .map((g) => redactText(g.trim()).slice(0, 80)),
+            10,
+          )
         : [];
       const baseEvidence =
         typeof rec.evidence === 'string' && rec.evidence.trim()

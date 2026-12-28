@@ -386,6 +386,14 @@ function loadFastProjectCache(
 
 const HOOK_INLINE_CUE_THRESHOLD = 3.5;
 const HOOK_ASCII_TECH_TOKEN_RE = /^[a-z0-9_]+$/;
+const HOOK_NOISE_GLOB_RE =
+  /(?:^|\/)(?:\.ds_store|thumbs\.db|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|podfile\.lock|pubspec\.lock|node_modules|dist|build|\.git|\.gradle)(?:\/|$)/i;
+const HOOK_GENERIC_STOPWORDS = new Set([
+  'fix', 'bug', 'error', 'errors', 'issue', 'issues', 'update', 'check', 'test', 'tests',
+  'state', 'status', 'data', 'page', 'code', 'config', 'file', 'files', 'build', 'run',
+  '修复', '问题', '异常', '错误', '失败', '优化', '处理', '支持', '页面', '状态', '数据',
+  '配置', '代码', '测试', '逻辑', '版本', '接口', '日志', '方法', '功能', '模块', '链路',
+]);
 
 function scoreCachedRules(
   rules: readonly CachedProjectRule[],
@@ -403,7 +411,7 @@ function scoreCachedRules(
     let globMatched = false;
     for (const glob of rule.cueGlobs ?? []) {
       const g = glob.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\*+/g, '').trim().toLowerCase();
-      if (g.length >= 2 && lower.includes(g)) {
+      if (g.length >= 3 && !HOOK_NOISE_GLOB_RE.test(g) && lower.includes(g)) {
         score += 3;
         globMatched = true;
       }
@@ -414,13 +422,18 @@ function scoreCachedRules(
     let cueTokenMatches = 0;
     for (const tok of tokens) {
       if (tok.length < 2) continue;
+      const isGeneric = HOOK_GENERIC_STOPWORDS.has(tok);
       if (cueHay.includes(tok)) {
+        if (isGeneric) {
+          score += 0.25;
+          continue;
+        }
         score += tok.length >= 4 ? 1.5 : 1.0;
         cueTokenMatches += 1;
         if (tok.length >= 4 && HOOK_ASCII_TECH_TOKEN_RE.test(tok)) {
           cueAsciiTechMatches += 1;
         }
-      } else if (actHay.includes(tok) && tok.length >= 4) {
+      } else if (!isGeneric && actHay.includes(tok) && tok.length >= 4) {
         score += 0.5;
       }
     }

@@ -7,7 +7,7 @@ import { nowIso } from './ids.js';
 import { fastProjectCacheDir, fastProjectCachePath } from './installation.js';
 import { parseRepoRef, projectKeyFromRemote, redactText, stripPromptControlChars, type RepoRef } from './projectKey.js';
 import { repoBaseOf } from './remoteLinks.js';
-import { computeRuleUtility } from './rules.js';
+import { computeRuleUtility, listRules, sanitizeCueGlobs } from './rules.js';
 import {
   TRUSTED_COMMAND_KINDS,
   type Actor,
@@ -510,20 +510,6 @@ function clipCacheField(raw: string | null | undefined, maxChars: number): strin
   return `${chars.slice(0, Math.max(0, maxChars - 1)).join('')}…`;
 }
 
-function parseRuleCueGlobs(raw: string | null | undefined): string[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-      .map((v) => v.trim().slice(0, 80))
-      .slice(0, 8);
-  } catch {
-    return [];
-  }
-}
-
 /**
  * Write per-checkout fast-read JSON snapshot (`~/.navmark/cache/projects/<sha256(cwd)>.json`)
  * so Wave 2 `hook-entry.mjs` can read `projectKey`, `activeItemId`, `trustedCommands`, and
@@ -658,44 +644,40 @@ export function syncFastProjectCache(db: Db, projectKey: string): void {
     }
   }
 
-  const rawRuleRows = db
-    .prepare<{
-      id: number;
-      project_key: string | null;
-      title: string;
-      cue: string | null;
-      cue_globs_json: string | null;
-      action: string;
-      dimension: string;
-      helped_count: number;
-      hurt_count: number;
-      in_scope_no_effect_count: number;
-    }>(
-      `SELECT id, project_key, title, cue, cue_globs_json, action, dimension,
-              helped_count, hurt_count, in_scope_no_effect_count
-         FROM rule
-        WHERE status = 'active' AND (project_key = ? OR project_key = 'GLOBAL')
-        ORDER BY CASE WHEN project_key = ? THEN 0 ELSE 1 END, helped_count DESC, id ASC`,
-    )
-    .all(project.projectKey, project.projectKey);
+  const projectRules = listRules(db, {
+    status: 'active',
+    projectKey: project.projectKey,
+  });
 
-  const rankedRules = rawRuleRows
-    .map((row) => ({
-      row,
-      utility: computeRuleUtility({
-        helpedCount: Number(row.helped_count ?? 0),
-        hurtCount: Number(row.hurt_count ?? 0),
-        inScopeNoEffectCount: Number(row.in_scope_no_effect_count ?? 0),
-      }),
-      isExactProject: row.project_key === project.projectKey ? 1 : 0,
-    }))
-    .filter((entry) => entry.utility > 0)
+  const rankedRules = projectRules
+    .map((rule) => {
+      const cleanGlobs = sanitizeCueGlobs(rule.cueGlobs, 10);
+      return {
+        rule,
+        cleanGlobs,
+        utility: computeRuleUtility({
+          helpedCount: rule.helpedCount ?? 0,
+          hurtCount: rule.hurtCount ?? 0,
+          inScopeNoEffectCount: rule.inScopeNoEffectCount ?? 0,
+        }),
+        isExactProject: rule.projectKey === project.projectKey ? 1 : 0,
+      };
+    })
+    .filter((entry) => {
+      if (entry.utility <= 0) return false;
+      // Keep chronic false-trigger rules without concrete globs out of the always-hot hook cache
+      const chronicFalseTrigger =
+        (entry.rule.falseTriggerCount ?? 0) >= 4 &&
+        (entry.rule.helpedCount ?? 0) === 0 &&
+        entry.cleanGlobs.length === 0;
+      return !chronicFalseTrigger;
+    })
     .sort(
       (a, b) =>
         b.isExactProject - a.isExactProject ||
         b.utility - a.utility ||
-        Number(b.row.helped_count ?? 0) - Number(a.row.helped_count ?? 0) ||
-        a.row.id - b.row.id,
+        (b.rule.helpedCount ?? 0) - (a.rule.helpedCount ?? 0) ||
+        a.rule.id - b.rule.id,
     );
 
   const activeRules: Array<{
@@ -707,15 +689,15 @@ export function syncFastProjectCache(db: Db, projectKey: string): void {
     dimension: string;
   }> = [];
 
-  for (const { row } of rankedRules) {
+  for (const { rule, cleanGlobs } of rankedRules) {
     if (activeRules.length >= FAST_CACHE_MAX_RULES) break;
     const candidate = {
-      id: row.id,
-      title: clipCacheField(row.title, 80),
-      cue: clipCacheField(row.cue, 56),
-      cueGlobs: parseRuleCueGlobs(row.cue_globs_json),
-      action: clipCacheField(row.action, 92),
-      dimension: row.dimension,
+      id: rule.id,
+      title: clipCacheField(rule.title, 80),
+      cue: clipCacheField(rule.cue, 56),
+      cueGlobs: cleanGlobs,
+      action: clipCacheField(rule.action, 92),
+      dimension: rule.dimension ?? 'dom',
     };
     const nextList = [...activeRules, candidate];
     if (Buffer.byteLength(JSON.stringify(nextList), 'utf8') > FAST_CACHE_RULES_MAX_BYTES) {
