@@ -18,6 +18,7 @@ import { recordImplicitNegativeSample } from './correctionLoop.js';
 import { NotFoundError, ValidationError } from './errors.js';
 import { nowIso } from './ids.js';
 import { DEFAULT_EVAL_DAILY_TOKEN_LIMIT, readInstallation } from './installation.js';
+import { enqueueOutboxSafe } from './outbox.js';
 import { redactText } from './projectKey.js';
 import type { AutomationEvidence, DualTokenSummary, ItemStatus } from './types.js';
 
@@ -426,11 +427,26 @@ export function tripStoredUpstreamQuotaCooldown(
   const untilMs = Date.parse(input.untilIso);
   if (!Number.isFinite(untilMs) || untilMs <= nowMs) return;
   const active = readStoredUpstreamCooldowns(db, nowMs);
-  active[upstreamCooldownKey(input.baseUrl, input.model)] = {
+  const key = upstreamCooldownKey(input.baseUrl, input.model);
+  const alreadyTripped = Boolean(active[key]);
+  const cleanReason = redactText(input.reason).slice(0, 240);
+  active[key] = {
     untilIso: input.untilIso,
-    reason: redactText(input.reason).slice(0, 240),
+    reason: cleanReason,
   };
   writeMeta(db, UPSTREAM_QUOTA_COOLDOWNS_META_KEY, JSON.stringify(active));
+  if (!alreadyTripped) {
+    const day = new Date(nowMs).toISOString().slice(0, 10);
+    enqueueOutboxSafe(db, {
+      dedupKey: `upstream_quota:${key}:${day}`,
+      tier: 'L2',
+      category: 'patrol_alert',
+      title: `AI 网关配额已触发熔断 (${input.model})`,
+      body: `后台 AI 请求命中上游配额上限，已自动休眠至 ${input.untilIso}。原因：${cleanReason}`,
+      drilldownRef: 'system',
+      topicFingerprint: `upstream_quota:${key}`,
+    });
+  }
 }
 
 export function clearUpstreamQuotaCooldowns(db: Db): void {

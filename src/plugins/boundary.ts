@@ -30,6 +30,7 @@ export const PLUGIN_TIMEOUT_DEFAULTS = {
   executeStage: 1_200_000,
   archiveSession: 10_000,
   syncExternalSessions: 30_000,
+  outboxDeliver: 15_000,
   default: 10_000,
 } as const;
 

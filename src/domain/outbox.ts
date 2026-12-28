@@ -9,7 +9,9 @@
  *   pyramid body strictly capped at `<= 450` chars, Past-Message dedup, monotonic ack cursor.
  */
 
+import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import { promisify } from 'node:util';
 
 import { readMeta, withTx, writeMeta, type Db } from '../db/index.js';
 import {
@@ -30,7 +32,36 @@ import { redactText } from './projectKey.js';
 export const OUTBOX_L2_MAX_CHARS = 450;
 export const OUTBOX_L1_MAX_CHARS = 2400;
 export const OUTBOX_DEFAULT_PAST_COOLDOWN_MS = 24 * 60 * 60 * 1000;
-export const OUTBOX_DEFAULT_L2_HOURLY_CAP = 8;
+export const OUTBOX_DEFAULT_L2_HOURLY_CAP = 3;
+
+const execFileAsync = promisify(execFile);
+
+const MACOS_NOTIFY_SCRIPT = [
+  'on run argv',
+  '  set notifTitle to item 1 of argv',
+  '  set notifSubtitle to item 2 of argv',
+  '  set notifBody to item 3 of argv',
+  '  display notification notifBody with title notifTitle subtitle notifSubtitle',
+  'end run',
+].join('\n');
+
+export type OutboxExecFileFn = (
+  file: string,
+  args: readonly string[],
+  options?: { timeout?: number },
+) => Promise<{ stdout: string; stderr: string }>;
+
+export interface DesktopNotifyResult {
+  delivered: boolean;
+  skippedReason?: string;
+  error?: string;
+}
+
+export interface OutboxDrainAndDeliverResult extends OutboxDispatchResult {
+  desktopDeliveredCount: number;
+  sinkDeliveredCount: number;
+  errors: string[];
+}
 
 const CURSOR_META_KEY = 'outbox_cursor_seq';
 
@@ -517,6 +548,7 @@ export function dispatchPendingOutbox(
   let dispatchedL2 = 0;
   let suppressedCount = 0;
   let deferredByPacingCount = 0;
+  const dispatchedMessages: OutboxMessageRecord[] = [];
 
   for (const msg of pendingRows) {
     if (msg.tier === 'L0') {
@@ -546,6 +578,12 @@ export function dispatchPendingOutbox(
       });
       l2SentThisHour += 1;
       dispatchedL2 += 1;
+      dispatchedMessages.push({
+        ...msg,
+        status: 'dispatched',
+        dispatchedAt: nowStr,
+        updatedAt: nowStr,
+      });
       continue;
     }
 
@@ -558,6 +596,12 @@ export function dispatchPendingOutbox(
       recordPastMessage(db, msg, nowStr);
     });
     dispatchedL1 += 1;
+    dispatchedMessages.push({
+      ...msg,
+      status: 'dispatched',
+      dispatchedAt: nowStr,
+      updatedAt: nowStr,
+    });
   }
 
   return {
@@ -566,5 +610,126 @@ export function dispatchPendingOutbox(
     dispatchedL2,
     suppressedCount,
     deferredByPacingCount,
+    dispatchedMessages,
+  };
+}
+
+/**
+ * Emit a zero-network macOS native desktop notification for an L2 Outbox message.
+ * Uses `execFile('osascript', ['-e', script, ...argv])` so untrusted text is passed strictly
+ * via argv (never interpolated into AppleScript source).
+ */
+export async function deliverOutboxDesktopNotification(
+  message: OutboxMessageRecord,
+  options: {
+    platform?: NodeJS.Platform;
+    execFileImpl?: OutboxExecFileFn;
+    forceInTest?: boolean;
+    timeoutMs?: number;
+  } = {},
+): Promise<DesktopNotifyResult> {
+  if (message.tier !== 'L2') {
+    return { delivered: false, skippedReason: 'non_l2_tier' };
+  }
+  const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
+  if (isTestEnv && !options.execFileImpl && !options.forceInTest) {
+    return { delivered: false, skippedReason: 'test_env' };
+  }
+  const platform = options.platform ?? process.platform;
+  if (platform !== 'darwin') {
+    return { delivered: false, skippedReason: 'unsupported_platform' };
+  }
+
+  const subtitle = redactText(message.title).replace(/[\r\n]+/g, ' ').trim().slice(0, 80);
+  const firstLines = redactText(message.body)
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(' · ')
+    .slice(0, 160);
+
+  const runner: OutboxExecFileFn =
+    options.execFileImpl ??
+    ((file, args, opts) =>
+      execFileAsync(file, [...args], {
+        timeout: opts?.timeout ?? 5_000,
+        windowsHide: true,
+      }).then((res) => ({ stdout: String(res.stdout ?? ''), stderr: String(res.stderr ?? '') })));
+
+  try {
+    await runner(
+      'osascript',
+      ['-e', MACOS_NOTIFY_SCRIPT, 'NavMark', subtitle || 'Attention needed', firstLines || subtitle],
+      { timeout: options.timeoutMs ?? 5_000 },
+    );
+    return { delivered: true };
+  } catch (err) {
+    return {
+      delivered: false,
+      error: redactText(err instanceof Error ? err.message : String(err)).slice(0, 200),
+    };
+  }
+}
+
+/**
+ * Drain pending Outbox rows in a DB transaction first (marking `dispatched` & recording
+ * Past Messages so restarts never double-notify), then deliver L2 alerts outside the
+ * transaction to native desktop notification and optional plugin Outbox sinks.
+ */
+export async function drainAndDeliverOutbox(
+  db: Db,
+  options: {
+    maxL2PerHour?: number;
+    limit?: number;
+    now?: Date;
+    desktopNotify?: boolean;
+    platform?: NodeJS.Platform;
+    execFileImpl?: OutboxExecFileFn;
+    forceDesktopInTest?: boolean;
+    deliverToSinks?: (message: OutboxMessageRecord) => Promise<number>;
+  } = {},
+): Promise<OutboxDrainAndDeliverResult> {
+  const dispatch = dispatchPendingOutbox(db, {
+    ...(options.maxL2PerHour !== undefined ? { maxL2PerHour: options.maxL2PerHour } : {}),
+    ...(options.limit !== undefined ? { limit: options.limit } : {}),
+    ...(options.now ? { now: options.now } : {}),
+  });
+
+  const messages = dispatch.dispatchedMessages ?? [];
+  let desktopDeliveredCount = 0;
+  let sinkDeliveredCount = 0;
+  const errors: string[] = [];
+
+  for (const msg of messages) {
+    if (msg.tier === 'L2' && options.desktopNotify !== false) {
+      const desktopRes = await deliverOutboxDesktopNotification(msg, {
+        platform: options.platform,
+        execFileImpl: options.execFileImpl,
+        forceInTest: options.forceDesktopInTest,
+      });
+      if (desktopRes.delivered) {
+        desktopDeliveredCount += 1;
+      } else if (desktopRes.error) {
+        errors.push(`desktop(${msg.id}): ${desktopRes.error}`);
+      }
+    }
+
+    if (options.deliverToSinks) {
+      try {
+        sinkDeliveredCount += await options.deliverToSinks(msg);
+      } catch (err) {
+        errors.push(
+          `sink(${msg.id}): ${redactText(err instanceof Error ? err.message : String(err)).slice(0, 200)}`,
+        );
+      }
+    }
+  }
+
+  return {
+    ...dispatch,
+    desktopDeliveredCount,
+    sinkDeliveredCount,
+    errors,
   };
 }

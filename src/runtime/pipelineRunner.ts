@@ -53,6 +53,7 @@ import {
   updateInboxEventStatus,
 } from '../domain/inbox.js';
 import { nowIso } from '../domain/ids.js';
+import { enqueueOutboxSafe } from '../domain/outbox.js';
 import { redactText } from '../domain/projectKey.js';
 import { formatTrustedCommandLine, resolveProject, resolveTrustedExecutable } from '../domain/projects.js';
 import { recordRuleInjections } from '../domain/ruleAttribution.js';
@@ -2068,6 +2069,18 @@ export async function runAgentPipeline(
           } catch {
             // non-fatal
           }
+          enqueueOutboxSafe(db, {
+            dedupKey: `pipeline_blocked:${item.id}:${forensicSessionId}`,
+            tier: 'L2',
+            category: 'approval_request',
+            title: `${item.id} 需要人工拍板（已标记阻塞）`,
+            body: `${item.title}\n原因：${forensicHeal.blockedReason}`,
+            drilldownRef: `item:${item.id}`,
+            itemId: item.id,
+            sessionId: forensicSessionId,
+            projectKey: options.projectKey,
+            topicFingerprint: `pipeline_blocked:${item.id}`,
+          });
         }
       }
 
@@ -2416,6 +2429,18 @@ export async function runAgentPipeline(
         } catch {
           // non-fatal
         }
+        enqueueOutboxSafe(db, {
+          dedupKey: `pipeline_blocked:${item.id}:${mainSessionId}:edit`,
+          tier: 'L2',
+          category: 'approval_request',
+          title: `${item.id} 编辑阶段阻塞，需人工确认`,
+          body: `${item.title}\n原因：${editHeal.blockedReason}`,
+          drilldownRef: `item:${item.id}`,
+          itemId: item.id,
+          sessionId: mainSessionId,
+          projectKey: options.projectKey,
+          topicFingerprint: `pipeline_blocked:${item.id}`,
+        });
       }
     }
 
@@ -2849,6 +2874,18 @@ export async function runAgentPipeline(
           } catch {
             // non-fatal
           }
+          enqueueOutboxSafe(db, {
+            dedupKey: `pipeline_blocked:${item.id}:${mainSessionId}:post_review`,
+            tier: 'L2',
+            category: 'approval_request',
+            title: `${item.id} 审查阶段阻塞，需人工介入`,
+            body: `${item.title}\n原因：${postRevHeal.blockedReason}`,
+            drilldownRef: `item:${item.id}`,
+            itemId: item.id,
+            sessionId: mainSessionId,
+            projectKey: options.projectKey,
+            topicFingerprint: `pipeline_blocked:${item.id}`,
+          });
         }
       }
       }
@@ -2910,6 +2947,54 @@ export async function runAgentPipeline(
       lastAssistantMessage: editSummary,
     });
     mainSessionSettled = true;
+
+    const targetLabel = item ? `${item.id} ${item.title}` : options.projectKey;
+    const drilldownRef = item ? `item:${item.id}` : `session:${mainSessionId}`;
+    if (pipelineStatus === 'verify_failed') {
+      enqueueOutboxSafe(db, {
+        dedupKey: `pipeline_verify_failed:${mainSessionId}`,
+        tier: 'L2',
+        category: 'patrol_alert',
+        title: `${item ? item.id : options.projectKey} 自动验证未通过`,
+        body: `${targetLabel}\n${verifyPass.failureReport.slice(0, 320)}`,
+        drilldownRef,
+        itemId: item?.id ?? null,
+        sessionId: mainSessionId,
+        projectKey: options.projectKey,
+        topicFingerprint: `pipeline_verify_failed:${item?.id ?? options.projectKey}`,
+      });
+    } else if (pipelineStatus === 'review_blocked') {
+      const blockingReasons = reviewFindings
+        .filter((f) => f.severity === 'must_fix' && !f.fixedInRework)
+        .map((f) => `${f.file ? `${f.file}: ` : ''}${f.summary}`)
+        .slice(0, 2)
+        .join('；');
+      enqueueOutboxSafe(db, {
+        dedupKey: `pipeline_review_blocked:${mainSessionId}`,
+        tier: 'L2',
+        category: 'decision_fork',
+        title: `${item ? item.id : options.projectKey} 对抗审查未放行，需拍板`,
+        body: `${targetLabel}\n${blockingReasons || editSummary || '审查拦截，请人工复核'}`,
+        drilldownRef,
+        itemId: item?.id ?? null,
+        sessionId: mainSessionId,
+        projectKey: options.projectKey,
+        topicFingerprint: `pipeline_review_blocked:${item?.id ?? options.projectKey}`,
+      });
+    } else if (pipelineStatus === 'succeeded' && item) {
+      enqueueOutboxSafe(db, {
+        dedupKey: `pipeline_succeeded:${mainSessionId}`,
+        tier: 'L1',
+        category: 'delivery_ready',
+        title: `${item.id} 自动流水线已完成`,
+        body: `${item.title}\n${(editSummary ?? '已完成修改并通过本地验证').slice(0, 360)}`,
+        drilldownRef,
+        itemId: item.id,
+        sessionId: mainSessionId,
+        projectKey: options.projectKey,
+        topicFingerprint: `pipeline_succeeded:${item.id}`,
+      });
+    }
 
     if (openedRuleIds.size > 0) {
       recordRuleInjections(db, {

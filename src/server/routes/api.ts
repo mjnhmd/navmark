@@ -232,6 +232,7 @@ import {
   collectItemExternalOrigins,
   createPluginContext,
   distillExperienceWithPlugins,
+  drainAndDeliverOutboxWithPlugins,
   getActivePluginSurface,
   getPrimaryRuntimeQuota,
   launchWithPlugins,
@@ -2251,8 +2252,12 @@ export function createApiRoutes(db: Db): Hono {
     );
   });
 
-  api.post('/outbox/dispatch', (c) => {
-    return c.json(dispatchPendingOutbox(db));
+  api.post('/outbox/dispatch', async (c) => {
+    const skipDelivery = c.req.query('deliver') === '0' || c.req.query('deliver') === 'false';
+    if (skipDelivery) {
+      return c.json(dispatchPendingOutbox(db));
+    }
+    return c.json(await drainAndDeliverOutboxWithPlugins(db));
   });
 
   // ------------------------------------------------------------------ Collector & Export

@@ -43,6 +43,7 @@ import {
   mergeManagedWorktree,
 } from '../../runtime/worktreeManager.js';
 import {
+  drainAndDeliverOutboxWithPlugins,
   drainHookSpoolSafe,
   drainPendingHookSpoolIfAny,
   getActivePluginSurface,
@@ -747,10 +748,17 @@ export async function runOutboxCommand(parsed: ParsedArgs, io: CliIo): Promise<n
       return 0;
     }
     if (sub === 'dispatch') {
-      const res = dispatchPendingOutbox(db);
-      emitOutput(io, jsonMode, res, () =>
-        `Outbox dispatched ${res.dispatchedCount} (L2=${res.dispatchedL2}, L1=${res.dispatchedL1}, suppressed=${res.suppressedCount}, paced=${res.deferredByPacingCount})`,
-      );
+      const noDeliver = hasFlag(parsed, 'no-deliver') || flagIsFalse(parsed, 'deliver');
+      const res = noDeliver
+        ? dispatchPendingOutbox(db)
+        : await drainAndDeliverOutboxWithPlugins(db);
+      emitOutput(io, jsonMode, res, () => {
+        const deliveryInfo =
+          'desktopDeliveredCount' in res && 'sinkDeliveredCount' in res
+            ? `, desktop=${res.desktopDeliveredCount}, sinks=${res.sinkDeliveredCount}`
+            : '';
+        return `Outbox dispatched ${res.dispatchedCount} (L2=${res.dispatchedL2}, L1=${res.dispatchedL1}, suppressed=${res.suppressedCount}, paced=${res.deferredByPacingCount}${deliveryInfo})`;
+      });
       return 0;
     }
     if (sub === 'ack') {

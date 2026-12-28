@@ -63,10 +63,15 @@ import {
   type InboxTriageBatchResult,
 } from '../domain/inbox.js';
 import {
+  defaultOutboxConfig,
   expandTilde,
   navmarkHome,
   readInstallation,
 } from '../domain/installation.js';
+import {
+  drainAndDeliverOutbox,
+  type OutboxDrainAndDeliverResult,
+} from '../domain/outbox.js';
 import { pickCheckout } from '../domain/itemContext.js';
 import { addProjectLink, getItem, getItemDetail } from '../domain/items.js';
 import { launch, type LaunchEffects } from '../domain/launch.js';
@@ -96,6 +101,8 @@ import type {
   LifecyclePolicyAdapter,
   NavMarkPlugin,
   NormalizedInboxBatch,
+  OutboxMessageRecord,
+  OutboxSinkAdapter,
   PluginContext,
   PluginSecretProbeContext,
   PluginSecurityPolicy,
@@ -136,6 +143,7 @@ export interface LoadedPluginSummary {
     historyAdapters: string[];
     sessionEvaluators?: string[];
     learningPolicies?: string[];
+    outboxSinks?: string[];
     hasReranker: boolean;
     hasBriefExtractor: boolean;
     hasLifecyclePolicy: boolean;
@@ -154,6 +162,7 @@ export interface ActivePluginSurface {
   historyAdapters: Array<{ pluginId: string; adapter: HistoryAdapter }>;
   sessionEvaluators: Array<{ pluginId: string; adapter: SessionEvaluatorAdapter }>;
   learningPolicies: Array<{ pluginId: string; adapter: LearningPolicyAdapter }>;
+  outboxSinks: Array<{ pluginId: string; adapter: OutboxSinkAdapter }>;
   docProviders: DocProviderDescriptor[];
   launchTargets: LaunchTargetDescriptor[];
   launchTargetEntries: Array<{ pluginId: string; adapter: LaunchTargetDescriptor }>;
@@ -468,6 +477,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
       historyAdapters: (instance.historyAdapters ?? []).map((a) => a.harness),
       sessionEvaluators: (instance.sessionEvaluators ?? []).map((e) => e.id),
       learningPolicies: (instance.learningPolicies ?? []).map((l) => l.id),
+      outboxSinks: (instance.outboxSinks ?? []).map((s) => s.id),
       hasReranker: Boolean(instance.reranker),
       hasBriefExtractor: Boolean(instance.briefExtractor),
       hasLifecyclePolicy: Boolean(instance.lifecyclePolicy),
@@ -520,6 +530,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
           historyAdapters: (instance.historyAdapters ?? []).map((a) => a.harness),
           sessionEvaluators: (instance.sessionEvaluators ?? []).map((e) => e.id),
           learningPolicies: (instance.learningPolicies ?? []).map((l) => l.id),
+          outboxSinks: (instance.outboxSinks ?? []).map((s) => s.id),
           hasReranker: Boolean(instance.reranker),
           hasBriefExtractor: Boolean(instance.briefExtractor),
           hasLifecyclePolicy: Boolean(instance.lifecyclePolicy),
@@ -543,6 +554,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
           historyAdapters: [],
           sessionEvaluators: [],
           learningPolicies: [],
+          outboxSinks: [],
           hasReranker: false,
           hasBriefExtractor: false,
           hasLifecyclePolicy: false,
@@ -639,6 +651,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
   const historyAdapters: Array<{ pluginId: string; adapter: HistoryAdapter }> = [];
   const sessionEvaluators: Array<{ pluginId: string; adapter: SessionEvaluatorAdapter }> = [];
   const learningPolicies: Array<{ pluginId: string; adapter: LearningPolicyAdapter }> = [];
+  const outboxSinks: Array<{ pluginId: string; adapter: OutboxSinkAdapter }> = [];
   const docProviders: DocProviderDescriptor[] = [];
   const launchTargets: LaunchTargetDescriptor[] = [];
   const launchTargetEntries: Array<{ pluginId: string; adapter: LaunchTargetDescriptor }> = [];
@@ -656,6 +669,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
     for (const h of p.historyAdapters ?? []) historyAdapters.push({ pluginId: p.id, adapter: h });
     for (const se of p.sessionEvaluators ?? []) sessionEvaluators.push({ pluginId: p.id, adapter: se });
     for (const lp of p.learningPolicies ?? []) learningPolicies.push({ pluginId: p.id, adapter: lp });
+    for (const os of p.outboxSinks ?? []) outboxSinks.push({ pluginId: p.id, adapter: os });
     for (const d of p.docProviders ?? []) docProviders.push(d);
     for (const l of p.launchTargets ?? []) {
       launchTargets.push(l);
@@ -722,6 +736,7 @@ export async function getActivePluginSurface(forceReload = false): Promise<Activ
     historyAdapters,
     sessionEvaluators,
     learningPolicies,
+    outboxSinks,
     docProviders,
     launchTargets,
     launchTargetEntries,
@@ -2032,5 +2047,57 @@ export async function distillExperienceWithPlugins(
         projectKey,
       }),
     pluginConsolidationRules,
+  });
+}
+
+export async function drainAndDeliverOutboxWithPlugins(
+  db: Db,
+  opts: {
+    limit?: number;
+    maxL2PerHour?: number;
+    desktopNotify?: boolean;
+    deliverSinks?: boolean;
+    now?: Date;
+  } = {},
+): Promise<OutboxDrainAndDeliverResult> {
+  const outboxCfg = readInstallation().config?.outbox ?? defaultOutboxConfig();
+  const surface = opts.deliverSinks === false ? null : await getActivePluginSurface().catch(() => null);
+  const sinks = surface?.outboxSinks ?? [];
+
+  return drainAndDeliverOutbox(db, {
+    ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+    maxL2PerHour: opts.maxL2PerHour ?? outboxCfg.maxL2PerHour,
+    desktopNotify: opts.desktopNotify ?? outboxCfg.desktopNotify,
+    ...(opts.now ? { now: opts.now } : {}),
+    ...(sinks.length > 0
+      ? {
+          deliverToSinks: async (message: OutboxMessageRecord): Promise<number> => {
+            let count = 0;
+            for (const { pluginId, adapter } of sinks) {
+              const tiers =
+                adapter.tiers && adapter.tiers.length > 0 ? adapter.tiers : (['L2'] as const);
+              if (!tiers.includes(message.tier)) continue;
+              const delivered = await withPluginBoundary<boolean>(
+                db,
+                {
+                  pluginId,
+                  hookName: `outboxSink.${adapter.id}.deliver`,
+                  timeoutMs: 15_000,
+                  fallback: false,
+                  targetKind: 'outbox_message',
+                  targetId: message.id,
+                  recordWarningOnFail: true,
+                },
+                async (signal) => {
+                  await adapter.deliver(createPluginContext(db, pluginId, signal), message);
+                  return true;
+                },
+              );
+              if (delivered) count += 1;
+            }
+            return count;
+          },
+        }
+      : {}),
   });
 }

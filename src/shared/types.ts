@@ -1879,10 +1879,18 @@ export interface OutboxPastMessageRecord {
   sentAt: string;
 }
 
+export interface InstallationOutboxConfig {
+  /** Emit macOS native desktop notifications for dispatched L2 alerts (0 outbound network). Default true. */
+  desktopNotify?: boolean;
+  /** Max non-approval L2 alerts dispatched per rolling hour. Default 3. */
+  maxL2PerHour?: number;
+}
+
 export interface OutboxDispatchResult {
   dispatchedCount: number;
   dispatchedL1: number;
   dispatchedL2: number;
   suppressedCount: number;
   deferredByPacingCount: number;
+  dispatchedMessages?: OutboxMessageRecord[];
 }

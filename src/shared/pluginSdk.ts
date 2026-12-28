@@ -34,6 +34,9 @@ import type {
   NegativeSample,
   NegativeSampleModule,
   NegativeSampleSourceKind,
+  OutboxCategory,
+  OutboxMessageRecord,
+  OutboxTier,
   ReviewFindingEntry,
   ReviewVerdict,
   RuntimeQuotaSummary,
@@ -48,6 +51,9 @@ import type {
 export type {
   EvalReviewFindingItem,
   EvalSnapshotMode,
+  OutboxCategory,
+  OutboxMessageRecord,
+  OutboxTier,
   SessionEvalSignalCounters,
   SignalCoverageState,
 } from './types.js';
@@ -870,6 +876,15 @@ export interface LearningPolicyAdapter {
   ): Promise<LearningPatrolFinding[]> | LearningPatrolFinding[];
 }
 
+export interface OutboxSinkAdapter {
+  readonly id: string;
+  readonly displayName?: LocalizedText;
+  /** Outbox tiers handled by this sink (defaults to `['L2']` when omitted). */
+  readonly tiers?: readonly OutboxTier[];
+  /** Deliver a dispatched Outbox message outside core DB transactions. */
+  deliver(ctx: PluginContext, message: OutboxMessageRecord): Promise<void> | void;
+}
+
 // ============================================================================
 // 7. Top-Level NavMarkPlugin Manifest & Factory Helper
 // ============================================================================
@@ -885,6 +900,7 @@ export interface NavMarkPlugin {
   historyAdapters?: HistoryAdapter[];
   sessionEvaluators?: SessionEvaluatorAdapter[];
   learningPolicies?: LearningPolicyAdapter[];
+  outboxSinks?: OutboxSinkAdapter[];
   reranker?: RerankerAdapter;
   briefExtractor?: BriefExtractorAdapter;
   lifecyclePolicy?: LifecyclePolicyAdapter;

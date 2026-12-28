@@ -16,7 +16,8 @@ export type IconName =
   | 'refresh'
   | 'close'
   | 'sun'
-  | 'moon';
+  | 'moon'
+  | 'bell';
 
 const paths: Record<IconName, string> = {
   pipeline: 'M2 9h5v6H2Z M17 9h5v6h-5Z M7 12h10 M19.5 9V4H4.5v5 M12 12v8h6',
@@ -37,6 +38,7 @@ const paths: Record<IconName, string> = {
   close: 'M5 5l14 14 M19 5L5 19',
   sun: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z M12 2v2 M12 20v2 M4.93 4.93l1.41 1.41 M17.66 17.66l1.41 1.41 M2 12h2 M20 12h2 M4.93 19.07l1.41-1.41 M17.66 6.34l1.41-1.41',
   moon: 'M20.35 15.35A8.5 8.5 0 1 1 8.65 3.65 6.8 6.8 0 0 0 20.35 15.35Z',
+  bell: 'M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9 M13.73 21a2 2 0 0 1-3.46 0',
 };
 
 export function Icon({ name, size = 20 }: { name: IconName; size?: number }) {

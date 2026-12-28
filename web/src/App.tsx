@@ -4,16 +4,19 @@ import {
   exportUrl,
   getInboxCountsApi,
   getLaunchTargets,
+  getOutboxSummaryApi,
   getUniverse,
   registerPluginLaunchTargets,
   updateSystemLocaleApi,
   type InboxCounts,
   type LaunchTarget,
+  type OutboxUnreadSummary,
   type PluginLaunchTargetOption,
   type UniverseData,
 } from './api';
 import { GlobalSearch } from './components/GlobalSearch';
 import { Icon, type IconName } from './components/Icon';
+import { OutboxDrawer } from './components/OutboxDrawer';
 import { ThemeToggle } from './components/ThemeToggle';
 import { useI18n } from './i18n';
 import { EvolutionPage } from './pages/EvolutionPage';
@@ -60,6 +63,13 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [selectedId, select] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [outboxOpen, setOutboxOpen] = useState(false);
+  const [outboxSummary, setOutboxSummary] = useState<OutboxUnreadSummary>({
+    latestCursor: 0,
+    unreadL1: 0,
+    unreadL2: 0,
+    pendingCount: 0,
+  });
   const [notice, setNotice] = useState<string | null>(null);
   const [inboxPending, setInboxPending] = useState<number | null>(null);
   const [launchTargets, setLaunchTargets] = useState<LaunchTarget[]>([]);
@@ -161,6 +171,7 @@ export function App() {
 
   const surface = useRef<HTMLDivElement>(null);
   const searchButton = useRef<HTMLButtonElement>(null);
+  const outboxButton = useRef<HTMLButtonElement>(null);
   const scrollPositions = useRef(new Map<string, number>());
 
   const route = useMemo(() => parseRoute(path), [path]);
@@ -191,13 +202,25 @@ export function App() {
     }
   }, []);
 
+  const loadOutboxSummary = useCallback(async () => {
+    try {
+      setOutboxSummary(await getOutboxSummaryApi());
+    } catch {
+      /* ignore transient fetch errors */
+    }
+  }, []);
+
   useEffect(() => {
     void refresh();
+    void loadOutboxSummary();
     const timer = window.setInterval(() => {
-      if (!document.hidden) void refresh();
+      if (!document.hidden) {
+        void refresh();
+        void loadOutboxSummary();
+      }
     }, 30_000);
     return () => window.clearInterval(timer);
-  }, [refresh]);
+  }, [refresh, loadOutboxSummary]);
 
   useEffect(() => {
     let cancelled = false;
@@ -573,9 +596,37 @@ export function App() {
                 <kbd>⌘ K</kbd>
               </button>
               <button
+                ref={outboxButton}
+                type="button"
+                className={`icon-button outbox-trigger${outboxOpen ? ' outbox-trigger-open' : ''}`}
+                aria-label={pick('Notifications', '提醒中心')}
+                aria-expanded={outboxOpen}
+                title={
+                  outboxSummary.unreadL2 > 0 || outboxSummary.unreadL1 > 0
+                    ? pick(
+                        `Outbox · ${outboxSummary.unreadL2} attention / ${outboxSummary.unreadL1} updates`,
+                        `提醒中心 · ${outboxSummary.unreadL2} 条需关注 / ${outboxSummary.unreadL1} 条动态`,
+                      )
+                    : pick('Outbox · All quiet', '提醒中心 · 暂无未读')
+                }
+                onClick={() => setOutboxOpen((v) => !v)}
+              >
+                <Icon name="bell" size={16} />
+                {outboxSummary.unreadL2 > 0 ? (
+                  <span className="outbox-badge-l2 mono" aria-hidden="true">
+                    {outboxSummary.unreadL2 > 99 ? '99+' : outboxSummary.unreadL2}
+                  </span>
+                ) : outboxSummary.unreadL1 > 0 ? (
+                  <span className="outbox-dot-l1" aria-hidden="true" />
+                ) : null}
+              </button>
+              <button
                 type="button"
                 className="icon-button"
-                onClick={() => void refresh()}
+                onClick={() => {
+                  void refresh();
+                  void loadOutboxSummary();
+                }}
                 aria-label={t('app.refresh')}
               >
                 <Icon name="refresh" size={17} />
@@ -859,6 +910,20 @@ export function App() {
             setSearchOpen(false);
             navigate(to);
           }}
+        />
+        <OutboxDrawer
+          open={outboxOpen}
+          summary={outboxSummary}
+          onClose={() => {
+            setOutboxOpen(false);
+            outboxButton.current?.focus();
+          }}
+          onNavigate={(to) => {
+            setOutboxOpen(false);
+            navigate(to);
+          }}
+          onSummaryChange={setOutboxSummary}
+          onNotice={setNotice}
         />
       </div>
     </SpaceContext.Provider>

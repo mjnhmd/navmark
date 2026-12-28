@@ -6,16 +6,22 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { openSqliteDatabase } from '../../src/db/driver.js';
 import { migrate, openDb, openHistoryDb, readMeta, type SqliteDriverKind } from '../../src/db/index.js';
 import { SCHEMA_VERSION } from '../../src/db/schema.js';
-import { createTuningNote } from '../../src/domain/automationAudit.js';
+import {
+  createTuningNote,
+  tripStoredUpstreamQuotaCooldown,
+} from '../../src/domain/automationAudit.js';
+import { defaultOutboxConfig } from '../../src/domain/installation.js';
 import { createItem } from '../../src/domain/items.js';
 import {
   ackOutboxMessage,
   ackOutboxUpToCursor,
   dispatchPendingOutbox,
+  drainAndDeliverOutbox,
   enqueueOutboxMessage,
   getOutboxUnreadSummary,
   listOutboxMessages,
   listRecentPastMessages,
+  OUTBOX_DEFAULT_L2_HOURLY_CAP,
   OUTBOX_L2_MAX_CHARS,
 } from '../../src/domain/outbox.js';
 import { getItemPlainBrief } from '../../src/domain/plainBrief.js';
@@ -313,6 +319,93 @@ describe('P2 Minimal High-Value Upgrades: History Turn Window, Decisions/30% Flo
         const json = (await resp.json()) as { messages: unknown[]; summary: { latestCursor: number } };
         expect(json.messages.length).toBe(listOutboxMessages(db).length);
         expect(json.summary.latestCursor).toBe(beforeSummary.latestCursor);
+      } finally {
+        db.close();
+      }
+    });
+
+    it(`delivers L2 via safe osascript argv + sinks, skips desktop on L1, and emits L2 once on quota trip (${driver})`, async () => {
+      expect(OUTBOX_DEFAULT_L2_HOURLY_CAP).toBe(3);
+      expect(defaultOutboxConfig()).toEqual({ desktopNotify: true, maxL2PerHour: 3 });
+
+      const db = openDb(join(tempDir, `outbox-deliver-${driver.replace(':', '-')}.db`), { driver });
+      try {
+        // Upstream quota trip enqueues exactly one L2 alert per model/day
+        const untilIso = new Date(Date.now() + 3600_000).toISOString();
+        tripStoredUpstreamQuotaCooldown(db, {
+          baseUrl: 'https://aigw.example.com/v1',
+          model: 'deepseek-flash',
+          untilIso,
+          reason: '403 aigw_group_daily_quota_exceeded',
+        });
+        tripStoredUpstreamQuotaCooldown(db, {
+          baseUrl: 'https://aigw.example.com/v1',
+          model: 'deepseek-flash',
+          untilIso,
+          reason: '403 aigw_group_daily_quota_exceeded',
+        });
+        const quotaMsgs = listOutboxMessages(db, { tier: 'L2' });
+        expect(quotaMsgs).toHaveLength(1);
+        expect(quotaMsgs[0]!.drilldownRef).toBe('system');
+
+        // Also enqueue an L1 update (must NOT trigger desktop notification)
+        const createdItem = createItem(db, { kind: 'bug', title: 'Sample completed bug' });
+        enqueueOutboxMessage(db, {
+          dedupKey: 'delivery:l1-test',
+          tier: 'L1',
+          category: 'delivery_ready',
+          title: `${createdItem.item.id} completed`,
+          body: 'All checks green',
+          itemId: createdItem.item.id,
+        });
+
+        const osascriptCalls: Array<{ file: string; args: readonly string[] }> = [];
+        const sinkCalls: string[] = [];
+        const res = await drainAndDeliverOutbox(db, {
+          platform: 'darwin',
+          desktopNotify: true,
+          execFileImpl: async (file, args) => {
+            osascriptCalls.push({ file, args });
+            return { stdout: '', stderr: '' };
+          },
+          deliverToSinks: async (msg) => {
+            if (msg.tier === 'L2') {
+              sinkCalls.push(msg.id);
+              return 1;
+            }
+            return 0;
+          },
+        });
+
+        expect(res.dispatchedL2).toBe(1);
+        expect(res.dispatchedL1).toBe(1);
+        expect(res.desktopDeliveredCount).toBe(1);
+        expect(res.sinkDeliveredCount).toBe(1);
+        expect(res.errors).toEqual([]);
+        expect(osascriptCalls).toHaveLength(1);
+        expect(osascriptCalls[0]!.file).toBe('osascript');
+        expect(osascriptCalls[0]!.args[0]).toBe('-e');
+        expect(osascriptCalls[0]!.args[2]).toBe('NavMark');
+        expect(osascriptCalls[0]!.args[3]).toContain('deepseek-flash');
+        expect(sinkCalls).toEqual([quotaMsgs[0]!.id]);
+
+        // Re-running drain does NOT re-deliver already dispatched alerts
+        const second = await drainAndDeliverOutbox(db, {
+          platform: 'darwin',
+          desktopNotify: true,
+          execFileImpl: async (file, args) => {
+            osascriptCalls.push({ file, args });
+            return { stdout: '', stderr: '' };
+          },
+          deliverToSinks: async (msg) => {
+            sinkCalls.push(msg.id);
+            return 1;
+          },
+        });
+        expect(second.dispatchedCount).toBe(0);
+        expect(second.desktopDeliveredCount).toBe(0);
+        expect(osascriptCalls).toHaveLength(1);
+        expect(sinkCalls).toHaveLength(1);
       } finally {
         db.close();
       }

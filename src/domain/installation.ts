@@ -34,6 +34,7 @@ import {
   type EvalJudgeConfig,
   type EvalModelFamily,
   type InstallationEvalConfig,
+  type InstallationOutboxConfig,
   type LocaleCode,
 } from './types.js';
 
@@ -41,6 +42,7 @@ export const INSTALLATION_VERSION = 1;
 export const DEFAULT_EVAL_DAILY_TOKEN_LIMIT = 1_500_000;
 export const DEFAULT_EVAL_IDLE_MINUTES = 20;
 export const DEFAULT_EVAL_AUTO_ESCALATE_DAILY_LIMIT = 2;
+export const DEFAULT_OUTBOX_MAX_L2_PER_HOUR = 3;
 
 export const DEFAULT_CANDIDATE_ROOTS = [
   '~/code',
@@ -112,6 +114,7 @@ export interface InstallationConfig {
   plugins: InstallationPluginEntry[];
   ai: InstallationAi;
   eval?: InstallationEvalConfig;
+  outbox?: InstallationOutboxConfig;
   schedule: InstallationSchedule;
   server: InstallationServer;
   localDeviceId?: string;
@@ -382,6 +385,29 @@ export function normalizeEvalConfig(
   };
 }
 
+export function defaultOutboxConfig(): InstallationOutboxConfig {
+  return {
+    desktopNotify: true,
+    maxL2PerHour: DEFAULT_OUTBOX_MAX_L2_PER_HOUR,
+  };
+}
+
+export function normalizeOutboxConfig(raw: unknown): InstallationOutboxConfig {
+  const base = defaultOutboxConfig();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+  const obj = raw as Record<string, unknown>;
+  const desktopNotify =
+    typeof obj.desktopNotify === 'boolean' ? obj.desktopNotify : base.desktopNotify;
+  const maxL2PerHour =
+    typeof obj.maxL2PerHour === 'number' &&
+    Number.isSafeInteger(obj.maxL2PerHour) &&
+    obj.maxL2PerHour >= 0 &&
+    obj.maxL2PerHour <= 60
+      ? obj.maxL2PerHour
+      : base.maxL2PerHour;
+  return { desktopNotify, maxL2PerHour };
+}
+
 export function isValidTimeZone(timeZone: string): boolean {
   if (!timeZone.trim()) return false;
   try {
@@ -417,6 +443,7 @@ export function defaultInstallationConfig(userHome: string = homedir()): Install
     plugins: [],
     ai: { mode: 'disabled' },
     eval: defaultEvalConfig(),
+    outbox: defaultOutboxConfig(),
     schedule: {
       enabled: false,
       time: '03:30',
@@ -551,6 +578,7 @@ function normalizeConfig(raw: Record<string, unknown>, userHome: string): Instal
   };
 
   const evalCfg = normalizeEvalConfig(raw.eval, userHome);
+  const outboxCfg = normalizeOutboxConfig(raw.outbox);
 
   let orca: InstallationOrcaConfig | undefined;
   if (raw.orca && typeof raw.orca === 'object' && !Array.isArray(raw.orca)) {
@@ -600,6 +628,7 @@ function normalizeConfig(raw: Record<string, unknown>, userHome: string): Instal
     plugins,
     ai,
     eval: evalCfg,
+    outbox: outboxCfg,
     schedule,
     server,
     ...(typeof raw.localDeviceId === 'string' && raw.localDeviceId.trim()

@@ -24,12 +24,12 @@ import {
   type MaintenanceRunner,
 } from '../domain/maintenance.js';
 import { pruneExpiredRunContexts } from '../domain/runContext.js';
-import { dispatchPendingOutbox } from '../domain/outbox.js';
 import { drainPendingBlindEvaluations } from '../domain/sessionEval.js';
 import {
   createPluginContext,
   dispatchAgentSession,
   distillExperienceWithPlugins,
+  drainAndDeliverOutboxWithPlugins,
   drainHookSpoolSafe,
   evolveBoardWithPlugins,
   getActivePluginSurface,
@@ -302,7 +302,7 @@ export function startMaintenanceScheduler(
 
       if (!stopped) {
         try {
-          dispatchPendingOutbox(db);
+          await drainAndDeliverOutboxWithPlugins(db);
         } catch {
           // ignore on minimal fixtures without outbox_message
         }

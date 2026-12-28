@@ -43,6 +43,7 @@ import {
   recordImplicitNegativeSample,
 } from './correctionLoop.js';
 import { NotFoundError, ValidationError } from './errors.js';
+import { enqueueOutboxSafe } from './outbox.js';
 import { distillBugRootCause } from './experienceDistill.js';
 import { nowIso } from './ids.js';
 import { queryRecentSignals } from './inbox.js';
@@ -979,6 +980,15 @@ export async function evolveBoardIntelligence(
         reason: decision.reason,
         stepId: step.id,
       });
+      enqueueOutboxSafe(db, {
+        dedupKey: `board_auto_advance:${current.id}:${prevStatus}:${decision.proposedStatus}:${evalDigest.slice(0, 12)}`,
+        tier: 'L0',
+        category: 'internal',
+        title: `Auto-advanced ${current.id} (${prevStatus} -> ${decision.proposedStatus})`,
+        body: decision.reason,
+        itemId: current.id,
+        topicFingerprint: `board_lifecycle:${current.id}`,
+      });
 
       if (
         options.distillReleasedBugs !== false &&
@@ -1014,6 +1024,16 @@ export async function evolveBoardIntelligence(
         now,
       );
       pendingProposalsCreated += 1;
+      enqueueOutboxSafe(db, {
+        dedupKey: `lifecycle_proposal:${current.id}:${current.status}:${decision.proposedStatus}:${evalDigest.slice(0, 12)}`,
+        tier: 'L1',
+        category: 'progress_card',
+        title: `看板建议推进 ${current.id}：${current.status} → ${decision.proposedStatus}`,
+        body: `${current.title}\n依据：${decision.reason}`,
+        drilldownRef: `item:${current.id}`,
+        itemId: current.id,
+        topicFingerprint: `lifecycle_proposal:${current.id}:${decision.proposedStatus}`,
+      });
     }
   }
 

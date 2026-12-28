@@ -26,6 +26,7 @@ export {
   type NormalizedInboxBatch,
   type NormalizedInboxEventInput,
   type NormalizedInboxSignalInput,
+  type OutboxSinkAdapter,
   type PipelineStageRole,
   type PluginContext,
   type PluginSecurityPolicy,

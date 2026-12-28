@@ -2981,3 +2981,75 @@ export function getEvalLeaderboardApi(opts: {
 export function clearDraftRootCausesApi(projectKey?: string): Promise<{ deletedCount: number }> {
   return request(`/api/root-causes/drafts${query({ projectKey })}`, { method: 'DELETE' });
 }
+
+export type OutboxTier = 'L0' | 'L1' | 'L2';
+export type OutboxCategory =
+  | 'approval_request'
+  | 'decision_fork'
+  | 'delivery_ready'
+  | 'daily_brief'
+  | 'progress_card'
+  | 'patrol_alert'
+  | 'internal';
+export type OutboxStatus = 'pending' | 'dispatched' | 'acked' | 'suppressed' | 'expired';
+
+export interface OutboxMessageView {
+  id: string;
+  dedupKey: string | null;
+  tier: OutboxTier;
+  category: OutboxCategory;
+  title: string;
+  body: string;
+  drilldownRef: string | null;
+  itemId: string | null;
+  sessionId: string | null;
+  projectKey: string | null;
+  status: OutboxStatus;
+  deliveryCursor: number;
+  ackedAt: string | null;
+  dispatchedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OutboxUnreadSummary {
+  latestCursor: number;
+  unreadL1: number;
+  unreadL2: number;
+  pendingCount: number;
+}
+
+export function getOutboxSummaryApi(sinceCursor?: number): Promise<OutboxUnreadSummary> {
+  return request(`/api/outbox/summary${query({ sinceCursor })}`);
+}
+
+export function listOutboxMessagesApi(opts: {
+  tier?: OutboxTier;
+  unackedOnly?: boolean;
+  limit?: number;
+} = {}): Promise<{ messages: OutboxMessageView[]; summary: OutboxUnreadSummary }> {
+  return request(
+    `/api/outbox${query({
+      tier: opts.tier,
+      unackedOnly: opts.unackedOnly ? '1' : undefined,
+      limit: opts.limit,
+    })}`,
+  );
+}
+
+export function ackOutboxMessageApi(id: string): Promise<{ message: OutboxMessageView }> {
+  return request(`/api/outbox/${encodeURIComponent(id)}/ack`, {
+    method: 'POST',
+    body: { actor: 'human', device: 'web' },
+  });
+}
+
+export function ackOutboxCursorApi(
+  cursor: number,
+  tier?: 'L1' | 'L2',
+): Promise<{ ackedCount: number; cursor: number }> {
+  return request('/api/outbox/ack-cursor', {
+    method: 'POST',
+    body: { cursor, actor: 'human', device: 'web', ...(tier ? { tier } : {}) },
+  });
+}
