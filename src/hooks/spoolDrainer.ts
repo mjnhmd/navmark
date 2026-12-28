@@ -50,6 +50,7 @@ import {
   getProjectTrustedCommands,
   syncFastProjectCache,
 } from '../domain/projects.js';
+import { recordRuleInjections } from '../domain/ruleAttribution.js';
 import { ingestSettledSessionTree } from '../domain/sessionHarvest.js';
 import {
   invalidateStaleVerificationsOnEdit,
@@ -996,6 +997,18 @@ export async function drainSpoolEvents(
             settled: false,
             metadata: { ...session.metadata, hookSpool: acc },
           });
+          if (Array.isArray(ev.injectedRuleIds) && ev.injectedRuleIds.length > 0) {
+            try {
+              recordRuleInjections(db, {
+                sessionId: session.sessionId,
+                itemId: effectiveItemId ?? null,
+                inlineRules: ev.injectedRuleIds,
+                cueScores: ev.injectedRuleCueScores,
+              });
+            } catch {
+              // ignore deleted/stale rule IDs in fast cache
+            }
+          }
         } else if (ev.kind === 'prompt_submit') {
           acc.humanTurns += 1;
           session = upsertAgentSession(db, {
@@ -1013,6 +1026,18 @@ export async function drainSpoolEvents(
             lastUserMessage: ev.promptExcerpt ? scrub(ev.promptExcerpt) : session.lastUserMessage,
             metadata: { ...session.metadata, hookSpool: acc },
           });
+          if (Array.isArray(ev.injectedRuleIds) && ev.injectedRuleIds.length > 0) {
+            try {
+              recordRuleInjections(db, {
+                sessionId: session.sessionId,
+                itemId: effectiveItemId ?? null,
+                inlineRules: ev.injectedRuleIds,
+                cueScores: ev.injectedRuleCueScores,
+              });
+            } catch {
+              // ignore deleted/stale rule IDs in fast cache
+            }
+          }
         } else if (ev.kind === 'tool_probe') {
           if (ev.toolCategory === 'read') {
             acc.readCalls += 1;

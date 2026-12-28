@@ -1,16 +1,28 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { openDb, type SqliteDriverKind } from '../../src/db/index.js';
 import { upsertAgentSession } from '../../src/domain/agentSessions.js';
+import { recordAutomationStep } from '../../src/domain/automationAudit.js';
+import { parseCodeCitations } from '../../src/domain/codeProbe.js';
 import { fastProjectCachePath } from '../../src/domain/installation.js';
 import { addProjectLink, createItem } from '../../src/domain/items.js';
 import { addProjectByRemote, syncFastProjectCache } from '../../src/domain/projects.js';
 import {
   evaluateRuleCueMatch,
   INLINE_CUE_SCORE_THRESHOLD,
+  listRuleEvaluationsForSession,
   recordRuleInjections,
 } from '../../src/domain/ruleAttribution.js';
 import {
@@ -20,11 +32,17 @@ import {
   listRules,
   sanitizeCueGlobs,
 } from '../../src/domain/rules.js';
-import { healDirtyRuleCues } from '../../src/domain/selfHeal.js';
+import {
+  backfillRuleCodeRefs,
+  healDirtyRuleCues,
+  requeueQuotaFailedEvalDispatches,
+} from '../../src/domain/selfHeal.js';
 import {
   backfillMemoryVerdictsOnHighSurvival,
   settleSessionMemoryVerdicts,
 } from '../../src/domain/sessionMemoryEval.js';
+import { processHookEvent } from '../../src/hooks/hookEntry.js';
+import { drainSpoolEvents } from '../../src/hooks/spoolDrainer.js';
 import { tokenizeSearchText } from '../../src/indexer/chunks.js';
 
 const DRIVERS: SqliteDriverKind[] = ['better-sqlite3', 'node:sqlite'];
@@ -313,6 +331,158 @@ describe('Rule Hygiene, Anti-Noise Matching & T+7d Survival Positive Attribution
         expect(
           listRules(db, { status: 'active' }).find((r) => r.id === inScopeRule.id)?.helpedCount,
         ).toBe(1);
+      } finally {
+        db.close();
+      }
+    });
+
+    it(`records Hook-injected rules via spoolDrainer, parses relaxed [code:...] citations & requeues 403-deadlocked evals (${driver})`, async () => {
+      // 1. Relaxed [code:...] parsing: ~line, line range, file-only; rejects prose/CJK
+      const parsed = parseCodeCitations(
+        'Check [code:src/Logic/Config/config.cpp:~894], [code:src/Logic/Config/config.cpp], [code:StageLayoutEngine.cpp:347-360], and ignore [code:打包脚本 _generate_thumbnails]',
+      );
+      expect(parsed).toEqual([
+        { path: 'src/Logic/Config/config.cpp', line: 894 },
+        { path: 'src/Logic/Config/config.cpp', line: 1 },
+        { path: 'StageLayoutEngine.cpp', line: 347 },
+      ]);
+
+      const db = openDb(join(tempDir, `hook-rule-log-${driver.replace(':', '-')}.db`), { driver });
+      try {
+        const rawRepoDir = join(tempDir, `git-repo-${driver.replace(':', '-')}`);
+        mkdirSync(join(rawRepoDir, 'src', 'Logic', 'Config'), { recursive: true });
+        mkdirSync(join(rawRepoDir, 'packages', 'ui'), { recursive: true });
+        const repoDir = realpathSync(rawRepoDir);
+        writeFileSync(join(repoDir, 'src', 'Logic', 'Config', 'config.cpp'), 'int ok = 1;\n', 'utf8');
+        writeFileSync(join(repoDir, 'packages', 'ui', 'video_renderer.dart'), 'class VideoRenderer {}\n', 'utf8');
+        execFileSync('git', ['init', '-q'], { cwd: repoDir });
+        execFileSync('git', ['add', '.'], { cwd: repoDir });
+
+        const proj = addProjectByRemote(db, 'gitlab.corp.youdao.com/demo/app');
+        db.prepare(
+          `INSERT INTO checkout (project_id, path, local_path, kind, state, created_at, updated_at)
+           VALUES (?, ?, ?, 'clone', 'ok', ?, ?)`,
+        ).run(proj.id, repoDir, repoDir, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+
+        const rule = createRule(db, {
+          projectKey: proj.projectKey,
+          title: 'VideoRenderer overlay must win hit-test',
+          cue: 'VideoRenderer overlay pause seek',
+          cueGlobs: ['video_renderer.dart', 'VideoRenderer'],
+          mechanism: 'Overlay loses pointer hit-test [code:src/Logic/Config/config.cpp:~1]',
+          action: 'Bind pause/seek on top overlay [code:video_renderer.dart]',
+          status: 'active',
+          actor: 'human',
+        });
+
+        // 2. Backfill verified code_refs (both direct path and unique basename via git index)
+        const refReport = backfillRuleCodeRefs(db, false);
+        expect(refReport?.fixedCount).toBe(1);
+        const healedRule = listRules(db, { status: 'active' }).find((r) => r.id === rule.id)!;
+        expect(healedRule.codeRefs?.map((c) => c.path)).toEqual([
+          'src/Logic/Config/config.cpp',
+          'packages/ui/video_renderer.dart',
+        ]);
+        expect(backfillRuleCodeRefs(db, false)).toBeNull();
+
+        // 3. Hook injects rule -> SpooledHookEvent carries injectedRuleIds -> drainSpoolEvents writes rule_evaluation
+        syncFastProjectCache(db, proj.projectKey);
+        const hookRes = processHookEvent(
+          JSON.stringify({
+            hook_event_name: 'UserPromptSubmit',
+            session_id: 'hook-sess-rule-1',
+            cwd: repoDir,
+            prompt: 'Fix VideoRenderer overlay pause seek in video_renderer.dart',
+          }),
+          { navmarkHome: process.env.NAVMARK_HOME },
+        );
+        expect(hookRes.event?.injectedRuleIds).toEqual([rule.id]);
+        expect(hookRes.stdoutJson).toContain(`RULE-${rule.id}`);
+
+        await drainSpoolEvents(db, { navmarkHome: process.env.NAVMARK_HOME });
+        const evals = listRuleEvaluationsForSession(db, 'hook-sess-rule-1');
+        expect(evals).toHaveLength(1);
+        expect(evals[0]!.ruleId).toBe(rule.id);
+        expect(evals[0]!.mountTier).toBe('inline');
+        expect(listRules(db, { status: 'active' }).find((r) => r.id === rule.id)?.injectedCount).toBe(1);
+
+        // 4. Requeue only 403 quota-deadlocked evals (never touch non-quota timeout failures)
+        const now = '2026-12-26T00:00:00.000Z';
+        upsertAgentSession(db, {
+          sessionId: 'sess-403-dead',
+          runtimePlugin: 'codex-cli',
+          origin: 'hook_passive',
+          projectKey: proj.projectKey,
+          cwd: repoDir,
+          status: 'completed',
+        });
+        upsertAgentSession(db, {
+          sessionId: 'sess-timeout-dead',
+          runtimePlugin: 'codex-cli',
+          origin: 'hook_passive',
+          projectKey: proj.projectKey,
+          cwd: repoDir,
+          status: 'completed',
+        });
+        const e1 = Number(
+          db
+            .prepare(
+              `INSERT INTO session_eval (session_id, eval_epoch, project_key, harness, task_kind, end_reason, difficulty_tier, evaluated_at)
+               VALUES ('sess-403-dead', 'ep1', ?, 'codex', 'coding', 'manual', 'L3', ?)`,
+            )
+            .run(proj.projectKey, now).lastInsertRowid,
+        );
+        const e2 = Number(
+          db
+            .prepare(
+              `INSERT INTO session_eval (session_id, eval_epoch, project_key, harness, task_kind, end_reason, difficulty_tier, evaluated_at)
+               VALUES ('sess-timeout-dead', 'ep1', ?, 'codex', 'coding', 'manual', 'L3', ?)`,
+            )
+            .run(proj.projectKey, now).lastInsertRowid,
+        );
+        recordAutomationStep(db, {
+          stage: 'guard',
+          module: 'session_eval',
+          action: 'judge_failed',
+          targetKind: 'agent_session',
+          targetId: 'sess-403-dead',
+          title: '403 quota',
+          reason: 'HTTP 403 aigw_group_daily_quota_exceeded',
+          status: 'warning',
+        });
+        recordAutomationStep(db, {
+          stage: 'dispatch',
+          module: 'session_eval',
+          action: 'eval_judge_dispatched',
+          targetKind: 'session_eval',
+          targetId: `eval:${e1}`,
+          title: 'Exhausted',
+          status: 'failed',
+        });
+        recordAutomationStep(db, {
+          stage: 'guard',
+          module: 'session_eval',
+          action: 'judge_failed',
+          targetKind: 'agent_session',
+          targetId: 'sess-timeout-dead',
+          title: 'Timeout',
+          reason: 'socket hang up timeout',
+          status: 'warning',
+        });
+        recordAutomationStep(db, {
+          stage: 'dispatch',
+          module: 'session_eval',
+          action: 'eval_judge_dispatched',
+          targetKind: 'session_eval',
+          targetId: `eval:${e2}`,
+          title: 'Exhausted',
+          status: 'failed',
+        });
+
+        const released = requeueQuotaFailedEvalDispatches(db, false);
+        expect(released.eligibleEvalIds).toEqual([e1]);
+        expect(released.releasedSteps).toBe(1);
+        expect(requeueQuotaFailedEvalDispatches(db, false).eligibleEvalIds).toEqual([]);
       } finally {
         db.close();
       }

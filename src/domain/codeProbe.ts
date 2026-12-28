@@ -541,16 +541,23 @@ export function codeRefsDigest(
   return hash.digest('hex');
 }
 
+const CODE_CITATION_PATH_EXT_RE = /\.[a-z0-9]{1,10}$/i;
+const CODE_CITATION_NON_ASCII_RE = /[^\x20-\x7e]/;
+
 export function parseCodeCitations(text: string): CodeRefInput[] {
   const out: CodeRefInput[] = [];
-  for (const match of text.matchAll(/\[(?:code|test):([^\]\s]+?):(\d{1,6})\]/g)) {
+  for (const match of text.matchAll(
+    /\[(?:code|test):([^\]\s:]+?)(?::~?(\d{1,6})(?:-\d{1,6})?)?\]/g,
+  )) {
     const target = match[1]!;
-    const line = Number(match[2]);
+    const line = match[2] ? Number(match[2]) : 1;
     const [projectKey, rawPath] = target.includes('#')
       ? [target.slice(0, target.indexOf('#')), target.slice(target.indexOf('#') + 1)]
       : [undefined, target];
-    const path = (rawPath ?? '').replace(/^\.\//, '');
+    const path = (rawPath ?? '').replace(/^\.\//, '').trim();
     if (!path || !Number.isInteger(line) || line <= 0) continue;
+    if (CODE_CITATION_NON_ASCII_RE.test(path)) continue;
+    if (!path.includes('/') && !CODE_CITATION_PATH_EXT_RE.test(path)) continue;
     if (
       out.some(
         (ref) => ref.projectKey === projectKey && ref.path === path && ref.line === line,

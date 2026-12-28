@@ -81,6 +81,8 @@ export interface SpooledHookEvent {
   transcriptPath?: string | null;
   promptExcerpt?: string;
   mentionedItemId?: string | null;
+  injectedRuleIds?: number[];
+  injectedRuleCueScores?: Record<number, number>;
   toolName?: string;
   toolCategory?: 'read' | 'search';
   pathHashes?: string[];
@@ -395,13 +397,19 @@ const HOOK_GENERIC_STOPWORDS = new Set([
   '配置', '代码', '测试', '逻辑', '版本', '接口', '日志', '方法', '功能', '模块', '链路',
 ]);
 
+interface ScoredCachedRulesResult {
+  text: string;
+  ruleIds: number[];
+  cueScores: Record<number, number>;
+}
+
 function scoreCachedRules(
   rules: readonly CachedProjectRule[],
   queryText: string,
   maxRules = 3,
   maxChars = 450,
-): string {
-  if (!rules.length || !queryText.trim()) return '';
+): ScoredCachedRulesResult {
+  if (!rules.length || !queryText.trim()) return { text: '', ruleIds: [], cueScores: {} };
   const lower = queryText.toLowerCase();
   const tokens = tokenizeSearchText(queryText).slice(0, 60);
 
@@ -440,12 +448,14 @@ function scoreCachedRules(
     const hasStrongAnchor =
       globMatched || cueAsciiTechMatches >= 1 || cueTokenMatches >= 2;
     if (score >= HOOK_INLINE_CUE_THRESHOLD && hasStrongAnchor) {
-      scored.push({ rule, score });
+      scored.push({ rule, score: Number(score.toFixed(2)) });
     }
   }
 
   scored.sort((a, b) => b.score - a.score || a.rule.id - b.rule.id);
   const lines: string[] = [];
+  const ruleIds: number[] = [];
+  const cueScores: Record<number, number> = {};
   let usedChars = 0;
   for (const entry of scored) {
     if (lines.length >= maxRules) break;
@@ -458,9 +468,11 @@ function scoreCachedRules(
     const line = `- [RULE-${entry.rule.id}] ${cueLabel} -> ${actLabel}`;
     if (lines.length > 0 && usedChars + line.length + 1 > maxChars) break;
     lines.push(line);
+    ruleIds.push(entry.rule.id);
+    cueScores[entry.rule.id] = entry.score;
     usedChars += line.length + 1;
   }
-  return lines.join('\n');
+  return { text: lines.join('\n'), ruleIds, cueScores };
 }
 
 function writeSpoolEventAtomic(
@@ -934,12 +946,13 @@ export function processHookEvent(
   if (hookEventName === 'SessionStart') {
     const isCompactResume = payload.source === 'compact' || payload.reason === 'compact';
     const branchMention = ITEM_MENTION_RE.exec(ws.branch ?? '')?.[1]?.toUpperCase() ?? null;
-    const ruleLines = cache?.inlineRules
+    const matchedRules = cache?.inlineRules
       ? scoreCachedRules(
           cache.inlineRules,
           `${ws.branch ?? ''} ${cache.activeItemTitle ?? ''}`,
         )
-      : '';
+      : { text: '', ruleIds: [], cueScores: {} };
+    const ruleLines = matchedRules.text;
 
     const contextParts: string[] = [];
 
@@ -1034,6 +1047,12 @@ export function processHookEvent(
       timestamp,
       ...(transcriptPath ? { transcriptPath } : {}),
       mentionedItemId: branchMention,
+      ...(matchedRules.ruleIds.length > 0
+        ? {
+            injectedRuleIds: matchedRules.ruleIds,
+            injectedRuleCueScores: matchedRules.cueScores,
+          }
+        : {}),
     };
     const spoolFile = cache ? writeSpoolEventAtomic(navHome, spooled, nowMs) : null;
     const additionalContext = contextParts.join('\n');
@@ -1063,9 +1082,10 @@ export function processHookEvent(
       ITEM_MENTION_RE.exec(rawPrompt)?.[1]?.toUpperCase() ??
       ITEM_MENTION_RE.exec(ws.branch ?? '')?.[1]?.toUpperCase() ??
       null;
-    const ruleLines = cache?.inlineRules
+    const matchedRules = cache?.inlineRules
       ? scoreCachedRules(cache.inlineRules, `${rawPrompt}\n${ws.branch ?? ''}`)
-      : '';
+      : { text: '', ruleIds: [], cueScores: {} };
+    const ruleLines = matchedRules.text;
 
     const contextParts: string[] = [];
     let didInjectCompactionBlock = false;
@@ -1190,6 +1210,12 @@ export function processHookEvent(
       ...(transcriptPath ? { transcriptPath } : {}),
       promptExcerpt: stripPromptControlChars(redactCredentials(rawPrompt.trim())).slice(0, 240),
       mentionedItemId,
+      ...(matchedRules.ruleIds.length > 0
+        ? {
+            injectedRuleIds: matchedRules.ruleIds,
+            injectedRuleCueScores: matchedRules.cueScores,
+          }
+        : {}),
     };
     const spoolFile = cache ? writeSpoolEventAtomic(navHome, spooled, nowMs) : null;
     const additionalContext = contextParts.join('\n');

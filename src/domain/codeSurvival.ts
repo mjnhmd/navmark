@@ -31,7 +31,7 @@ import type {
   SessionEvalRecord,
 } from '../shared/types.js';
 import { getAgentSession } from './agentSessions.js';
-import { recordAutomationStep } from './automationAudit.js';
+import { hasAutomationStepForTarget, recordAutomationStep } from './automationAudit.js';
 import { computeFileContext3Shingles } from './evalSnapshot.js';
 import { nowIso } from './ids.js';
 import { getSessionEvalById, getSessionHarvest } from './sessionHarvest.js';
@@ -398,22 +398,29 @@ function applySurvivalRollbackBackfill(
     }
   }
 
-  recordAutomationStep(db, {
-    runId: runId ?? null,
-    stage: 'decide',
+  const alreadyAudited = hasAutomationStepForTarget(db, {
     module: 'session_eval',
     action: 'survival_rollback_backfill',
-    targetKind: 'agent_session',
     targetId: evalRec.sessionId,
-    title: `Survival rollback backfill for session ${evalRec.sessionId}`,
-    reason,
-    outputJson: {
-      evalId: evalRec.id,
-      fnPenalizedReviews,
-      memoryBackfilled: memUpdated,
-    },
-    status: 'ok',
   });
+  if (!alreadyAudited || memUpdated > 0 || fnPenalizedReviews > 0) {
+    recordAutomationStep(db, {
+      runId: runId ?? null,
+      stage: 'decide',
+      module: 'session_eval',
+      action: 'survival_rollback_backfill',
+      targetKind: 'agent_session',
+      targetId: evalRec.sessionId,
+      title: `Survival rollback backfill for session ${evalRec.sessionId}`,
+      reason,
+      outputJson: {
+        evalId: evalRec.id,
+        fnPenalizedReviews,
+        memoryBackfilled: memUpdated,
+      },
+      status: 'ok',
+    });
+  }
 
   return { fnPenalizedReviews, memoryBackfilled: memUpdated };
 }

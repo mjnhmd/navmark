@@ -13,6 +13,7 @@
  * - Persistent integrity or repeated failure clusters emit a deduplicated `tuning_note`.
  */
 
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
@@ -40,6 +41,7 @@ import {
   type RegisteredConsolidationRule,
 } from './correctionLoop.js';
 import { recoverRunningDocDigests } from './docDigest.js';
+import { fileDigest, parseCodeCitations, readableCheckouts } from './codeProbe.js';
 import { refreshHistory, type HistoryRefreshResult } from './history.js';
 import { redactText } from './projectKey.js';
 import { enqueueOutboxSafe } from './outbox.js';
@@ -564,6 +566,226 @@ export function healDirtyRuleCues(
   };
 }
 
+export function backfillRuleCodeRefs(
+  db: Db,
+  dryRun: boolean,
+): SelfHealIssueReport | null {
+  let rows: Array<{
+    id: number;
+    project_key: string;
+    mechanism: string;
+    action: string;
+    evidence: string | null;
+  }> = [];
+  try {
+    rows = db
+      .prepare<{
+        id: number;
+        project_key: string;
+        mechanism: string;
+        action: string;
+        evidence: string | null;
+      }>(
+        `SELECT id, project_key, mechanism, action, evidence
+           FROM rule
+          WHERE status IN ('active', 'candidate')
+            AND project_key IS NOT NULL
+            AND (code_refs_json IS NULL OR code_refs_json = '[]')
+            AND (
+              mechanism LIKE '%[code:%'
+              OR action LIKE '%[code:%'
+              OR evidence LIKE '%[code:%'
+              OR mechanism LIKE '%[test:%'
+              OR action LIKE '%[test:%'
+            )`,
+      )
+      .all();
+  } catch {
+    return null;
+  }
+  if (rows.length === 0) return null;
+
+  const trackedFilesCache = new Map<string, string[]>();
+  const getTrackedFiles = (root: string): string[] => {
+    const cached = trackedFilesCache.get(root);
+    if (cached) return cached;
+    const res = spawnSync('git', ['ls-files'], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: 5_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    const list =
+      !res.error && res.status === 0
+        ? String(res.stdout ?? '')
+            .split('\n')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+    trackedFilesCache.set(root, list);
+    return list;
+  };
+
+  let fixed = 0;
+  const now = new Date().toISOString();
+
+  for (const r of rows) {
+    const citations = parseCodeCitations(`${r.mechanism}\n${r.action}\n${r.evidence ?? ''}`);
+    if (citations.length === 0) continue;
+
+    const proj = db
+      .prepare<{ id: number }>('SELECT id FROM project WHERE project_key = ?')
+      .get(r.project_key);
+    if (!proj) continue;
+    const checkouts = readableCheckouts(db, proj.id);
+    if (checkouts.length === 0) continue;
+
+    const resolvedRefs: Array<{
+      projectKey: string;
+      path: string;
+      line: number;
+      fileDigest: string;
+    }> = [];
+
+    for (const cit of citations) {
+      const targetKey = cit.projectKey ?? r.project_key;
+      const targetProj =
+        targetKey === r.project_key
+          ? proj
+          : db
+              .prepare<{ id: number }>('SELECT id FROM project WHERE project_key = ?')
+              .get(targetKey);
+      if (!targetProj) continue;
+      const targetCheckouts =
+        targetKey === r.project_key ? checkouts : readableCheckouts(db, targetProj.id);
+
+      let resolvedPath: string | null = null;
+      let digest: string | null = null;
+      for (const co of targetCheckouts) {
+        const direct = fileDigest(co.root, cit.path);
+        if (direct) {
+          resolvedPath = cit.path;
+          digest = direct;
+          break;
+        }
+        // Fallback: unique suffix match via local git index (resolves basename citations like `video_renderer.dart`)
+        const suffix = `/${cit.path.toLowerCase()}`;
+        const exactLower = cit.path.toLowerCase();
+        const matches = getTrackedFiles(co.root).filter((f) => {
+          const fl = f.toLowerCase();
+          return fl === exactLower || fl.endsWith(suffix);
+        });
+        if (matches.length === 1) {
+          const hitDigest = fileDigest(co.root, matches[0]!);
+          if (hitDigest) {
+            resolvedPath = matches[0]!;
+            digest = hitDigest;
+            break;
+          }
+        }
+      }
+
+      if (resolvedPath && digest) {
+        if (!resolvedRefs.some((x) => x.projectKey === targetKey && x.path === resolvedPath)) {
+          resolvedRefs.push({
+            projectKey: targetKey,
+            path: resolvedPath,
+            line: cit.line,
+            fileDigest: digest,
+          });
+        }
+      }
+    }
+
+    if (resolvedRefs.length === 0) continue;
+    fixed += 1;
+    if (!dryRun) {
+      db.prepare('UPDATE rule SET code_refs_json = ?, updated_at = ? WHERE id = ?').run(
+        JSON.stringify(resolvedRefs.slice(0, 16)),
+        now,
+        r.id,
+      );
+    }
+  }
+
+  if (fixed === 0) return null;
+  return {
+    code: 'rule_code_refs_backfilled',
+    tier: 1,
+    severity: 'info',
+    title: dryRun
+      ? `${fixed} rule(s) have resolvable [code:...] citations eligible for code_refs backfill`
+      : `Backfilled verified code_refs on ${fixed} rule(s)`,
+    detail: 'Parsed relaxed [code:path:~line] citations and anchored file digests for stale-code retirement',
+    action: dryRun ? 'detected_only' : 'auto_fixed',
+    fixedCount: dryRun ? 0 : fixed,
+  };
+}
+
+/**
+ * Releases historical `eval_judge_dispatched(status='failed')` deadlocks that failed SOLELY
+ * because of upstream quota errors (HTTP 403/402 daily quota) and still have 0 persisted reviews,
+ * so they can be re-evaluated cleanly once quota recovers.
+ */
+export function requeueQuotaFailedEvalDispatches(
+  db: Db,
+  dryRun = false,
+): { eligibleEvalIds: number[]; releasedSteps: number } {
+  const rows = db
+    .prepare<{ eval_id: number; target_id: string }>(
+      `SELECT DISTINCT se.id AS eval_id, 'eval:' || se.id AS target_id
+         FROM latest_session_eval se
+         JOIN automation_step disp
+           ON disp.module = 'session_eval'
+          AND disp.action = 'eval_judge_dispatched'
+          AND disp.status = 'failed'
+          AND disp.target_id = 'eval:' || se.id
+        WHERE se.task_kind = 'coding'
+          AND se.difficulty_tier IN ('L2', 'L3', 'L4')
+          AND NOT EXISTS (
+                SELECT 1 FROM session_eval_review r WHERE r.eval_id = se.id
+              )
+          AND EXISTS (
+                SELECT 1 FROM automation_step jf
+                 WHERE jf.module = 'session_eval'
+                   AND jf.action = 'judge_failed'
+                   AND jf.target_id = se.session_id
+                   AND (
+                     lower(COALESCE(jf.reason, '')) LIKE '%quota_exceeded%'
+                     OR lower(COALESCE(jf.reason, '')) LIKE '%aigw_group_daily_quota_exceeded%'
+                     OR lower(COALESCE(jf.reason, '')) LIKE '%http 402%'
+                     OR lower(COALESCE(jf.reason, '')) LIKE '%insufficient_quota%'
+                   )
+              )`,
+    )
+    .all();
+
+  if (rows.length === 0) return { eligibleEvalIds: [], releasedSteps: 0 };
+  const targetIds = rows.map((r) => r.target_id);
+  const evalIds = rows.map((r) => r.eval_id);
+
+  if (dryRun) {
+    return { eligibleEvalIds: evalIds, releasedSteps: 0 };
+  }
+
+  const ph = targetIds.map(() => '?').join(',');
+  let releasedSteps = 0;
+  withTx(db, () => {
+    const res = db
+      .prepare(
+        `DELETE FROM automation_step
+          WHERE module = 'session_eval'
+            AND action IN ('eval_judge_dispatched', 'eval_judge_attempt_failed')
+            AND status IN ('failed', 'warning')
+            AND target_id IN (${ph})`,
+      )
+      .run(...targetIds);
+    releasedSteps = Number(res.changes ?? 0);
+  });
+
+  return { eligibleEvalIds: evalIds, releasedSteps };
+}
+
 function healSessionProjectKeys(db: Db, dryRun: boolean): SelfHealIssueReport | null {
   const unbound = db
     .prepare<{ session_id: string; cwd: string }>(
@@ -764,6 +986,13 @@ export async function runSelfHealPatrol(
   if (dirtyRuleIssue) {
     issues.push(dirtyRuleIssue);
     autoFixedCount += dirtyRuleIssue.fixedCount ?? 0;
+  }
+
+  // 4d. Tier-1 Rule Code-Ref Citation Backfill (activates stale-code auto-retirement)
+  const codeRefIssue = backfillRuleCodeRefs(db, dryRun);
+  if (codeRefIssue) {
+    issues.push(codeRefIssue);
+    autoFixedCount += codeRefIssue.fixedCount ?? 0;
   }
 
   // 5. Tier-1 Stale Collect Status for Deleted Paths

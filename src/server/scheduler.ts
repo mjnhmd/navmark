@@ -183,31 +183,45 @@ export function startMaintenanceScheduler(
     }
   };
 
+  const runPollPhase = async (
+    phase: string,
+    fn: () => Promise<void> | void,
+  ): Promise<void> => {
+    if (stopped) return;
+    try {
+      await fn();
+    } catch (err) {
+      console.error(
+        `[navmark] poll phase '${phase}' failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+
   const pollPlugins = async (): Promise<void> => {
     if (stopped || polling) return;
     polling = true;
     try {
-      await pollPluginInboxSources(db);
-      if (!stopped) {
+      await runPollPhase('inbox_poll', async () => {
+        await pollPluginInboxSources(db);
+      });
+      await runPollPhase('inbox_triage', async () => {
         await triageInboxWithPlugins(db, {
           triggerSource: 'poll',
           limit: 25,
         });
-      }
-      if (!stopped) {
+      });
+      await runPollPhase('external_session_sync', async () => {
         await syncExternalRuntimeSessions(db);
-      }
+      });
 
-      if (!stopped) {
-        const evalCfg = readInstallation().config?.eval ?? defaultEvalConfig();
-        if (evalCfg.enabled) {
-          // Write verification verdicts back to the ledger BEFORE dispatching anything new, so a
-          // confirmed false positive cannot be re-escalated in the same tick.
-          try {
-            reconcileEscalationVerdicts(db, { shouldStop: () => stopped });
-          } catch {
-            // ignore verdict reconcile failure; next tick retries
-          }
+      const evalCfg = readInstallation().config?.eval ?? defaultEvalConfig();
+      if (!stopped && evalCfg.enabled) {
+        // Write verification verdicts back to the ledger BEFORE dispatching anything new, so a
+        // confirmed false positive cannot be re-escalated in the same tick.
+        await runPollPhase('eval_reconcile', () => {
+          reconcileEscalationVerdicts(db, { shouldStop: () => stopped });
+        });
+        await runPollPhase('eval_blind_judge', async () => {
           const surface = await getActivePluginSurface().catch(() => null);
           await drainPendingBlindEvaluations(db, {
             batchLimit: 3,
@@ -216,11 +230,13 @@ export function startMaintenanceScheduler(
             securityPolicy: surface?.securityPolicy,
             shouldStop: () => stopped,
           });
-          if (
-            !stopped &&
-            evalCfg.autoEscalateMustFix !== false &&
-            (evalCfg.autoEscalateDailyLimit ?? DEFAULT_EVAL_AUTO_ESCALATE_DAILY_LIMIT) > 0
-          ) {
+        });
+        if (
+          !stopped &&
+          evalCfg.autoEscalateMustFix !== false &&
+          (evalCfg.autoEscalateDailyLimit ?? DEFAULT_EVAL_AUTO_ESCALATE_DAILY_LIMIT) > 0
+        ) {
+          await runPollPhase('eval_escalations', async () => {
             ensureEvalAutoEscalateCutover(db);
             const todayPrefix = new Date().toISOString().slice(0, 10);
             const autoCountRow = db
@@ -255,7 +271,7 @@ export function startMaintenanceScheduler(
                 },
               });
             }
-          }
+          });
         }
       }
 
@@ -263,52 +279,50 @@ export function startMaintenanceScheduler(
 
       if (!stopped && Date.now() - lastBoardEvolveMs >= boardEvolveIntervalMs) {
         lastBoardEvolveMs = Date.now();
-        await evolveBoardWithPlugins(db, { triggerSource: 'poll' });
+        await runPollPhase('board_evolve', async () => {
+          await evolveBoardWithPlugins(db, { triggerSource: 'poll' });
+        });
       }
 
       if (!stopped && aiEnabled && Date.now() - lastTrackerCommentMs >= trackerCommentIntervalMs) {
         lastTrackerCommentMs = Date.now();
-        await syncTrackerCommentsBatchViaPlugins(db, {
-          trigger: 'poll',
-          limit: 15,
+        await runPollPhase('tracker_comments', async () => {
+          await syncTrackerCommentsBatchViaPlugins(db, {
+            trigger: 'poll',
+            limit: 15,
+          });
         });
       }
 
       if (!stopped && Date.now() - lastHourlyPatrolMs >= hourlyPatrolIntervalMs) {
         lastHourlyPatrolMs = Date.now();
-        try {
+        await runPollPhase('prune_run_contexts', () => {
           pruneExpiredRunContexts(db);
-        } catch {
-          // ignore filesystem cleanup failure
-        }
-        await runSelfHealWithPlugins(db, {
-          trigger: 'schedule',
-          allowEscalate: true,
         });
-        try {
+        await runPollPhase('self_heal', async () => {
+          await runSelfHealWithPlugins(db, {
+            trigger: 'schedule',
+            allowEscalate: true,
+          });
+        });
+        await runPollPhase('code_survival_patrol', () => {
           runCodeSurvivalPatrol(db);
-        } catch {
-          // ignore survival patrol error on minimal fixtures
-        }
+        });
       }
 
       if (!stopped && aiEnabled && Date.now() - lastExperienceMs >= experienceIntervalMs) {
         lastExperienceMs = Date.now();
-        await distillExperienceWithPlugins(db, {
-          triggerSource: 'poll',
-          limit: 15,
+        await runPollPhase('experience_distill', async () => {
+          await distillExperienceWithPlugins(db, {
+            triggerSource: 'poll',
+            limit: 15,
+          });
         });
       }
 
-      if (!stopped) {
-        try {
-          await drainAndDeliverOutboxWithPlugins(db);
-        } catch {
-          // ignore on minimal fixtures without outbox_message
-        }
-      }
-    } catch {
-      // plugin boundary isolates individual adapter errors
+      await runPollPhase('outbox_dispatch', async () => {
+        await drainAndDeliverOutboxWithPlugins(db);
+      });
     } finally {
       polling = false;
     }
