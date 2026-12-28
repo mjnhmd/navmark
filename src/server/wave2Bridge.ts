@@ -75,6 +75,7 @@ import {
 import { pickCheckout } from '../domain/itemContext.js';
 import { addProjectLink, getItem, getItemDetail } from '../domain/items.js';
 import { launch, type LaunchEffects } from '../domain/launch.js';
+import { PLUGIN_TIMEOUT_DEFAULTS } from '../plugins/boundary.js';
 import { resolvePluginImportTarget } from '../plugins/registry.js';
 import { redactText } from '../domain/projectKey.js';
 import { listCheckouts, requireProject } from '../domain/projects.js';
@@ -2082,7 +2083,7 @@ export async function drainAndDeliverOutboxWithPlugins(
                 {
                   pluginId,
                   hookName: `outboxSink.${adapter.id}.deliver`,
-                  timeoutMs: 15_000,
+                  timeoutMs: PLUGIN_TIMEOUT_DEFAULTS.outboxDeliver,
                   fallback: false,
                   targetKind: 'outbox_message',
                   targetId: message.id,

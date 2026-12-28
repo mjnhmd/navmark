@@ -537,7 +537,12 @@ export function dispatchPendingOutbox(
       `SELECT *
          FROM outbox_message
         WHERE status = 'pending'
-        ORDER BY CASE tier WHEN 'L2' THEN 0 WHEN 'L1' THEN 1 ELSE 2 END ASC,
+        ORDER BY CASE
+                   WHEN tier = 'L2' AND category = 'approval_request' THEN 0
+                   WHEN tier = 'L2' THEN 1
+                   WHEN tier = 'L1' THEN 2
+                   ELSE 3
+                 END ASC,
                  created_at ASC
         LIMIT ?`,
     )
@@ -550,7 +555,7 @@ export function dispatchPendingOutbox(
   let deferredByPacingCount = 0;
   const dispatchedMessages: OutboxMessageRecord[] = [];
 
-  for (const msg of pendingRows) {
+  const processRow = (msg: OutboxMessageRecord): void => {
     if (msg.tier === 'L0') {
       db.prepare(
         `UPDATE outbox_message
@@ -558,14 +563,14 @@ export function dispatchPendingOutbox(
           WHERE id = ?`,
       ).run(nowStr, msg.id);
       suppressedCount += 1;
-      continue;
+      return;
     }
 
     if (msg.tier === 'L2') {
       const isUrgentApproval = msg.category === 'approval_request';
       if (!isUrgentApproval && maxL2PerHour > 0 && l2SentThisHour >= maxL2PerHour) {
         deferredByPacingCount += 1;
-        continue;
+        return;
       }
 
       withTx(db, () => {
@@ -584,7 +589,7 @@ export function dispatchPendingOutbox(
         dispatchedAt: nowStr,
         updatedAt: nowStr,
       });
-      continue;
+      return;
     }
 
     withTx(db, () => {
@@ -602,6 +607,29 @@ export function dispatchPendingOutbox(
       dispatchedAt: nowStr,
       updatedAt: nowStr,
     });
+  };
+
+  for (const msg of pendingRows) {
+    processRow(msg);
+  }
+
+  // If rate-limited non-approval L2 rows filled the `LIMIT` window, drain pending L1/L0 rows
+  // separately so paced L2 backlog can never starve quiet L1 updates.
+  if (deferredByPacingCount > 0 && pendingRows.length >= limit) {
+    const nonL2Rows = db
+      .prepare<Record<string, unknown>>(
+        `SELECT *
+           FROM outbox_message
+          WHERE status = 'pending' AND tier != 'L2'
+          ORDER BY CASE tier WHEN 'L1' THEN 0 ELSE 1 END ASC,
+                   created_at ASC
+          LIMIT ?`,
+      )
+      .all(limit)
+      .map(mapOutboxRow);
+    for (const msg of nonL2Rows) {
+      processRow(msg);
+    }
   }
 
   return {

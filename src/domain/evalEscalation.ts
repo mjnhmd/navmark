@@ -423,7 +423,7 @@ export function reconcileEscalationVerdicts(
       .prepare<{ new_value: string | null }>(
         `SELECT new_value
            FROM item_revision
-          WHERE item_id = ? AND field = 'progress' AND new_value IS NOT NULL
+          WHERE item_id = ? AND field IN ('latestProgress', 'latest_progress', 'progress') AND new_value IS NOT NULL
           ORDER BY at DESC, id DESC
           LIMIT 20`,
       )
@@ -431,8 +431,14 @@ export function reconcileEscalationVerdicts(
       .map((r) => r.new_value ?? '');
 
     const FALSE_POSITIVE_NL_RE =
-      /(?:证实为|确认为|判定为|属于)[^。\n]{0,24}误报|不构成真实(?:代码)?(?:缺陷|Bug)|评委(?:漏看上下文|误判)[^。\n]{0,24}误报/i;
+      /(?<!不|非|并非|不是)(?:证实为|确认为|判定为|属于)[^。\n]{0,24}误报|不构成真实(?:代码)?(?:缺陷|Bug)|评委(?:漏看上下文|误判)[^。\n]{0,24}误报/i;
+    const NEGATED_FALSE_POSITIVE_RE =
+      /(?:不属于|并非|不是|不构成)[^。\n]{0,16}误报|(?:确为|确认为|证实为|属于)[^。\n]{0,16}真实(?:代码)?(?:缺陷|Bug)/i;
     const NO_CODE_CHANGE_RE = /未修改任何代码|无代码改动|零编辑|未改动(?:业务)?代码|touch(?:ed)?\s+0\s+files/i;
+    const isNlFalsePositive = (text: string): boolean =>
+      FALSE_POSITIVE_NL_RE.test(text) &&
+      !NEGATED_FALSE_POSITIVE_RE.test(text) &&
+      NO_CODE_CHANGE_RE.test(text);
 
     let isFalsePositive: boolean | null = null;
     let evidence = '';
@@ -450,9 +456,7 @@ export function reconcileEscalationVerdicts(
           : EVAL_VERDICT_CONFIRMED_FIXED_PREFIX.length,
       );
     } else {
-      const nlMatch = progressEntries.find(
-        (v) => FALSE_POSITIVE_NL_RE.test(v) && NO_CODE_CHANGE_RE.test(v),
-      );
+      const nlMatch = progressEntries.find(isNlFalsePositive);
       if (nlMatch) {
         isFalsePositive = true;
         evidence = nlMatch.trim();
@@ -462,7 +466,7 @@ export function reconcileEscalationVerdicts(
             'SELECT last_assistant_message FROM agent_session WHERE session_id = ?',
           )
           .get(row.session_id)?.last_assistant_message;
-        if (sessReply && FALSE_POSITIVE_NL_RE.test(sessReply) && NO_CODE_CHANGE_RE.test(sessReply)) {
+        if (sessReply && isNlFalsePositive(sessReply)) {
           isFalsePositive = true;
           evidence = sessReply.trim().slice(0, 400);
         }

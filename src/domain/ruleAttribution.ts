@@ -17,6 +17,7 @@
 import { withTx, type Db } from '../db/index.js';
 import { tokenizeSearchText } from '../indexer/chunks.js';
 import type { LlmTransport } from '../indexer/summarize.js';
+import { GENERIC_RULE_STOPWORDS, isNoiseCueGlob } from '../shared/ruleCueNoise.js';
 import { aiConfigOf, createAiTransport, TokenBudgetExceededError } from './aiProvider.js';
 import { recordAutomationStep } from './automationAudit.js';
 import { fileDigest, readableCheckouts } from './codeProbe.js';
@@ -26,7 +27,6 @@ import { redactText, stripPromptControlChars } from './projectKey.js';
 import {
   computeRuleUtility,
   extractNarrowTokensFromScope,
-  isNoiseCueGlob,
   listRules,
   retireRule,
   sanitizeCueGlobs,
@@ -88,15 +88,6 @@ export interface RuleCueMatchDetails {
 }
 
 const ASCII_TECH_TOKEN_RE = /^[a-z0-9_]+$/;
-
-const GENERIC_RULE_STOPWORDS = new Set([
-  'fix', 'bug', 'error', 'errors', 'issue', 'issues', 'update', 'check', 'test', 'tests',
-  'state', 'status', 'data', 'page', 'code', 'config', 'file', 'files', 'build', 'run',
-  'init', 'load', 'open', 'close', 'start', 'stop', 'call', 'make', 'need', 'must',
-  '修复', '问题', '异常', '错误', '失败', '优化', '处理', '支持', '页面', '状态', '数据',
-  '配置', '代码', '测试', '逻辑', '版本', '接口', '日志', '方法', '功能', '模块', '链路',
-  '排查', '确认', '修改', '新增', '删除', '避免', '禁止', '必须', '需要', '导致',
-]);
 
 export function evaluateRuleCueMatch(
   rule: Rule,

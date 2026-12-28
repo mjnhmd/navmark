@@ -1375,51 +1375,9 @@ CREATE TABLE IF NOT EXISTS metric_event (
 );
 CREATE INDEX IF NOT EXISTS metric_event_kind_time_idx
   ON metric_event(kind, created_at DESC, project_key);
-
--- ---------------------------------------------------------------- Lightweight Outbox & Past Messages (Schema v6)
-
-CREATE TABLE IF NOT EXISTS outbox_message (
-  id                TEXT PRIMARY KEY,
-  dedup_key         TEXT UNIQUE,
-  tier              TEXT NOT NULL CHECK (tier IN ('L0','L1','L2')),
-  category          TEXT NOT NULL CHECK (category IN ('approval_request','decision_fork','delivery_ready','daily_brief','progress_card','patrol_alert','internal')),
-  title             TEXT NOT NULL,
-  body              TEXT NOT NULL,
-  drilldown_ref     TEXT,
-  item_id           TEXT REFERENCES item(id) ON DELETE SET NULL,
-  session_id        TEXT REFERENCES agent_session(session_id) ON DELETE SET NULL,
-  project_key       TEXT,
-  topic_fingerprint TEXT NOT NULL DEFAULT '',
-  content_digest    TEXT NOT NULL DEFAULT '',
-  payload_json      TEXT NOT NULL DEFAULT '{}',
-  status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','dispatched','acked','suppressed','expired')),
-  suppressed_reason TEXT,
-  delivery_cursor   INTEGER NOT NULL DEFAULT 0,
-  acked_by          TEXT,
-  acked_device      TEXT,
-  acked_at          TEXT,
-  dispatched_at     TEXT,
-  created_at        TEXT NOT NULL,
-  updated_at        TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS outbox_message_status_idx ON outbox_message(status, tier, created_at DESC);
-CREATE INDEX IF NOT EXISTS outbox_message_cursor_idx ON outbox_message(delivery_cursor DESC);
-CREATE INDEX IF NOT EXISTS outbox_message_item_idx ON outbox_message(item_id) WHERE item_id IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS outbox_past_message (
-  id                INTEGER PRIMARY KEY,
-  topic_fingerprint TEXT NOT NULL,
-  content_digest    TEXT NOT NULL,
-  tier              TEXT NOT NULL CHECK (tier IN ('L0','L1','L2')),
-  summary           TEXT NOT NULL,
-  outbox_id         TEXT REFERENCES outbox_message(id) ON DELETE SET NULL,
-  sent_at           TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS outbox_past_topic_idx ON outbox_past_message(topic_fingerprint, sent_at DESC);
-CREATE INDEX IF NOT EXISTS outbox_past_sent_idx ON outbox_past_message(sent_at DESC);
 `;
 
-const DOC_FTS_V4_TABLES_SQL = `
+export const DOC_FTS_V4_TABLES_SQL = `
 DROP TABLE IF EXISTS doc_chunk_fts;
 CREATE VIRTUAL TABLE doc_chunk_fts USING fts5 (
   chunk_id UNINDEXED,

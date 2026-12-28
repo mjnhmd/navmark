@@ -1216,11 +1216,13 @@ export async function distillExperienceBatch(
     } catch (err) {
       if (err instanceof TokenBudgetExceededError || err instanceof UpstreamQuotaExceededError) {
         budgetExceeded = true;
+      } else {
+        failed += 1;
       }
     }
   }
 
-  if (!budgetExceeded && triggerSource === 'poll') {
+  if (!budgetExceeded && failed === 0 && triggerSource === 'poll') {
     writeMeta(db, 'experience_distill_last_digest', distillDigest);
   }
 

@@ -410,5 +410,83 @@ describe('P2 Minimal High-Value Upgrades: History Turn Window, Decisions/30% Flo
         db.close();
       }
     });
+
+    it(`prevents paced L2 backlog from starving approval_request or L1, and keeps pending L2 intact on L1-scoped ack (${driver})`, () => {
+      const db = openDb(join(tempDir, `outbox-starve-${driver.replace(':', '-')}.db`), { driver });
+      try {
+        // Exhaust hourly L2 cap of 3
+        for (let i = 0; i < 3; i += 1) {
+          enqueueOutboxMessage(db, {
+            dedupKey: `seed-l2-${i}`,
+            tier: 'L2',
+            category: 'patrol_alert',
+            title: `Seed alert ${i}`,
+            body: `Seed body ${i}`,
+          });
+        }
+        const seeded = dispatchPendingOutbox(db, { maxL2PerHour: 3, limit: 30 });
+        expect(seeded.dispatchedL2).toBe(3);
+
+        // Flood 30 non-approval L2 rows, then enqueue 1 exempt approval_request + 1 L1 update
+        for (let i = 0; i < 30; i += 1) {
+          enqueueOutboxMessage(db, {
+            dedupKey: `flood-l2-${i}`,
+            tier: 'L2',
+            category: 'patrol_alert',
+            title: `Flood alert ${i}`,
+            body: `Flood body ${i}`,
+          });
+        }
+        const approval = enqueueOutboxMessage(db, {
+          dedupKey: 'urgent-approval',
+          tier: 'L2',
+          category: 'approval_request',
+          title: 'Urgent sign-off',
+          body: 'Approve release cutover',
+        });
+        const l1 = enqueueOutboxMessage(db, {
+          dedupKey: 'quiet-l1',
+          tier: 'L1',
+          category: 'delivery_ready',
+          title: 'Background delivery ready',
+          body: 'Checks passed',
+        });
+
+        // L1-scoped cursor ack MUST NOT swallow pending L2 rows
+        const l1AckCheck = enqueueOutboxMessage(db, {
+          dedupKey: 'quiet-l1-read',
+          tier: 'L1',
+          category: 'progress_card',
+          title: 'Proposal pending',
+          body: 'Review board proposal',
+        });
+        const l1Ack = ackOutboxUpToCursor(db, l1AckCheck.message.deliveryCursor, {
+          tier: 'L1',
+          device: 'web',
+        });
+        expect(l1Ack.ackedCount).toBe(2); // both L1 rows acked
+
+        // Re-enqueue a fresh L1 to verify anti-starvation dispatch alongside approval_request
+        const freshL1 = enqueueOutboxMessage(db, {
+          dedupKey: 'fresh-l1',
+          tier: 'L1',
+          category: 'delivery_ready',
+          title: 'Fresh L1 update',
+          body: 'Should not be starved by 30 paced L2 rows',
+        });
+
+        const drained = dispatchPendingOutbox(db, { maxL2PerHour: 3, limit: 30 });
+        expect(drained.dispatchedL2).toBe(1);
+        expect(drained.dispatchedL1).toBe(1);
+        expect(drained.deferredByPacingCount).toBe(29);
+        expect((drained.dispatchedMessages ?? []).map((m) => m.id)).toEqual([
+          approval.message.id,
+          freshL1.message.id,
+        ]);
+        expect(l1.message.id).toBeTruthy();
+      } finally {
+        db.close();
+      }
+    });
   }
 });

@@ -136,11 +136,19 @@ export function OutboxDrawer({
     [busyId, onSummaryChange, summary],
   );
 
+  const visibleUnreadMaxCursor = messages.reduce(
+    (max, m) =>
+      (m.status === 'pending' || m.status === 'dispatched') && m.deliveryCursor > max
+        ? m.deliveryCursor
+        : max,
+    0,
+  );
+
   const handleAckAll = useCallback(async () => {
-    if (ackingAll || summary.latestCursor <= 0) return;
+    if (ackingAll || visibleUnreadMaxCursor <= 0) return;
     setAckingAll(true);
     try {
-      const res = await ackOutboxCursorApi(summary.latestCursor);
+      const res = await ackOutboxCursorApi(visibleUnreadMaxCursor, tab);
       await load(tab);
       if (res.ackedCount > 0) {
         onNotice?.(
@@ -152,7 +160,7 @@ export function OutboxDrawer({
     } finally {
       setAckingAll(false);
     }
-  }, [ackingAll, load, onNotice, pick, summary.latestCursor, tab]);
+  }, [ackingAll, load, onNotice, pick, tab, visibleUnreadMaxCursor]);
 
   const handleOpenTarget = useCallback(
     async (msg: OutboxMessageView, targetPath: string) => {
@@ -174,8 +182,6 @@ export function OutboxDrawer({
   );
 
   if (!open) return null;
-
-  const totalUnread = summary.unreadL2 + summary.unreadL1;
 
   return (
     <div
@@ -200,7 +206,7 @@ export function OutboxDrawer({
             <button
               type="button"
               className="btn btn-quiet outbox-ack-all"
-              disabled={ackingAll || totalUnread === 0}
+              disabled={ackingAll || visibleUnreadMaxCursor <= 0}
               onClick={() => void handleAckAll()}
             >
               {pick('Mark all read', '全部已读')}

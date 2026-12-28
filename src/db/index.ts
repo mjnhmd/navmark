@@ -8,6 +8,7 @@ import {
   type SqliteDriverKind,
 } from './driver.js';
 import {
+  DOC_FTS_V4_TABLES_SQL,
   HISTORY_MIGRATIONS,
   HISTORY_SCHEMA_SQL,
   HISTORY_SCHEMA_VERSION,
@@ -124,16 +125,12 @@ export function rebuildAllDocChunkFts(db: Db): number {
     )
     .all();
 
-  withTx(db, () => {
-    db.prepare('DELETE FROM doc_chunk_fts').run();
-    if (hasTrigram) {
-      db.prepare('DELETE FROM doc_chunk_fts_trigram').run();
-    }
+  const populate = (includeTrigram: boolean) => {
     const insPorter = db.prepare(
       `INSERT INTO doc_chunk_fts (rowid, chunk_id, path_tokens, heading_tokens, body_tokens)
        VALUES (?, ?, ?, ?, ?)`,
     );
-    const insTrigram = hasTrigram
+    const insTrigram = includeTrigram
       ? db.prepare(
           `INSERT INTO doc_chunk_fts_trigram (rowid, chunk_id, path, heading, body)
            VALUES (?, ?, ?, ?, ?)`,
@@ -153,7 +150,23 @@ export function rebuildAllDocChunkFts(db: Db): number {
       }
     }
     writeMeta(db, 'doc_fts_v4_backfilled', '1');
-  });
+  };
+
+  try {
+    withTx(db, () => {
+      db.prepare('DELETE FROM doc_chunk_fts').run();
+      if (hasTrigram) {
+        db.prepare('DELETE FROM doc_chunk_fts_trigram').run();
+      }
+      populate(hasTrigram);
+    });
+  } catch {
+    // Corrupted FTS5 shadow tables (e.g. checksum mismatch) can fail DELETE; recreate cleanly.
+    withTx(db, () => {
+      db.exec(DOC_FTS_V4_TABLES_SQL);
+      populate(true);
+    });
+  }
 
   return rows.length;
 }

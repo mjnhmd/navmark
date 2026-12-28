@@ -35,7 +35,6 @@ import type {
   NavMarkPlugin,
   NavMarkPluginFactory,
   NormalizedInboxBatch,
-  OutboxMessageRecord,
   OutboxSinkAdapter,
   PluginSecretProbeContext,
   PluginSecurityPolicy,
@@ -626,43 +625,6 @@ export class PluginRegistry {
         return entry.adapter.onEventDispatched!(ctx, payload);
       },
     });
-  }
-
-  /**
-   * Deliver a dispatched Outbox message to all registered plugin `OutboxSinkAdapter`s whose
-   * tier filter matches (default `['L2']`). Each sink runs under an isolated timeout boundary.
-   */
-  async deliverOutboxMessage(
-    db: Db,
-    message: OutboxMessageRecord,
-    options: { userHome?: string } = {},
-  ): Promise<number> {
-    let delivered = 0;
-    for (const { pluginId, adapter } of this.getOutboxSinks()) {
-      const tiers = adapter.tiers && adapter.tiers.length > 0 ? adapter.tiers : (['L2'] as const);
-      if (!tiers.includes(message.tier)) continue;
-      const ok = await withPluginBoundary<boolean>({
-        pluginId,
-        hookName: `outboxSink(${adapter.id}).deliver`,
-        timeoutMs: PLUGIN_TIMEOUT_DEFAULTS.outboxDeliver,
-        fallback: false,
-        db,
-        targetKind: 'outbox_message',
-        targetId: message.id,
-        recordWarningStep: true,
-        healthTracker: this.health,
-        fn: async (abortSignal) => {
-          const ctx = createPluginContext(db, pluginId, {
-            abortSignal,
-            userHome: options.userHome,
-          });
-          await adapter.deliver(ctx, message);
-          return true;
-        },
-      });
-      if (ok) delivered += 1;
-    }
-    return delivered;
   }
 
   /**

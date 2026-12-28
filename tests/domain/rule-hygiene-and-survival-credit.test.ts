@@ -136,6 +136,44 @@ describe('Rule Hygiene, Anti-Noise Matching & T+7d Survival Positive Attribution
     expect(match.score).toBeLessThan(INLINE_CUE_SCORE_THRESHOLD);
   });
 
+  it('enforces identical stopwords between hook fast-path and server rule attribution', () => {
+    const repoDir = join(tempDir, 'hook-stopword-repo');
+    mkdirSync(repoDir, { recursive: true });
+    const cachePath = fastProjectCachePath(repoDir);
+    mkdirSync(join(cachePath, '..'), { recursive: true });
+    writeFileSync(
+      cachePath,
+      JSON.stringify({
+        version: 1,
+        projectKey: 'github.com/acme/stopword-parity',
+        updatedAt: '2026-12-28T08:00:00.000Z',
+        inlineRules: [
+          {
+            id: 777,
+            title: '需要必须导致排查确认修改',
+            cue: '需要 必须 导致 排查 确认 修改 新增 删除 避免 禁止 init load open close start stop',
+            cueGlobs: ['index.ts'],
+            action: '避免错误导致问题',
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const prompt = '需要 必须 导致 排查 确认 修改 新增 删除 避免 禁止 init load open close start stop index.ts';
+    const hookOut = processHookEvent(
+      JSON.stringify({
+        hook_event_name: 'UserPromptSubmit',
+        session_id: 'sess-hook-stop-1',
+        cwd: repoDir,
+        prompt,
+      }),
+      { navmarkHome: process.env.NAVMARK_HOME },
+    );
+    expect(hookOut.event?.injectedRuleIds).toBeUndefined();
+    expect(hookOut.stdoutJson).toBeNull();
+  });
+
   it('extracts valid JSON from judge outputs containing <think> blocks, inline code braces, or fenced JSON', () => {
     const withThinkAndBraces = [
       '<think>Inspecting { foo: 1 } in diff... looks clean.</think>',

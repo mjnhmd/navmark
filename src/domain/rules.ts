@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 
 import { withTx, type Db } from '../db/index.js';
+import { isNoiseCueGlob, sanitizeCueGlobs } from '../shared/ruleCueNoise.js';
 import { NotFoundError, ValidationError } from './errors.js';
 import { nowIso } from './ids.js';
 import { redactText } from './projectKey.js';
@@ -350,88 +351,7 @@ export interface CreateRuleInput {
   actor?: Actor;
 }
 
-const NOISE_GLOB_EXACT_NAMES = new Set([
-  '.ds_store',
-  'thumbs.db',
-  'desktop.ini',
-  'package-lock.json',
-  'pnpm-lock.yaml',
-  'yarn.lock',
-  'podfile.lock',
-  'pubspec.lock',
-  'gradle.lockfile',
-  'cargo.lock',
-  'poetry.lock',
-  'composer.lock',
-  'gemfile.lock',
-]);
-
-const GENERIC_BARE_FILENAMES = new Set([
-  'index.ts',
-  'index.tsx',
-  'index.js',
-  'index.jsx',
-  'main.ts',
-  'main.js',
-  'main.dart',
-  'main.kt',
-  'app.tsx',
-  'app.ts',
-  'readme.md',
-  'changelog.md',
-  'package.json',
-  'tsconfig.json',
-  'build.gradle',
-  'build.gradle.kts',
-  'settings.gradle',
-  'settings.gradle.kts',
-  'pubspec.yaml',
-  'podfile',
-  'cmakelists.txt',
-]);
-
-const NOISE_GLOB_DIR_RE =
-  /(?:^|\/)(?:\.git|\.gradle|\.idea|\.vscode|\.dart_tool|node_modules|dist|build|target|out|\.next|__pycache__|pods|deriveddata)(?:\/|$)/i;
-
-const NOISE_GLOB_EXT_RE = /\.(?:lock|swp|swo|tmp|bak|orig|pyc|class|o|so|dylib|a|apk|ipa|zip|tar|gz|png|jpg|jpeg|gif|webp|ico|pdf|mp3|mp4|wav)$/i;
-
-/**
- * Returns true if a rule `cueGlob` token is OS/build/lockfile junk or an overly generic
- * bare filename that causes widespread false-positive rule triggers.
- */
-export function isNoiseCueGlob(raw: string): boolean {
-  const norm = raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\*+/g, '').trim();
-  if (norm.length < 3) return true;
-  const lower = norm.toLowerCase();
-  const base = lower.split('/').pop() ?? lower;
-  if (!base || base.startsWith('~$')) return true;
-  if (NOISE_GLOB_EXACT_NAMES.has(base)) return true;
-  if (NOISE_GLOB_DIR_RE.test(lower)) return true;
-  if (NOISE_GLOB_EXT_RE.test(base)) return true;
-  // Reject generic bare filenames unless anchored with a parent directory segment
-  if (!lower.includes('/') && GENERIC_BARE_FILENAMES.has(base)) return true;
-  return false;
-}
-
-export function sanitizeCueGlobs(
-  rawGlobs: readonly string[] | null | undefined,
-  max = 16,
-): string[] {
-  if (!rawGlobs || rawGlobs.length === 0) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of rawGlobs) {
-    if (typeof raw !== 'string') continue;
-    const trimmed = raw.trim();
-    if (!trimmed || isNoiseCueGlob(trimmed)) continue;
-    const key = trimmed.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(trimmed);
-    if (out.length >= max) break;
-  }
-  return out;
-}
+export { isNoiseCueGlob, sanitizeCueGlobs };
 
 const SCOPE_NOISE_TOKENS = new Set([
   'android',

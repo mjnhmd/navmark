@@ -186,14 +186,16 @@ export function startMaintenanceScheduler(
   const runPollPhase = async (
     phase: string,
     fn: () => Promise<void> | void,
-  ): Promise<void> => {
-    if (stopped) return;
+  ): Promise<boolean> => {
+    if (stopped) return false;
     try {
       await fn();
+      return true;
     } catch (err) {
       console.error(
         `[navmark] poll phase '${phase}' failed: ${err instanceof Error ? err.message : String(err)}`,
       );
+      return false;
     }
   };
 
@@ -218,7 +220,7 @@ export function startMaintenanceScheduler(
       if (!stopped && evalCfg.enabled) {
         // Write verification verdicts back to the ledger BEFORE dispatching anything new, so a
         // confirmed false positive cannot be re-escalated in the same tick.
-        await runPollPhase('eval_reconcile', () => {
+        const reconcileOk = await runPollPhase('eval_reconcile', () => {
           reconcileEscalationVerdicts(db, { shouldStop: () => stopped });
         });
         await runPollPhase('eval_blind_judge', async () => {
@@ -232,6 +234,7 @@ export function startMaintenanceScheduler(
           });
         });
         if (
+          reconcileOk &&
           !stopped &&
           evalCfg.autoEscalateMustFix !== false &&
           (evalCfg.autoEscalateDailyLimit ?? DEFAULT_EVAL_AUTO_ESCALATE_DAILY_LIMIT) > 0
