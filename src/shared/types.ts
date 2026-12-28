@@ -478,8 +478,16 @@ export interface ProjectRuleBrief {
   id: number;
   title: string;
   dimension: RuleDimension;
+  propagation?: RulePropagation;
+  cue?: string;
+  cueGlobs?: string[];
+  mechanism?: string;
   action: string;
+  sourceBugs?: string[];
+  injectedCount?: number;
   helpedCount: number;
+  hurtCount?: number;
+  updatedAt?: string;
 }
 
 export interface ExternalOriginImage {

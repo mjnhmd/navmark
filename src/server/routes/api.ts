@@ -164,6 +164,7 @@ import {
   retireCandidateRules,
   retireRule,
   ruleCandidates,
+  updateRulePropagation,
 } from '../../domain/rules.js';
 import { ingestScanSnapshot } from '../../domain/scanIngestion.js';
 import { searchAll } from '../../domain/search.js';
@@ -2064,6 +2065,17 @@ export function createApiRoutes(db: Db): Hono {
       parseIntegerParam(c.req.param('id'), 'Rule ID'),
       (c.req.header('X-NavMark-Actor') ?? 'human') as Actor,
     );
+    return c.json({ rule });
+  });
+
+  api.patch('/rules/:id/propagation', async (c) => {
+    const ruleId = parseIntegerParam(c.req.param('id'), 'Rule ID');
+    const body = await readJson(c);
+    const propagation = requiredString(body, 'propagation').trim();
+    if (propagation !== 'local' && propagation !== 'cross_repo') {
+      throw new ValidationError("propagation must be 'local' or 'cross_repo'");
+    }
+    const rule = updateRulePropagation(db, ruleId, propagation);
     return c.json({ rule });
   });
 

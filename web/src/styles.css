@@ -5695,6 +5695,15 @@ html, body { font-size: var(--font-body); }
   border-color: var(--accent);
   background: var(--accent-soft);
 }
+.evo-prop-filter-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.evo-prop-filter-label {
+  font-size: 13px;
+}
 .evo-budget-note {
   margin: 0;
   font-size: 13.5px;

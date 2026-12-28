@@ -646,7 +646,18 @@ export function ProjectPage({
           activeRules={activeRules}
           activeRuleCount={activeRuleCount}
           modeRequest={kbModeRequest}
-          onNavigateRules={() => onNavigate('/evolution?tab=rules')}
+          onRulePropagationUpdated={(ruleId, propagation) =>
+            setProject((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    activeRules: prev.activeRules?.map((r) =>
+                      r.id === ruleId ? { ...r, propagation } : r,
+                    ),
+                  }
+                : prev,
+            )
+          }
           onNotice={onNotice}
         />
       ) : null}

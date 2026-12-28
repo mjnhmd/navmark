@@ -110,6 +110,7 @@ import type {
   RuleDimension,
   RuleEvaluation,
   RuleMountTier,
+  RulePropagation,
   RunmarkStalenessExplanation,
   RuntimeQuotaSummary,
   SchemaKeyFact,
@@ -1045,6 +1046,7 @@ export type {
   RuleDimension,
   RuleEvaluation,
   RuleMountTier,
+  RulePropagation,
   RunmarkStalenessExplanation,
   RuntimeQuotaSummary,
   SchemaKeyFact,
@@ -2783,6 +2785,16 @@ export function distillExperienceApi(
 
 export function confirmRuleApi(id: number): Promise<{ rule: Rule }> {
   return request(`/api/rules/${id}/confirm`, { method: 'POST', body: {} });
+}
+
+export function updateRulePropagationApi(
+  id: number,
+  propagation: RulePropagation,
+): Promise<{ rule: Rule }> {
+  return request(`/api/rules/${id}/propagation`, {
+    method: 'PATCH',
+    body: { propagation },
+  });
 }
 
 export function retireRuleApi(

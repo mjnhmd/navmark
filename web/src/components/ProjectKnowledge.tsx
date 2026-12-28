@@ -7,16 +7,19 @@ import {
   readKnowledge,
   searchKnowledge,
   sendTopicFeedback,
+  updateRulePropagationApi,
   type KnowledgeCategory,
   type KnowledgeChunk,
   type KnowledgeSearchResult,
   type KnowledgeSourceSummary,
   type ProjectRuleBrief,
+  type RulePropagation,
   type TopicEvidence,
   type TopicSearchHit,
   type TopicView,
 } from '../api';
 import { writeBrowserClipboard } from '../clipboard';
+import { formatTime } from '../format';
 import { useI18n } from '../i18n';
 
 export type KnowledgeViewMode = 'docs' | 'topics' | 'rules' | 'noise';
@@ -26,8 +29,9 @@ export interface ProjectKnowledgeProps {
   focusSourceId?: number | null;
   activeRules?: ProjectRuleBrief[];
   activeRuleCount?: number;
+  initialMode?: KnowledgeViewMode;
   modeRequest?: { mode: KnowledgeViewMode; seq: number } | null;
-  onNavigateRules?: () => void;
+  onRulePropagationUpdated?: (ruleId: number, propagation: RulePropagation) => void;
   onNotice?: (message: string) => void;
 }
 
@@ -118,13 +122,17 @@ export function ProjectKnowledge({
   focusSourceId = null,
   activeRules = [],
   activeRuleCount,
+  initialMode = 'docs',
   modeRequest = null,
-  onNavigateRules,
+  onRulePropagationUpdated,
   onNotice,
 }: ProjectKnowledgeProps) {
   const { t, pick } = useI18n();
-  const [mode, setMode] = useState<KnowledgeViewMode>('docs');
+  const [mode, setMode] = useState<KnowledgeViewMode>(initialMode);
   const [docCategory, setDocCategory] = useState<'all' | KnowledgeCategory>('all');
+  const [rulePropagationFilter, setRulePropagationFilter] = useState<'all' | RulePropagation>('all');
+  const [rulePropOverrides, setRulePropOverrides] = useState<Record<number, RulePropagation>>({});
+  const [savingRuleId, setSavingRuleId] = useState<number | null>(null);
   const [query, setQuery] = useState('');
   const [docs, setDocs] = useState<KnowledgeSourceSummary[] | null>(null);
   const [docsError, setDocsError] = useState<string | null>(null);
@@ -138,7 +146,11 @@ export function ProjectKnowledge({
   const [searchError, setSearchError] = useState<string | null>(null);
 
   // Right-pane selection & reader states
-  const [selection, setSelection] = useState<Selection | null>(null);
+  const [selection, setSelection] = useState<Selection | null>(() =>
+    initialMode === 'rules' && activeRules.length > 0
+      ? { kind: 'rule', ruleId: activeRules[0]!.id }
+      : null,
+  );
   const [docContent, setDocContent] = useState<DocContentState | null>(null);
   const [topicDetail, setTopicDetail] = useState<(TopicView & { evidence: TopicEvidence[] }) | null>(
     null,
@@ -158,6 +170,11 @@ export function ProjectKnowledge({
     agent: pick('Agent Config', 'Agent 配置'),
     vendor: pick('Vendor Docs', '依赖文档'),
   };
+
+  useEffect(() => {
+    setRulePropOverrides({});
+    setRulePropagationFilter('all');
+  }, [projectKey]);
 
   useEffect(() => {
     if (!modeRequest) return;
@@ -436,12 +453,71 @@ export function ProjectKnowledge({
     );
   }, [topics, needle]);
 
+  const resolvedRules = useMemo(
+    () =>
+      activeRules.map((r) => ({
+        ...r,
+        propagation: rulePropOverrides[r.id] ?? r.propagation ?? ('local' as RulePropagation),
+      })),
+    [activeRules, rulePropOverrides],
+  );
+
+  const rulePropCounts = useMemo(() => {
+    let crossRepo = 0;
+    let local = 0;
+    for (const r of resolvedRules) {
+      if (r.propagation === 'cross_repo') crossRepo += 1;
+      else local += 1;
+    }
+    return { crossRepo, local };
+  }, [resolvedRules]);
+
   const visibleRules = useMemo(() => {
-    if (!needle) return activeRules;
-    return activeRules.filter((r) =>
-      `RULE-${r.id} ${r.title} ${r.action} ${r.dimension}`.toLowerCase().includes(needle),
-    );
-  }, [activeRules, needle]);
+    const base =
+      rulePropagationFilter === 'all'
+        ? resolvedRules
+        : resolvedRules.filter((r) => r.propagation === rulePropagationFilter);
+    if (!needle) return base;
+    return base.filter((r) => {
+      const propTerms =
+        r.propagation === 'cross_repo'
+          ? `cross_repo cross-repo ${pick('cross-repo', '跨项目')}`
+          : `local ${pick('local', '仅本仓')}`;
+      return `RULE-${r.id} ${r.title} ${r.cue ?? ''} ${(r.cueGlobs ?? []).join(' ')} ${r.mechanism ?? ''} ${r.action} ${r.dimension} ${propTerms}`
+        .toLowerCase()
+        .includes(needle);
+    });
+  }, [resolvedRules, rulePropagationFilter, needle, pick]);
+
+  const handleToggleRulePropagation = useCallback(
+    async (ruleId: number, current: RulePropagation) => {
+      if (savingRuleId !== null) return;
+      const next: RulePropagation = current === 'cross_repo' ? 'local' : 'cross_repo';
+      setSavingRuleId(ruleId);
+      try {
+        const res = await updateRulePropagationApi(ruleId, next);
+        const applied: RulePropagation = res.rule.propagation ?? next;
+        setRulePropOverrides((prev) => ({ ...prev, [ruleId]: applied }));
+        onRulePropagationUpdated?.(ruleId, applied);
+        onNotice?.(
+          applied === 'cross_repo'
+            ? pick(
+                `RULE-${ruleId} is now cross-repo and can propagate to related repos`,
+                `RULE-${ruleId} 已设为跨项目，可在关联仓库触发跨仓路由时下发`,
+              )
+            : pick(
+                `RULE-${ruleId} is now restricted to local repo only`,
+                `RULE-${ruleId} 已改为仅本仓生效`,
+              ),
+        );
+      } catch (err) {
+        onNotice?.(describeError(err).text);
+      } finally {
+        setSavingRuleId(null);
+      }
+    },
+    [savingRuleId, onRulePropagationUpdated, onNotice, pick],
+  );
 
   // Auto-select first item when entering a tab/mode with nothing selected
   useEffect(() => {
@@ -700,36 +776,96 @@ export function ProjectKnowledge({
     }
 
     if (selection.kind === 'rule') {
-      const rule = activeRules.find((r) => r.id === selection.ruleId) ?? null;
+      const rule = resolvedRules.find((r) => r.id === selection.ruleId) ?? null;
       if (!rule) return null;
+      const isCrossRepo = rule.propagation === 'cross_repo';
+      const hasTelemetry =
+        (rule.injectedCount ?? 0) > 0 || rule.helpedCount > 0 || (rule.hurtCount ?? 0) > 0;
       return (
         <div className="proj-kb-reader-inner">
           <header className="proj-kb-reader-head">
-            <div className="proj-kb-reader-badges">
-              <span className="hub-mini-pill hub-pill-warn mono">RULE-{rule.id}</span>
-              <span className="hub-mini-pill">{rule.dimension.toUpperCase()}</span>
-              {rule.helpedCount > 0 ? (
-                <span className="muted mono">
-                  {pick(`Helped ${rule.helpedCount}x`, `命中生效 ${rule.helpedCount} 次`)}
+            <div className="proj-kb-reader-head-row">
+              <div className="proj-kb-reader-badges">
+                <span className="hub-mini-pill hub-pill-warn mono">RULE-{rule.id}</span>
+                <span className="hub-mini-pill">{rule.dimension.toUpperCase()}</span>
+                <span
+                  className={`rule-prop-pill ${isCrossRepo ? 'is-cross' : 'is-local'}`}
+                  title={
+                    isCrossRepo
+                      ? pick(
+                          'Can propagate to related repos when cross-repo context routing activates',
+                          '跨项目规则：关联仓库命中跨仓意图路由时自动下发',
+                        )
+                      : pick(
+                          'Local only: injected strictly inside this repository',
+                          '仅本仓规则：只在当前项目内生效，不会跨仓传播',
+                        )
+                  }
+                >
+                  {isCrossRepo ? pick('Cross-repo', '跨项目') : pick('Local', '仅本仓')}
                 </span>
-              ) : null}
+                {hasTelemetry ? (
+                  <span className="muted mono">
+                    {pick(
+                      `Injected ${rule.injectedCount ?? 0} · Helped ${rule.helpedCount} · Hurt ${rule.hurtCount ?? 0}`,
+                      `触发 ${rule.injectedCount ?? 0} · 护航 ${rule.helpedCount} · 误导 ${rule.hurtCount ?? 0}`,
+                    )}
+                  </span>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                className="hub-chip-btn proj-kb-prop-toggle"
+                disabled={savingRuleId === rule.id}
+                onClick={() => void handleToggleRulePropagation(rule.id, rule.propagation)}
+              >
+                {savingRuleId === rule.id
+                  ? pick('Saving...', '保存中…')
+                  : isCrossRepo
+                    ? pick('Restrict to local', '改为仅本仓')
+                    : pick('Enable cross-repo', '设为跨项目')}
+              </button>
             </div>
             <h2>{rule.title}</h2>
           </header>
+
+          {rule.cue || (rule.cueGlobs?.length ?? 0) > 0 ? (
+            <div className="proj-kb-rule-meta">
+              <div className="proj-kb-rule-label">{pick('Trigger Cue', '触发情境')}</div>
+              <div className="proj-kb-rule-cue mono">
+                {rule.cue ? <span>{rule.cue}</span> : null}
+                {(rule.cueGlobs?.length ?? 0) > 0 ? (
+                  <span className="muted">
+                    {rule.cue ? ' · ' : ''}
+                    {pick('Paths: ', '路径：')}
+                    {rule.cueGlobs!.join(', ')}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+
+          {rule.mechanism ? (
+            <div className="proj-kb-rule-meta">
+              <div className="proj-kb-rule-label">{pick('Failure Mechanism', '失效机理')}</div>
+              <p className="proj-kb-rule-mech">{rule.mechanism}</p>
+            </div>
+          ) : null}
 
           <div className="proj-kb-rule-label">
             {pick('Actionable Rule Guideline', '执行准则')}
           </div>
           <div className="proj-kb-rule-action">{rule.action}</div>
 
-          {onNavigateRules ? (
-            <div className="proj-kb-reader-foot">
-              <button type="button" className="btn btn-quiet" onClick={onNavigateRules}>
-                {pick(
-                  `Open full rule library (${ruleTotal}) ↗`,
-                  `在自演进页查看全部 ${ruleTotal} 条规则 ↗`,
-                )}
-              </button>
+          {(rule.sourceBugs?.length ?? 0) > 0 || rule.updatedAt ? (
+            <div className="proj-kb-reader-foot proj-kb-rule-foot mono muted">
+              {(rule.sourceBugs?.length ?? 0) > 0 ? (
+                <span>
+                  {pick('Evidence: ', '来源实证：')}
+                  {rule.sourceBugs!.join(' · ')}
+                </span>
+              ) : null}
+              {rule.updatedAt ? <span>{formatTime(rule.updatedAt)}</span> : null}
             </div>
           ) : null}
         </div>
@@ -976,15 +1112,18 @@ export function ProjectKnowledge({
     if (visibleRules.length === 0) {
       return (
         <p className="muted proj-kb-pad">
-          {pick('No active experience rules for this project yet.', '该项目暂无生效中的经验规则。')}
+          {resolvedRules.length === 0
+            ? pick('No active experience rules for this project yet.', '该项目暂无生效中的经验规则。')
+            : pick('No rules match the current filter.', '当前筛选条件下无匹配规则。')}
         </p>
       );
     }
     return (
       <div className="proj-kb-list-wrap">
         <ul className="proj-kb-list">
-          {visibleRules.map((rule) => {
+          {visibleRules.slice(0, indexLimit).map((rule) => {
             const active = selection?.kind === 'rule' && selection.ruleId === rule.id;
+            const isCrossRepo = rule.propagation === 'cross_repo';
             return (
               <li key={rule.id}>
                 <button
@@ -993,7 +1132,14 @@ export function ProjectKnowledge({
                   onClick={() => setSelection({ kind: 'rule', ruleId: rule.id })}
                 >
                   <span className="proj-kb-row-top">
-                    <code className="mono proj-kb-rule-id">RULE-{rule.id}</code>
+                    <span className="proj-kb-rule-row-left">
+                      <code className="mono proj-kb-rule-id">RULE-{rule.id}</code>
+                      <span
+                        className={`rule-prop-pill is-compact ${isCrossRepo ? 'is-cross' : 'is-local'}`}
+                      >
+                        {isCrossRepo ? pick('Cross-repo', '跨项目') : pick('Local', '仅本仓')}
+                      </span>
+                    </span>
                     <span className="mono proj-kb-row-count">{rule.dimension.toUpperCase()}</span>
                   </span>
                   <span className="proj-kb-row-title">{rule.title}</span>
@@ -1002,12 +1148,16 @@ export function ProjectKnowledge({
             );
           })}
         </ul>
-        {ruleTotal > activeRules.length && onNavigateRules ? (
+        {visibleRules.length > indexLimit ? (
           <div className="proj-kb-more">
-            <button type="button" className="hub-chip-btn" onClick={onNavigateRules}>
+            <button
+              type="button"
+              className="hub-chip-btn"
+              onClick={() => setIndexLimit((n) => n + INDEX_PAGE_SIZE)}
+            >
               {pick(
-                `Showing top ${activeRules.length} of ${ruleTotal} · View all ↗`,
-                `已展示前 ${activeRules.length} / 共 ${ruleTotal} 条 · 查看全部 ↗`,
+                `Load more rules (${Math.min(indexLimit, visibleRules.length)} / ${visibleRules.length})`,
+                `加载更多规则（已显示 ${Math.min(indexLimit, visibleRules.length)} / ${visibleRules.length}）`,
               )}
             </button>
           </div>
@@ -1133,6 +1283,44 @@ export function ProjectKnowledge({
                   </button>
                 );
               })}
+            </div>
+          ) : null}
+          {mode === 'rules' && resolvedRules.length > 0 ? (
+            <div
+              className="proj-kb-cats"
+              role="group"
+              aria-label={pick('Filter rule propagation scope', '按规则传播范围筛选')}
+            >
+              <button
+                type="button"
+                className={`project-filter-pill${rulePropagationFilter === 'all' ? ' is-active' : ''}`}
+                onClick={() => {
+                  setRulePropagationFilter('all');
+                  setIndexLimit(INDEX_PAGE_SIZE);
+                }}
+              >
+                {pick('All', '全部')} <span className="mono">{resolvedRules.length}</span>
+              </button>
+              <button
+                type="button"
+                className={`project-filter-pill${rulePropagationFilter === 'cross_repo' ? ' is-active' : ''}`}
+                onClick={() => {
+                  setRulePropagationFilter('cross_repo');
+                  setIndexLimit(INDEX_PAGE_SIZE);
+                }}
+              >
+                {pick('Cross-repo', '跨项目')} <span className="mono">{rulePropCounts.crossRepo}</span>
+              </button>
+              <button
+                type="button"
+                className={`project-filter-pill${rulePropagationFilter === 'local' ? ' is-active' : ''}`}
+                onClick={() => {
+                  setRulePropagationFilter('local');
+                  setIndexLimit(INDEX_PAGE_SIZE);
+                }}
+              >
+                {pick('Local', '仅本仓')} <span className="mono">{rulePropCounts.local}</span>
+              </button>
             </div>
           ) : null}
           {renderIndexList()}

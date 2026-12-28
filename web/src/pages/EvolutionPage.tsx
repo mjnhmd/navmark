@@ -30,6 +30,7 @@ import {
   syncAgentSessionsApi,
   undoAutomationStepApi,
   updateAutomationBudget,
+  updateRulePropagationApi,
   updateTuningNoteApi,
   updateWorktreePolicyApi,
   type AgentSessionRecord,
@@ -44,6 +45,7 @@ import {
   type ManagedWorktreeRecord,
   type NegativeSample,
   type Rule,
+  type RulePropagation,
   type SelfHealReport,
   type SessionStatusOverview,
   type TuningNote,
@@ -154,6 +156,7 @@ export function EvolutionPage({
   const [quickTag, setQuickTag] = useState<QuickTagFeedback | null>(null);
 
   const [selectedProject, setSelectedProject] = useState<string>('all');
+  const [propagationFilter, setPropagationFilter] = useState<'all' | RulePropagation>('all');
   const [distilling, setDistilling] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
@@ -355,6 +358,44 @@ export function EvolutionPage({
     }
   };
 
+  const handleToggleRulePropagation = async (rule: Rule) => {
+    const current: RulePropagation = rule.propagation === 'cross_repo' ? 'cross_repo' : 'local';
+    const next: RulePropagation = current === 'cross_repo' ? 'local' : 'cross_repo';
+    setBusyKey(`rule:prop:${rule.id}`);
+    try {
+      const res = await updateRulePropagationApi(rule.id, next);
+      const updatedProp: RulePropagation = res.rule.propagation ?? next;
+      setExperience((prev) =>
+        prev
+          ? {
+              ...prev,
+              rules: prev.rules.map((r) =>
+                r.id === rule.id ? { ...r, propagation: updatedProp, updatedAt: res.rule.updatedAt } : r,
+              ),
+              candidates: prev.candidates.map((r) =>
+                r.id === rule.id ? { ...r, propagation: updatedProp, updatedAt: res.rule.updatedAt } : r,
+              ),
+            }
+          : prev,
+      );
+      onNotice?.(
+        updatedProp === 'cross_repo'
+          ? pick(
+              `RULE-${rule.id} is now cross-repo and can propagate to related repos`,
+              `RULE-${rule.id} 已设为跨项目，可在关联仓库触发跨仓路由时下发`,
+            )
+          : pick(
+              `RULE-${rule.id} is now restricted to local repo only`,
+              `RULE-${rule.id} 已改为仅本仓生效`,
+            ),
+      );
+    } catch (err) {
+      onNotice?.(describeError(err).text);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleRetireAllCandidates = async () => {
     setBusyKey('batch:candidates');
     try {
@@ -516,13 +557,24 @@ export function EvolutionPage({
     );
   }
 
-  const activeRules = (experience?.rules ?? []).filter(
+  const projectActiveRules = (experience?.rules ?? []).filter(
     (r) =>
       r.status === 'active' &&
       matchesProject(r.projectKeys ?? (r.projectKey ? [r.projectKey] : []), selectedProject),
   );
-  const candidateRules = (experience?.candidates ?? []).filter((r) =>
-    matchesProject(r.projectKeys ?? (r.projectKey ? [r.projectKey] : []), selectedProject),
+  const crossRepoActiveCount = projectActiveRules.filter(
+    (r) => r.propagation === 'cross_repo',
+  ).length;
+  const localActiveCount = projectActiveRules.length - crossRepoActiveCount;
+  const matchesPropagation = (rule: Rule): boolean => {
+    if (propagationFilter === 'all') return true;
+    return (rule.propagation ?? 'local') === propagationFilter;
+  };
+  const activeRules = projectActiveRules.filter(matchesPropagation);
+  const candidateRules = (experience?.candidates ?? []).filter(
+    (r) =>
+      matchesProject(r.projectKeys ?? (r.projectKey ? [r.projectKey] : []), selectedProject) &&
+      matchesPropagation(r),
   );
   const retiredRules = (experience?.rules ?? []).filter(
     (r) =>
@@ -844,6 +896,31 @@ export function EvolutionPage({
             </button>
           </div>
 
+          <div className="evo-prop-filter-bar" role="group" aria-label={pick('Filter by propagation scope', '按传播范围筛选')}>
+            <span className="muted evo-prop-filter-label">{pick('Scope:', '传播范围：')}</span>
+            <button
+              type="button"
+              className={`experience-pill${propagationFilter === 'all' ? ' is-active' : ''}`}
+              onClick={() => setPropagationFilter('all')}
+            >
+              {pick('All', '全部')} <span className="mono muted">{projectActiveRules.length}</span>
+            </button>
+            <button
+              type="button"
+              className={`experience-pill${propagationFilter === 'cross_repo' ? ' is-active' : ''}`}
+              onClick={() => setPropagationFilter('cross_repo')}
+            >
+              {pick('Cross-repo', '跨项目')} <span className="mono muted">{crossRepoActiveCount}</span>
+            </button>
+            <button
+              type="button"
+              className={`experience-pill${propagationFilter === 'local' ? ' is-active' : ''}`}
+              onClick={() => setPropagationFilter('local')}
+            >
+              {pick('Local', '仅本仓')} <span className="mono muted">{localActiveCount}</span>
+            </button>
+          </div>
+
           <p className="muted evo-budget-note">
             {pick(
               `Two-tier narrow-cue mounting: only high-relevance rules (cueScore ≥ 2) are inlined (max 3 rules / ${scorecard?.rules.inlineBudgetMaxChars ?? 450} chars; 0 hits = 0 inline tokens). Remaining rules live in rules/INDEX.md for on-demand reads.`,
@@ -864,6 +941,7 @@ export function EvolutionPage({
             <ul className="evo-rule-cards" aria-label={t('evolution.rules')}>
               {activeRules.map((rule) => {
                 const pks = rule.projectKeys ?? (rule.projectKey ? [rule.projectKey] : []);
+                const isCrossRepo = rule.propagation === 'cross_repo';
                 return (
                   <li key={rule.id} className="evo-rule-card">
                     <div className="evo-rule-head">
@@ -871,6 +949,22 @@ export function EvolutionPage({
                         <code className="mono chip-key">RULE-{rule.id}</code>
                         <span className="wb-dim-pill">
                           {(rule.dimension ?? 'dom').toUpperCase()}
+                        </span>
+                        <span
+                          className={`rule-prop-pill ${isCrossRepo ? 'is-cross' : 'is-local'}`}
+                          title={
+                            isCrossRepo
+                              ? pick(
+                                  'Can propagate to related repos when cross-repo context routing activates',
+                                  '跨项目规则：关联仓库命中跨仓意图路由时自动下发',
+                                )
+                              : pick(
+                                  'Local only: injected strictly inside this repository',
+                                  '仅本仓规则：只在当前项目内生效，不会跨仓传播',
+                                )
+                          }
+                        >
+                          {isCrossRepo ? pick('Cross-repo', '跨项目') : pick('Local', '仅本仓')}
                         </span>
                         {pks.map((pk) => (
                           <span key={pk} className="wb-repo-pill" title={pk}>
@@ -884,14 +978,28 @@ export function EvolutionPage({
                           )}
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        className="btn btn-quiet"
-                        disabled={busyKey === `rule:${rule.id}`}
-                        onClick={() => void handleRetireRule(rule)}
-                      >
-                        {pick('Retire', '停用')}
-                      </button>
+                      <div className="evo-inline-btns">
+                        <button
+                          type="button"
+                          className="btn btn-quiet"
+                          disabled={busyKey === `rule:prop:${rule.id}` || busyKey === `rule:${rule.id}`}
+                          onClick={() => void handleToggleRulePropagation(rule)}
+                        >
+                          {busyKey === `rule:prop:${rule.id}`
+                            ? pick('Saving...', '保存中…')
+                            : isCrossRepo
+                              ? pick('Restrict to local', '改为仅本仓')
+                              : pick('Enable cross-repo', '设为跨项目')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-quiet"
+                          disabled={busyKey === `rule:${rule.id}` || busyKey === `rule:prop:${rule.id}`}
+                          onClick={() => void handleRetireRule(rule)}
+                        >
+                          {pick('Retire', '停用')}
+                        </button>
+                      </div>
                     </div>
                     <h3 className="evo-rule-title">{rule.title}</h3>
                     {rule.cue || (rule.cueGlobs?.length ?? 0) > 0 ? (
@@ -959,36 +1067,56 @@ export function EvolutionPage({
                 </button>
               </div>
               <ul className="evo-rule-cards">
-                {candidateRules.map((rule) => (
-                  <li key={rule.id} className="evo-rule-card">
-                    <div className="evo-rule-head">
-                      <div className="evo-rule-badges">
-                        <code className="mono chip-key">RULE-{rule.id}</code>
-                        <span className="badge">{ruleStatusLabel(rule.status)}</span>
+                {candidateRules.map((rule) => {
+                  const isCrossRepo = rule.propagation === 'cross_repo';
+                  return (
+                    <li key={rule.id} className="evo-rule-card">
+                      <div className="evo-rule-head">
+                        <div className="evo-rule-badges">
+                          <code className="mono chip-key">RULE-{rule.id}</code>
+                          <span className="badge">{ruleStatusLabel(rule.status)}</span>
+                          <span
+                            className={`rule-prop-pill ${isCrossRepo ? 'is-cross' : 'is-local'}`}
+                          >
+                            {isCrossRepo ? pick('Cross-repo', '跨项目') : pick('Local', '仅本仓')}
+                          </span>
+                        </div>
+                        <div className="evo-inline-btns">
+                          <button
+                            type="button"
+                            className="btn btn-quiet"
+                            disabled={busyKey === `rule:prop:${rule.id}` || busyKey === `rule:${rule.id}`}
+                            onClick={() => void handleToggleRulePropagation(rule)}
+                          >
+                            {busyKey === `rule:prop:${rule.id}`
+                              ? pick('Saving...', '保存中…')
+                              : isCrossRepo
+                                ? pick('Restrict to local', '改为仅本仓')
+                                : pick('Enable cross-repo', '设为跨项目')}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={busyKey === `rule:${rule.id}` || busyKey === `rule:prop:${rule.id}`}
+                            onClick={() => void handleConfirmRule(rule.id)}
+                          >
+                            {pick('Activate', '启用')}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-quiet"
+                            disabled={busyKey === `rule:${rule.id}` || busyKey === `rule:prop:${rule.id}`}
+                            onClick={() => void handleRetireRule(rule)}
+                          >
+                            {pick('Dismiss', '忽略')}
+                          </button>
+                        </div>
                       </div>
-                      <div className="evo-inline-btns">
-                        <button
-                          type="button"
-                          className="btn"
-                          disabled={busyKey === `rule:${rule.id}`}
-                          onClick={() => void handleConfirmRule(rule.id)}
-                        >
-                          {pick('Activate', '启用')}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-quiet"
-                          disabled={busyKey === `rule:${rule.id}`}
-                          onClick={() => void handleRetireRule(rule)}
-                        >
-                          {pick('Dismiss', '忽略')}
-                        </button>
-                      </div>
-                    </div>
-                    <h3 className="evo-rule-title">{rule.title}</h3>
-                    <p className="evo-rule-act">{rule.action}</p>
-                  </li>
-                ))}
+                      <h3 className="evo-rule-title">{rule.title}</h3>
+                      <p className="evo-rule-act">{rule.action}</p>
+                    </li>
+                  );
+                })}
               </ul>
             </details>
           ) : null}

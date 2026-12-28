@@ -746,12 +746,20 @@ export function enrichProjectDetailMeta(
         r.projectKey === project.projectKey || r.projectKeys?.includes(project.projectKey),
     );
     activeRuleCount = rules.length;
-    activeRuleList = rules.slice(0, 8).map((r) => ({
+    activeRuleList = rules.map((r) => ({
       id: r.id,
       title: r.title,
       dimension: r.dimension ?? 'dom',
+      propagation: r.propagation ?? 'local',
+      cue: r.cue ?? '',
+      cueGlobs: r.cueGlobs ?? [],
+      mechanism: r.mechanism,
       action: r.action,
+      sourceBugs: r.sourceBugs ?? [],
+      injectedCount: r.injectedCount ?? 0,
       helpedCount: r.helpedCount ?? 0,
+      hurtCount: r.hurtCount ?? 0,
+      updatedAt: r.updatedAt,
     }));
   } catch {
     activeRuleList = [];

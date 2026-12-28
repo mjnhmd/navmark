@@ -19,6 +19,7 @@ import {
 import { readInstallation, writeInstallation } from '../../src/domain/installation.js';
 import { createItem, getItemDetail } from '../../src/domain/items.js';
 import { addProjectByRemote } from '../../src/domain/projects.js';
+import { createRule } from '../../src/domain/rules.js';
 import { DEFAULT_PORT } from '../../src/domain/types.js';
 import {
   createApp,
@@ -1698,5 +1699,76 @@ describe('src/server HTTP API, plugin boundary fault-isolation & SPA serving', (
       .prepare<{ id: number }>('SELECT id FROM negative_sample WHERE target_id = ?')
       .get(freshEv.id);
     expect(freshSample).toBeUndefined();
+  });
+
+  it('returns all active project rules without 8-item truncation and toggles rule propagation via PATCH /api/rules/:id/propagation', async () => {
+    const project = addProjectByRemote(db!, 'https://github.com/acme/classroom.git');
+    const createdIds: number[] = [];
+    for (let i = 1; i <= 10; i += 1) {
+      const rule = createRule(db!, {
+        projectKey: project.projectKey,
+        dimension: i % 2 === 0 ? 'inv' : 'dom',
+        propagation: i <= 3 ? 'cross_repo' : 'local',
+        title: `Rule ${i} title`,
+        cue: `module_${i} boundary trigger`,
+        cueGlobs: [`src/mod_${i}.ts`],
+        mechanism: `Mechanism ${i}`,
+        action: `Action ${i}`,
+        sourceBugs: [`BUG-00${String(i).padStart(2, '0')}`],
+        status: 'active',
+        actor: 'human',
+      });
+      createdIds.push(rule.id);
+    }
+
+    const app = createApp(db!);
+    const projRes = await app.request(
+      `/api/projects/${encodeURIComponent(project.projectKey)}`,
+    );
+    expect(projRes.status).toBe(200);
+    const projJson = (await projRes.json()) as {
+      activeRuleCount: number;
+      activeRules: Array<{
+        id: number;
+        propagation?: string;
+        cue?: string;
+        mechanism?: string;
+        sourceBugs?: string[];
+      }>;
+    };
+    expect(projJson.activeRuleCount).toBe(10);
+    expect(projJson.activeRules).toHaveLength(10);
+    const crossRules = projJson.activeRules.filter((r) => r.propagation === 'cross_repo');
+    const localRules = projJson.activeRules.filter((r) => r.propagation === 'local');
+    expect(crossRules).toHaveLength(3);
+    expect(localRules).toHaveLength(7);
+    expect(projJson.activeRules[0]?.cue).toContain('boundary trigger');
+    expect(projJson.activeRules[0]?.mechanism).toContain('Mechanism');
+
+    const targetId = localRules[0]!.id;
+    const patchOk = await app.request(`/api/rules/${targetId}/propagation`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ propagation: 'cross_repo' }),
+    });
+    expect(patchOk.status).toBe(200);
+    const patchJson = (await patchOk.json()) as { rule: { id: number; propagation: string } };
+    expect(patchJson.rule.id).toBe(targetId);
+    expect(patchJson.rule.propagation).toBe('cross_repo');
+
+    const projResAfter = await app.request(
+      `/api/projects/${encodeURIComponent(project.projectKey)}`,
+    );
+    const projJsonAfter = (await projResAfter.json()) as {
+      activeRules: Array<{ id: number; propagation?: string }>;
+    };
+    expect(projJsonAfter.activeRules.find((r) => r.id === targetId)?.propagation).toBe('cross_repo');
+
+    const patchBad = await app.request(`/api/rules/${targetId}/propagation`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ propagation: 'global' }),
+    });
+    expect(patchBad.status).toBe(400);
   });
 });
