@@ -200,6 +200,10 @@ export interface ToolAgentRequest {
   maxSteps?: number;
   maxTokens?: number;
   maxToolCalls?: number;
+  /** Optional custom system nudge injected when tool steps are exhausted (e.g. strict JSON output). */
+  finalSystemPrompt?: string;
+  /** Optional custom user prompt injected when tool steps are exhausted. */
+  finalUserPrompt?: string;
 }
 
 export interface ToolAgentResult {
@@ -706,9 +710,13 @@ export async function runToolAgent(
   messages.push({
     role: 'system',
     content:
+      request.finalSystemPrompt ??
       'Tool reading phase complete. Produce the final answer directly from gathered evidence; explicitly label unverified parts.',
   });
-  messages.push({ role: 'user', content: 'Output final prose directly without calling tools.' });
+  messages.push({
+    role: 'user',
+    content: request.finalUserPrompt ?? 'Output final prose directly without calling tools.',
+  });
   const { data: finalData, usage: finalUsage } = await postChat(
     config,
     {

@@ -34,7 +34,7 @@ import { fileDigest, readableCheckouts } from './codeProbe.js';
 import { nowIso } from './ids.js';
 import { redactText } from './projectKey.js';
 import { enforceRuleDarwinism, listRuleEvaluationsForSession } from './ruleAttribution.js';
-import { listRules } from './rules.js';
+import { listRules, sanitizeCueGlobs } from './rules.js';
 
 export interface TouchedMemoryAsset {
   assetKind: EvalMemoryAssetKind;
@@ -1049,6 +1049,11 @@ export function backfillMemoryVerdictsOnRollback(
  * default branch (`survivalRate >= 0.75`, zero reverts, zero follow-up fix commits), settle
  * still-`pending` in-scope memory assets (`scopeOverlapped === true && codeRefFresh !== false`)
  * as `helped` via the unified delta settlement path. Never overwrites existing judge/human verdicts.
+ *
+ * Anti-immunity guard for `rule` assets: to prevent vague keyword-only inline rules from earning
+ * an unearned `helped=1` shield against Darwinian retirement, a `rule` qualifies ONLY when:
+ * - `mountMode === 'on_demand'` (the agent explicitly opened `rules/RULE-<id>.md`), OR
+ * - the rule's concrete `cueGlobs` directly matched at least one modified file of this session.
  */
 export function backfillMemoryVerdictsOnHighSurvival(
   db: Db,
@@ -1060,11 +1065,54 @@ export function backfillMemoryVerdictsOnHighSurvival(
   },
 ): number {
   const latestEval = db
-    .prepare<{ id: number; project_key: string | null }>(
-      'SELECT id, project_key FROM latest_session_eval WHERE session_id = ? LIMIT 1',
+    .prepare<{ id: number; project_key: string | null; line_fingerprints_json: string | null }>(
+      'SELECT id, project_key, line_fingerprints_json FROM latest_session_eval WHERE session_id = ? LIMIT 1',
     )
     .get(params.sessionId);
   if (!latestEval) return 0;
+
+  // Collect actual edited file paths for strict rule `cueGlob` verification
+  const changedFilesSet = new Set<string>();
+  const addPath = (raw: unknown) => {
+    if (typeof raw !== 'string') return;
+    const norm = normalizePathToken(raw);
+    if (norm) changedFilesSet.add(norm);
+  };
+  try {
+    const fp = JSON.parse(latestEval.line_fingerprints_json || '{}') as unknown;
+    if (fp && typeof fp === 'object' && !Array.isArray(fp)) {
+      for (const key of Object.keys(fp as Record<string, unknown>)) addPath(key);
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const harvestRow = db
+      .prepare<{ final_changed_files_json: string | null }>(
+        'SELECT final_changed_files_json FROM session_harvest WHERE session_id = ? LIMIT 1',
+      )
+      .get(params.sessionId);
+    if (harvestRow?.final_changed_files_json) {
+      const parsed = JSON.parse(harvestRow.final_changed_files_json) as unknown;
+      if (Array.isArray(parsed)) parsed.forEach(addPath);
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const sessRow = db
+      .prepare<{ changed_files_json: string | null }>(
+        'SELECT changed_files_json FROM agent_session WHERE session_id = ? LIMIT 1',
+      )
+      .get(params.sessionId);
+    if (sessRow?.changed_files_json) {
+      const parsed = JSON.parse(sessRow.changed_files_json) as unknown;
+      if (Array.isArray(parsed)) parsed.forEach(addPath);
+    }
+  } catch {
+    // ignore
+  }
+  const changedFilesLower = [...changedFilesSet];
 
   const allRows = db
     .prepare<Record<string, unknown>>(
@@ -1083,12 +1131,46 @@ export function backfillMemoryVerdictsOnHighSurvival(
     }
   }
 
-  const eligible = [...latestByAsset.values()].filter(
-    (m) =>
-      m.verdict === 'pending' &&
-      m.scopeOverlapped === true &&
-      m.codeRefFresh !== false,
-  );
+  const ruleGlobsById = new Map<number, string[]>();
+  const ruleIdsNeeded = [...latestByAsset.values()]
+    .filter((m) => m.assetKind === 'rule' && m.verdict === 'pending' && m.mountMode !== 'on_demand')
+    .map((m) => Number(m.assetId))
+    .filter((id) => Number.isInteger(id) && id > 0);
+  if (ruleIdsNeeded.length > 0) {
+    const ph = ruleIdsNeeded.map(() => '?').join(',');
+    const ruleRows = db
+      .prepare<{ id: number; cue_globs_json: string | null }>(
+        `SELECT id, cue_globs_json FROM rule WHERE id IN (${ph})`,
+      )
+      .all(...ruleIdsNeeded);
+    for (const rr of ruleRows) {
+      let raw: string[] = [];
+      try {
+        const parsed = JSON.parse(rr.cue_globs_json || '[]') as unknown;
+        if (Array.isArray(parsed)) raw = parsed.map((v) => String(v));
+      } catch {
+        raw = [];
+      }
+      ruleGlobsById.set(
+        rr.id,
+        sanitizeCueGlobs(raw, 16)
+          .map(normalizePathToken)
+          .filter((g) => g.length >= 3),
+      );
+    }
+  }
+
+  const eligible = [...latestByAsset.values()].filter((m) => {
+    if (m.verdict !== 'pending' || m.scopeOverlapped !== true || m.codeRefFresh === false) {
+      return false;
+    }
+    if (m.assetKind !== 'rule') return true;
+    if (m.mountMode === 'on_demand') return true;
+    const ruleId = Number(m.assetId);
+    const globs = ruleGlobsById.get(ruleId) ?? [];
+    if (globs.length === 0 || changedFilesLower.length === 0) return false;
+    return globs.some((g) => changedFilesLower.some((f) => f.includes(g)));
+  });
   if (eligible.length === 0) return 0;
 
   const pct = Math.round(params.survivalRate * 100);

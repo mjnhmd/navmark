@@ -2773,21 +2773,23 @@ async function executeSingleJudge(
       options.securityPolicy,
     );
 
-    const res = await runToolAgent(
-      {
-        baseUrl: validatedUrl,
-        model: judge.config.model,
-        apiKey,
-        timeoutMs: 120_000,
-        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-        telemetry: {
-          source: 'navmark_brain',
-          feature: SESSION_EVAL_FEATURE,
-          runId: options.runId ?? null,
-          targetRef: evalRec.sessionId,
-          sink,
-        },
+    const judgeClientConfig = {
+      baseUrl: validatedUrl,
+      model: judge.config.model,
+      apiKey,
+      timeoutMs: 120_000,
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      telemetry: {
+        source: 'navmark_brain' as const,
+        feature: SESSION_EVAL_FEATURE,
+        runId: options.runId ?? null,
+        targetRef: evalRec.sessionId,
+        sink,
       },
+    };
+
+    const res = await runToolAgent(
+      judgeClientConfig,
       {
         system: systemPrompt,
         user: userPrompt,
@@ -2795,10 +2797,41 @@ async function executeSingleJudge(
         execute,
         maxSteps: 6,
         maxTokens: 16_384,
+        finalSystemPrompt:
+          'Tool reading phase complete. Return ONLY a single valid JSON object matching the required blind evaluation schema. Do NOT output markdown prose or commentary outside the JSON object.',
+        finalUserPrompt:
+          'Output ONLY the single valid JSON object matching the required schema without calling tools or adding prose.',
       },
     );
 
-    const parsed = tryParseJsonObject(res.text);
+    let parsed = tryParseJsonObject(res.text);
+    if (!parsed && res.text.trim()) {
+      // Single lightweight format-repair pass when an API judge returns prose/malformed JSON
+      try {
+        const repairRes = await runToolAgent(
+          { ...judgeClientConfig, timeoutMs: 45_000 },
+          {
+            system:
+              'Convert the provided code review output strictly into a single valid JSON object matching the evaluation schema (dimensions, findings, memoryVerdicts, summary). Output ONLY raw valid JSON with zero prose.',
+            user: res.text.slice(0, 12_000),
+            tools: [],
+            execute: async () => '',
+            maxSteps: 1,
+            maxTokens: 8_192,
+            finalSystemPrompt: 'Output ONLY raw valid JSON.',
+            finalUserPrompt: 'Output ONLY raw valid JSON.',
+          },
+        );
+        parsed = tryParseJsonObject(repairRes.text);
+      } catch (repairErr) {
+        if (
+          repairErr instanceof TokenBudgetExceededError ||
+          repairErr instanceof UpstreamQuotaExceededError
+        ) {
+          throw repairErr;
+        }
+      }
+    }
     if (!parsed) {
       throw new Error(`API judge ${judge.id} returned non-JSON output`);
     }

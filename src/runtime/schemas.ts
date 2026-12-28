@@ -296,31 +296,90 @@ function toIntArray(value: unknown, maxItems = 32): number[] {
   return nums;
 }
 
+function extractBalancedJsonCandidates(text: string): string[] {
+  const candidates: string[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === '}' && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        candidates.push(text.slice(start, i + 1));
+        start = -1;
+      }
+    }
+  }
+  return candidates;
+}
+
 export function tryParseJsonObject(raw: unknown): Record<string, unknown> | null {
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     return raw as Record<string, unknown>;
   }
   if (typeof raw !== 'string' || !raw.trim()) return null;
-  const trimmed = raw.trim();
-  try {
-    const direct = JSON.parse(trimmed) as unknown;
-    if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
-      return direct as Record<string, unknown>;
-    }
-  } catch {
-    // try balanced brace extraction
-  }
-  const start = trimmed.indexOf('{');
-  const end = trimmed.lastIndexOf('}');
-  if (start >= 0 && end > start) {
+
+  // Strip reasoning/thought wrappers (e.g. DeepSeek `<think>...</think>`) before extraction
+  const stripped = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  if (!stripped) return null;
+
+  const tryParse = (candidate: string): Record<string, unknown> | null => {
     try {
-      const sliced = JSON.parse(trimmed.slice(start, end + 1)) as unknown;
-      if (sliced && typeof sliced === 'object' && !Array.isArray(sliced)) {
-        return sliced as Record<string, unknown>;
+      const parsed = JSON.parse(candidate) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
       }
     } catch {
-      return null;
+      // ignore
     }
+    return null;
+  };
+
+  // 1. Direct JSON object
+  const direct = tryParse(stripped);
+  if (direct) return direct;
+
+  // 2. Prefer fenced ```json ... ``` blocks from last to first
+  const fenceMatches = [...stripped.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
+  for (let i = fenceMatches.length - 1; i >= 0; i -= 1) {
+    const inner = fenceMatches[i]?.[1]?.trim();
+    if (!inner) continue;
+    const hit = tryParse(inner);
+    if (hit) return hit;
+  }
+
+  // 3. Balanced top-level `{ ... }` scan (from last to first, immune to `{ foo }` in prose)
+  const balanced = extractBalancedJsonCandidates(stripped);
+  for (let i = balanced.length - 1; i >= 0; i -= 1) {
+    const hit = tryParse(balanced[i]!);
+    if (hit) return hit;
+  }
+
+  // 4. Legacy widest-brace fallback
+  const start = stripped.indexOf('{');
+  const end = stripped.lastIndexOf('}');
+  if (start >= 0 && end > start) {
+    return tryParse(stripped.slice(start, end + 1));
   }
   return null;
 }

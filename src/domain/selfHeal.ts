@@ -30,6 +30,7 @@ import {
   compactNoisyAutomationLogs,
   createTuningNote,
   finishAutomationRun,
+  isUpstreamQuotaTripped,
   recordAutomationStep,
   recoverStaleAutomationRuns,
   startAutomationRun,
@@ -993,6 +994,30 @@ export async function runSelfHealPatrol(
   if (codeRefIssue) {
     issues.push(codeRefIssue);
     autoFixedCount += codeRefIssue.fixedCount ?? 0;
+  }
+
+  // 4e. Tier-1 Unfreeze historical 403/402 quota-deadlocked blind evals once quota recovers
+  if (!isUpstreamQuotaTripped(db)) {
+    try {
+      const requeue = requeueQuotaFailedEvalDispatches(db, dryRun);
+      if (requeue.eligibleEvalIds.length > 0) {
+        const count = requeue.eligibleEvalIds.length;
+        issues.push({
+          code: 'quota_failed_evals_requeued',
+          tier: 1,
+          severity: 'info',
+          title: dryRun
+            ? `${count} quota-deadlocked blind eval(s) eligible for requeue`
+            : `Released ${count} quota-deadlocked blind eval(s) for retry`,
+          detail: 'Upstream quota cooldown is clear; cleared failed dispatch lockouts on 0-review coding evals',
+          action: dryRun ? 'detected_only' : 'auto_fixed',
+          fixedCount: dryRun ? 0 : count,
+        });
+        if (!dryRun) autoFixedCount += count;
+      }
+    } catch {
+      // ignore minimal fixtures without session_eval / automation_step
+    }
   }
 
   // 5. Tier-1 Stale Collect Status for Deleted Paths

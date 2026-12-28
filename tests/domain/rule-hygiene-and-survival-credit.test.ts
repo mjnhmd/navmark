@@ -14,7 +14,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { openDb, type SqliteDriverKind } from '../../src/db/index.js';
 import { upsertAgentSession } from '../../src/domain/agentSessions.js';
-import { recordAutomationStep } from '../../src/domain/automationAudit.js';
+import {
+  clearUpstreamQuotaCooldowns,
+  recordAutomationStep,
+  tripStoredUpstreamQuotaCooldown,
+} from '../../src/domain/automationAudit.js';
 import { parseCodeCitations } from '../../src/domain/codeProbe.js';
 import { fastProjectCachePath } from '../../src/domain/installation.js';
 import { addProjectLink, createItem } from '../../src/domain/items.js';
@@ -37,6 +41,7 @@ import {
   backfillRuleCodeRefs,
   healDirtyRuleCues,
   requeueQuotaFailedEvalDispatches,
+  runSelfHealPatrol,
 } from '../../src/domain/selfHeal.js';
 import {
   backfillMemoryVerdictsOnHighSurvival,
@@ -45,6 +50,7 @@ import {
 import { processHookEvent } from '../../src/hooks/hookEntry.js';
 import { drainSpoolEvents } from '../../src/hooks/spoolDrainer.js';
 import { tokenizeSearchText } from '../../src/indexer/chunks.js';
+import { tryParseJsonObject } from '../../src/runtime/schemas.js';
 
 const DRIVERS: SqliteDriverKind[] = ['better-sqlite3', 'node:sqlite'];
 
@@ -128,6 +134,28 @@ describe('Rule Hygiene, Anti-Noise Matching & T+7d Survival Positive Attribution
     expect(match.globMatched).toBe(false);
     expect(match.hasStrongAnchor).toBe(false);
     expect(match.score).toBeLessThan(INLINE_CUE_SCORE_THRESHOLD);
+  });
+
+  it('extracts valid JSON from judge outputs containing <think> blocks, inline code braces, or fenced JSON', () => {
+    const withThinkAndBraces = [
+      '<think>Inspecting { foo: 1 } in diff... looks clean.</think>',
+      'Checked handler `{ req, res }` and found zero blocking issues:',
+      '```json',
+      '{"summary":"Clean patch","dimensions":[],"findings":[]}',
+      '```',
+    ].join('\n');
+    expect(tryParseJsonObject(withThinkAndBraces)).toEqual({
+      summary: 'Clean patch',
+      dimensions: [],
+      findings: [],
+    });
+
+    const withProseBracesAndTrailingJson =
+      'Notice the map literal `{a: b}` in line 12.\n{"verdict":"pass","findings":[]}';
+    expect(tryParseJsonObject(withProseBracesAndTrailingJson)).toEqual({
+      verdict: 'pass',
+      findings: [],
+    });
   });
 
   for (const driver of DRIVERS) {
@@ -234,6 +262,24 @@ describe('Rule Hygiene, Anti-Noise Matching & T+7d Survival Positive Attribution
           status: 'active',
           actor: 'human',
         });
+        const vagueInlineRule = createRule(db, {
+          projectKey: proj.projectKey,
+          title: 'Vague inline rule with no concrete glob',
+          cue: 'auth session token',
+          mechanism: 'Generic auth note',
+          action: 'Be careful with auth',
+          status: 'active',
+          actor: 'human',
+        });
+        const onDemandRule = createRule(db, {
+          projectKey: proj.projectKey,
+          title: 'Explicitly opened rule',
+          cue: 'cookie policy',
+          mechanism: 'SameSite cookie issue',
+          action: 'Set SameSite=Lax explicitly',
+          status: 'active',
+          actor: 'human',
+        });
 
         const sessionId = 'sess-survival-ok-1';
         const now = '2026-12-20T00:00:00.000Z';
@@ -248,14 +294,15 @@ describe('Rule Hygiene, Anti-Noise Matching & T+7d Survival Positive Attribution
         });
         recordRuleInjections(db, {
           sessionId,
-          inlineRules: [inScopeRule.id, staleRefRule.id, outOfScopeRule.id],
+          inlineRules: [inScopeRule.id, staleRefRule.id, outOfScopeRule.id, vagueInlineRule.id],
+          onDemandReadRuleIds: [onDemandRule.id],
         });
 
         const evalRow = db
           .prepare(
             `INSERT INTO session_eval (
-               session_id, eval_epoch, project_key, harness, task_kind, end_reason, evaluated_at
-             ) VALUES (?, 'epoch-1', ?, 'codex', 'coding', 'manual', ?)`,
+               session_id, eval_epoch, project_key, harness, task_kind, end_reason, line_fingerprints_json, evaluated_at
+             ) VALUES (?, 'epoch-1', ?, 'codex', 'coding', 'manual', '{"src/auth/AuthCallbackHandler.ts":[]}', ?)`,
           )
           .run(sessionId, proj.projectKey, now);
         const evalId = Number(evalRow.lastInsertRowid);
@@ -276,6 +323,28 @@ describe('Rule Hygiene, Anti-Noise Matching & T+7d Survival Positive Attribution
               verdict: 'pending',
               evalSource: 'deterministic',
               evidence: 'In-scope rule touched',
+            },
+            {
+              assetKind: 'rule',
+              assetId: String(vagueInlineRule.id),
+              mountMode: 'inline',
+              codeRefFresh: true,
+              scopeOverlapped: true,
+              modelComplied: null,
+              verdict: 'pending',
+              evalSource: 'deterministic',
+              evidence: 'Vague inline rule overlapped only by keyword',
+            },
+            {
+              assetKind: 'rule',
+              assetId: String(onDemandRule.id),
+              mountMode: 'on_demand',
+              codeRefFresh: true,
+              scopeOverlapped: true,
+              modelComplied: null,
+              verdict: 'pending',
+              evalSource: 'deterministic',
+              evidence: 'Model explicitly opened rule',
             },
             {
               assetKind: 'rule',
@@ -307,10 +376,13 @@ describe('Rule Hygiene, Anti-Noise Matching & T+7d Survival Positive Attribution
           survivalRate: 0.92,
           defaultBranch: 'main',
         });
-        expect(credited).toBe(1);
+        expect(credited).toBe(2);
 
         const refreshed = listRules(db, { status: 'active' });
         expect(refreshed.find((r) => r.id === inScopeRule.id)?.helpedCount).toBe(1);
+        expect(refreshed.find((r) => r.id === onDemandRule.id)?.helpedCount).toBe(1);
+        // Vague inline rule with no matching cueGlob MUST NOT earn an unearned helped shield
+        expect(refreshed.find((r) => r.id === vagueInlineRule.id)?.helpedCount).toBe(0);
         expect(refreshed.find((r) => r.id === staleRefRule.id)?.helpedCount).toBe(0);
         expect(refreshed.find((r) => r.id === outOfScopeRule.id)?.helpedCount).toBe(0);
 
@@ -490,10 +562,23 @@ describe('Rule Hygiene, Anti-Noise Matching & T+7d Survival Positive Attribution
           status: 'failed',
         });
 
-        const released = requeueQuotaFailedEvalDispatches(db, false);
-        expect(released.eligibleEvalIds).toEqual([e1]);
-        expect(released.releasedSteps).toBe(1);
-        expect(requeueQuotaFailedEvalDispatches(db, false).eligibleEvalIds).toEqual([]);
+        // While upstream quota is still tripped, self-heal MUST NOT unfreeze 403-deadlocked evals
+        tripStoredUpstreamQuotaCooldown(db, {
+          baseUrl: 'https://aigw.example.com/v1',
+          model: 'deepseek-flash',
+          untilIso: new Date(Date.now() + 3600_000).toISOString(),
+          reason: '403 aigw_group_daily_quota_exceeded',
+        });
+        const whileTripped = await runSelfHealPatrol(db, { trigger: 'manual' });
+        expect(whileTripped.issues.some((i) => i.code === 'quota_failed_evals_requeued')).toBe(false);
+        expect(requeueQuotaFailedEvalDispatches(db, true).eligibleEvalIds).toEqual([e1]);
+
+        // Once quota recovers, runSelfHealPatrol automatically releases e1 (never touching timeout e2)
+        clearUpstreamQuotaCooldowns(db);
+        const afterRecovery = await runSelfHealPatrol(db, { trigger: 'manual' });
+        const reqIssue = afterRecovery.issues.find((i) => i.code === 'quota_failed_evals_requeued');
+        expect(reqIssue?.fixedCount).toBe(1);
+        expect(requeueQuotaFailedEvalDispatches(db, true).eligibleEvalIds).toEqual([]);
       } finally {
         db.close();
       }
