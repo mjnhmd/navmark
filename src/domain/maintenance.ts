@@ -21,7 +21,9 @@ import {
   aiConfigOf,
   createAiTransport,
   TokenBudgetExceededError,
+  UpstreamQuotaExceededError,
 } from './aiProvider.js';
+import { isUpstreamQuotaTripped } from './automationAudit.js';
 import {
   queueDocDigests,
   recoverRunningDocDigests,
@@ -30,6 +32,7 @@ import {
 import { refreshHistory, type HistoryRefreshResult } from './history.js';
 import { readInstallation, type InstallationSchedule } from './installation.js';
 import { redactText } from './projectKey.js';
+import { listActiveOrPinnedProjectKeys } from './projects.js';
 import { runSelfHealPatrol } from './selfHeal.js';
 import { autoProposeTopics, runTopicRecompiles } from './topics.js';
 
@@ -598,6 +601,12 @@ export async function runDefaultMaintenance(
   }
 
   options.control?.assertActive();
+  const totalNonArchivedProjects =
+    db.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM project WHERE archived = 0').get()?.n ?? 0;
+  // On multi-repo installations (>5 projects), restrict background AI digest/topic compilation
+  // to pinned or recently active projects so cold repos don't burn millions of unused tokens.
+  const activeKnowledgeKeys =
+    totalNonArchivedProjects > 5 ? listActiveOrPinnedProjectKeys(db, 30) : undefined;
   const summaryBatch = Math.max(options.queueBatch?.summaries ?? 5000, 1);
   const digestBatch = Math.min(Math.max(options.queueBatch?.digests ?? 2000, 1), 2000);
   let summaries = 0;
@@ -609,13 +618,20 @@ export async function runDefaultMaintenance(
   }
   let digests = 0;
   while (true) {
-    const added = queueDocDigests(db, { limit: digestBatch });
+    const added = queueDocDigests(db, {
+      limit: digestBatch,
+      ...(activeKnowledgeKeys !== undefined ? { projectKeys: activeKnowledgeKeys } : {}),
+    });
     digests += added;
     if (added < digestBatch) break;
     options.control?.assertActive();
   }
-  const topics = projectKeys.length
-    ? autoProposeTopics(db, projectKeys)
+  const topicProposeKeys =
+    activeKnowledgeKeys !== undefined
+      ? projectKeys.filter((k) => activeKnowledgeKeys.includes(k))
+      : projectKeys;
+  const topics = topicProposeKeys.length
+    ? autoProposeTopics(db, topicProposeKeys)
     : { projects: 0, topics: 0, created: 0, errors: [] };
   phases.push({
     name: 'queue',
@@ -629,7 +645,7 @@ export async function runDefaultMaintenance(
     },
   });
 
-  if (config?.ai.mode === 'openai-compatible') {
+  if (config?.ai.mode === 'openai-compatible' && !isUpstreamQuotaTripped(db)) {
     try {
       options.control?.assertActive();
       const ai = aiConfigOf(config.ai);
@@ -681,6 +697,7 @@ export async function runDefaultMaintenance(
         transport: topicTransport,
         limit: topicsLimit,
         model: ai.model,
+        ...(activeKnowledgeKeys !== undefined ? { projectKeys: activeKnowledgeKeys } : {}),
         ...(options.control?.assertFenced ? { assertFence: () => options.control!.assertFenced!() } : {}),
       });
       const failed = sBatch.failed + dBatch.failed + tBatch.failed;
@@ -697,7 +714,7 @@ export async function runDefaultMaintenance(
       });
     } catch (error) {
       if (error instanceof Error && error.message.includes('lease expired')) throw error;
-      if (!(error instanceof TokenBudgetExceededError)) {
+      if (!(error instanceof TokenBudgetExceededError || error instanceof UpstreamQuotaExceededError)) {
         phases.push({
           name: 'ai',
           status: 'failed',

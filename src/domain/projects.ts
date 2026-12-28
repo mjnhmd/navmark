@@ -225,6 +225,50 @@ export function listProjects(db: Db, opts: { includeArchived?: boolean } = {}): 
   return rows.map((row) => projectSummary(db, mapProject(row)));
 }
 
+/**
+ * Return non-archived project keys that are either explicitly `pinned` or showed recent
+ * engineering activity (open/recent items, agent sessions, or knowledge queries) within `lookbackDays`.
+ * Keeps background AI digest/topic compilation from burning tokens on cold repositories.
+ */
+export function listActiveOrPinnedProjectKeys(
+  db: Db,
+  lookbackDays = 30,
+  now = new Date(),
+): string[] {
+  const cutoffIso = new Date(now.getTime() - Math.max(1, lookbackDays) * 86400_000).toISOString();
+  const rows = db
+    .prepare<{ project_key: string }>(
+      `SELECT DISTINCT p.project_key
+         FROM project p
+        WHERE p.archived = 0
+          AND (
+            p.pinned = 1
+            OR EXISTS (
+              SELECT 1
+                FROM item_project ip
+                JOIN item i ON i.id = ip.item_id
+               WHERE ip.project_id = p.id
+                 AND (i.status <> 'released' OR i.updated_at >= ?)
+            )
+            OR EXISTS (
+              SELECT 1
+                FROM agent_session s
+               WHERE s.project_key = p.project_key
+                 AND COALESCE(s.external_updated_at, s.updated_at) >= ?
+            )
+            OR EXISTS (
+              SELECT 1
+                FROM knowledge_query kq
+               WHERE kq.project_key = p.project_key
+                 AND kq.created_at >= ?
+            )
+          )
+        ORDER BY p.pinned DESC, p.updated_at DESC`,
+    )
+    .all(cutoffIso, cutoffIso, cutoffIso);
+  return rows.map((r) => r.project_key);
+}
+
 export function setProjectFlags(
   db: Db,
   keyOrAlias: string,

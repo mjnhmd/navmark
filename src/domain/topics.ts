@@ -1094,6 +1094,7 @@ export async function runTopicRecompiles(
     model?: string;
     actor?: string;
     projectKey?: string;
+    projectKeys?: readonly string[];
     limit?: number;
     retryCooldownMs?: number;
     timeoutMs?: number;
@@ -1114,10 +1115,13 @@ export async function runTopicRecompiles(
 
   const keys = options.projectKey
     ? [options.projectKey]
-    : db
-        .prepare<{ project_key: string }>('SELECT project_key FROM project WHERE archived = 0')
-        .all()
-        .map((r) => r.project_key);
+    : options.projectKeys
+      ? [...options.projectKeys]
+      : db
+          .prepare<{ project_key: string }>('SELECT project_key FROM project WHERE archived = 0')
+          .all()
+          .map((r) => r.project_key);
+  if (keys.length === 0) return report;
 
   const unavailableTopicIds = new Set(
     db

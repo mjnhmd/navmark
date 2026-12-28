@@ -251,13 +251,24 @@ function mapJob(row: DigestJobRow): DocDigestJob {
 
 export function queueDocDigests(
   db: Db,
-  options: { projectKey?: string; limit?: number } = {},
+  options: { projectKey?: string; projectKeys?: readonly string[]; limit?: number } = {},
 ): number {
   const limit = Math.min(Math.max(options.limit ?? 200, 1), 2000);
   const project = options.projectKey ? requireProject(db, options.projectKey) : null;
-  const projects = project
-    ? [{ id: project.id }]
-    : db.prepare<{ id: number }>('SELECT id FROM project').all();
+  let projects: Array<{ id: number }>;
+  if (project) {
+    projects = [{ id: project.id }];
+  } else if (options.projectKeys) {
+    if (options.projectKeys.length === 0) return 0;
+    const placeholders = options.projectKeys.map(() => '?').join(', ');
+    projects = db
+      .prepare<{ id: number }>(
+        `SELECT id FROM project WHERE archived = 0 AND project_key IN (${placeholders})`,
+      )
+      .all(...options.projectKeys);
+  } else {
+    projects = db.prepare<{ id: number }>('SELECT id FROM project WHERE archived = 0').all();
+  }
   const rows = projects
     .flatMap((entry) => canonicalDocSources(db, entry.id, { requireBody: true }))
     .sort((left, right) => left.id - right.id);

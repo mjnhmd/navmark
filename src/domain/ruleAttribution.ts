@@ -262,6 +262,7 @@ export function selectRulesForRunContext(db: Db, input: SelectRulesInput): Selec
         rule,
         cueScore: match.score,
         hasStrongAnchor: match.hasStrongAnchor,
+        globMatched: match.globMatched,
         utility,
         isExactProject,
       };
@@ -284,10 +285,17 @@ export function selectRulesForRunContext(db: Db, input: SelectRulesInput): Selec
 
   for (const entry of scored) {
     if (inlineRules.length >= maxInline) break;
+    // Chronic false-trigger rules (4+ misses with 0 confirmed help) stay in Tier-B index
+    // unless explicitly matched by a concrete path/symbol glob, preventing automatic prompt noise.
+    const chronicFalseTrigger =
+      (entry.rule.falseTriggerCount ?? 0) >= 4 &&
+      (entry.rule.helpedCount ?? 0) === 0 &&
+      !entry.globMatched;
     if (
       entry.cueScore < scoreThreshold ||
       !entry.hasStrongAnchor ||
-      entry.utility <= 0
+      entry.utility <= 0 ||
+      chronicFalseTrigger
     ) {
       continue;
     }

@@ -351,6 +351,66 @@ function healItemFtsParity(db: Db, dryRun: boolean): SelfHealIssueReport | null 
   };
 }
 
+const DEFAULT_EVAL_DIFF_RETAIN_DAYS = 30;
+const HARD_EVAL_DIFF_RETAIN_DAYS = 45;
+
+export function pruneAgedEvalPayloads(
+  db: Db,
+  nowMs: number,
+  dryRun: boolean,
+  retainDays = DEFAULT_EVAL_DIFF_RETAIN_DAYS,
+): SelfHealIssueReport | null {
+  try {
+    const softCutoff = new Date(nowMs - Math.max(7, retainDays) * 86400_000).toISOString();
+    const hardCutoff = new Date(
+      nowMs - Math.max(retainDays + 15, HARD_EVAL_DIFF_RETAIN_DAYS) * 86400_000,
+    ).toISOString();
+    const row = db
+      .prepare<{ cnt: number; bytes: number }>(
+        `SELECT COUNT(*) AS cnt,
+                COALESCE(SUM(LENGTH(frozen_diff_text) + LENGTH(line_fingerprints_json)), 0) AS bytes
+           FROM session_eval
+          WHERE (LENGTH(frozen_diff_text) > 0 OR LENGTH(line_fingerprints_json) > 2)
+            AND (
+              (survival_checked_at IS NOT NULL AND evaluated_at < ?)
+              OR evaluated_at < ?
+            )`,
+      )
+      .get(softCutoff, hardCutoff);
+    const cnt = Number(row?.cnt ?? 0);
+    if (cnt === 0) return null;
+    const bytesKb = Math.round(Number(row?.bytes ?? 0) / 1024);
+
+    if (!dryRun) {
+      db.prepare(
+        `UPDATE session_eval
+            SET frozen_diff_text = '',
+                line_fingerprints_json = '{}'
+          WHERE (LENGTH(frozen_diff_text) > 0 OR LENGTH(line_fingerprints_json) > 2)
+            AND (
+              (survival_checked_at IS NOT NULL AND evaluated_at < ?)
+              OR evaluated_at < ?
+            )`,
+      ).run(softCutoff, hardCutoff);
+    }
+
+    return {
+      code: 'aged_eval_payloads_pruned',
+      tier: 1,
+      severity: 'info',
+      title: dryRun
+        ? `${cnt} aged session_eval diff payload(s) (~${bytesKb} KB) eligible for pruning`
+        : `Pruned ${cnt} aged session_eval diff payload(s) (~${bytesKb} KB reclaimed)`,
+      detail: `Retains scores/findings/survival metrics while clearing raw diffs older than ${retainDays}d`,
+      action: dryRun ? 'detected_only' : 'auto_fixed',
+      fixedCount: dryRun ? 0 : cnt,
+    };
+  } catch {
+    // ignore minimal fixtures without session_eval
+    return null;
+  }
+}
+
 function healSessionProjectKeys(db: Db, dryRun: boolean): SelfHealIssueReport | null {
   const unbound = db
     .prepare<{ session_id: string; cwd: string }>(
@@ -528,6 +588,13 @@ export async function runSelfHealPatrol(
   if (sessionIssue) {
     issues.push(sessionIssue);
     autoFixedCount += sessionIssue.fixedCount ?? 0;
+  }
+
+  // 4b. Tier-1 Aged Eval Diff Payload Pruning (bounds DB growth without losing scores/findings)
+  const pruneIssue = pruneAgedEvalPayloads(db, started.getTime(), dryRun);
+  if (pruneIssue) {
+    issues.push(pruneIssue);
+    autoFixedCount += pruneIssue.fixedCount ?? 0;
   }
 
   // 5. Tier-1 Stale Collect Status for Deleted Paths
