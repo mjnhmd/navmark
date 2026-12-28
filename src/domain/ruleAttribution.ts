@@ -924,8 +924,16 @@ function areAllRuleCodeRefsDeleted(db: Db, rule: Rule): boolean {
   if (!proj) return false;
   const checkouts = readableCheckouts(db, proj.id);
   if (checkouts.length === 0) return false;
-  const primaryRoot = checkouts[0]!.root;
-  return refs.every((ref) => fileDigest(primaryRoot, ref.path) === null);
+  return refs.every((ref) => {
+    const refProjKey = ref.projectKey ?? projectKey;
+    const refProj =
+      refProjKey === projectKey
+        ? proj
+        : db.prepare<{ id: number }>('SELECT id FROM project WHERE project_key = ?').get(refProjKey);
+    const refCheckouts = refProj ? readableCheckouts(db, refProj.id) : checkouts;
+    if (refCheckouts.length === 0) return false;
+    return refCheckouts.every((co) => fileDigest(co.root, ref.path) === null);
+  });
 }
 
 export function enforceRuleDarwinism(

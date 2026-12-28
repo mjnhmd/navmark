@@ -20,6 +20,7 @@ import { fastProjectCachePath } from '../../src/domain/installation.js';
 import { addProjectLink, createItem } from '../../src/domain/items.js';
 import { addProjectByRemote, syncFastProjectCache } from '../../src/domain/projects.js';
 import {
+  enforceRuleDarwinism,
   evaluateRuleCueMatch,
   INLINE_CUE_SCORE_THRESHOLD,
   listRuleEvaluationsForSession,
@@ -384,6 +385,16 @@ describe('Rule Hygiene, Anti-Noise Matching & T+7d Survival Positive Attribution
           'packages/ui/video_renderer.dart',
         ]);
         expect(backfillRuleCodeRefs(db, false)).toBeNull();
+
+        // Multi-checkout guard: adding an empty primary checkout must NOT retire a rule whose code_refs exist in a sibling worktree
+        const emptyPrimaryDir = join(tempDir, `empty-primary-${driver.replace(':', '-')}`);
+        mkdirSync(emptyPrimaryDir, { recursive: true });
+        db.prepare(
+          `INSERT INTO checkout (project_id, path, local_path, kind, state, created_at, updated_at)
+           VALUES (?, ?, ?, 'clone', 'ok', ?, ?)`,
+        ).run(proj.id, emptyPrimaryDir, emptyPrimaryDir, '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z');
+        const darwin = enforceRuleDarwinism(db);
+        expect(darwin.autoRetired.map((r) => r.id)).not.toContain(rule.id);
 
         // 3. Hook injects rule -> SpooledHookEvent carries injectedRuleIds -> drainSpoolEvents writes rule_evaluation
         syncFastProjectCache(db, proj.projectKey);
