@@ -73,6 +73,8 @@ interface StoredPlainBriefRow {
   cause: string;
   fix: string;
   key_facts_json: string;
+  confirmed_decisions_json?: string | null;
+  explored_options_json?: string | null;
   source: 'ai' | 'fallback' | 'plugin';
   model: string | null;
   generated_at: string;
@@ -519,6 +521,66 @@ export function extractKeyFactsDeterministic(
   return { facts: facts.slice(0, 9), usedPlugin };
 }
 
+function parseStoredStringList(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      .map((x) => redactText(x).trim().slice(0, 180))
+      .slice(0, 8);
+  } catch {
+    return [];
+  }
+}
+
+export function extractDecisionsAndOptionsDeterministic(
+  materials: ItemBriefMaterials,
+): { confirmedDecisions: string[]; exploredOptions: string[] } {
+  const { item, harvestSummary } = materials;
+  const confirmed: string[] = [];
+  const explored: string[] = [];
+  const pushUnique = (list: string[], text: string) => {
+    const clean = redactText(text).replace(/\s+/g, ' ').trim().slice(0, 180);
+    if (clean && !list.includes(clean) && list.length < 6) list.push(clean);
+  };
+
+  if (item.acceptance?.trim()) {
+    pushUnique(confirmed, `Acceptance: ${item.acceptance}`);
+  }
+  for (const rc of item.rootCauses ?? []) {
+    if (rc.state === 'confirmed' || rc.state === 'auto_verified') {
+      pushUnique(confirmed, `Root cause (${rc.category}): ${rc.mechanism}`);
+    } else {
+      pushUnique(explored, `Draft root cause (${rc.category}): ${rc.mechanism}`);
+    }
+  }
+  const attestedPasses = (item.verificationChecks ?? []).filter(
+    (v) =>
+      v.result === 'passed' &&
+      (v.attestationTier === 'host_attested' ||
+        v.attestationTier === 'hook_attested' ||
+        v.attestationTier === 'human'),
+  );
+  if (attestedPasses.length > 0) {
+    pushUnique(
+      confirmed,
+      `Verified checks (${attestedPasses.length}): ${attestedPasses
+        .slice(0, 3)
+        .map((v) => v.checkName)
+        .join(', ')}`,
+    );
+  }
+  if (harvestSummary?.forensicHypothesis?.trim()) {
+    pushUnique(explored, `Forensic hypothesis: ${harvestSummary.forensicHypothesis}`);
+  }
+  if (item.blockedReason?.trim()) {
+    pushUnique(explored, `Open blocker: ${item.blockedReason}`);
+  }
+  return { confirmedDecisions: confirmed, exploredOptions: explored };
+}
+
 export function buildFallbackPlainBrief(
   materials: ItemBriefMaterials,
   briefExtractor?: BriefExtractorAdapter | null,
@@ -566,6 +628,7 @@ export function buildFallbackPlainBrief(
         : `Currently in ${ITEM_STATUS_LABELS[item.status]}${item.nextStep ? `; next: ${cleanText(item.nextStep).slice(0, 140)}` : '.'}`;
 
   const { facts, usedPlugin } = extractKeyFactsDeterministic(materials, briefExtractor);
+  const { confirmedDecisions, exploredOptions } = extractDecisionsAndOptionsDeterministic(materials);
 
   return {
     itemId: item.id,
@@ -574,6 +637,8 @@ export function buildFallbackPlainBrief(
     cause,
     fix,
     keyFacts: facts,
+    confirmedDecisions,
+    exploredOptions,
     source: usedPlugin ? 'plugin' : 'fallback',
     sourceDigest: materials.sourceDigest,
     stale: false,
@@ -605,6 +670,9 @@ export function getItemPlainBrief(
     .get(materials.item.id);
 
   if (stored) {
+    const derived = extractDecisionsAndOptionsDeterministic(materials);
+    const storedConfirmed = parseStoredStringList(stored.confirmed_decisions_json);
+    const storedExplored = parseStoredStringList(stored.explored_options_json);
     return {
       itemId: stored.item_id,
       situation: stored.situation,
@@ -612,6 +680,8 @@ export function getItemPlainBrief(
       cause: stored.cause,
       fix: stored.fix,
       keyFacts: parseStoredKeyFacts(stored.key_facts_json),
+      confirmedDecisions: storedConfirmed.length > 0 ? storedConfirmed : derived.confirmedDecisions,
+      exploredOptions: storedExplored.length > 0 ? storedExplored : derived.exploredOptions,
       source: stored.source,
       sourceDigest: stored.source_digest,
       stale: stored.source_digest !== materials.sourceDigest,
@@ -627,8 +697,9 @@ function savePlainBrief(db: Db, brief: ItemPlainBrief): void {
   db.prepare(
     `INSERT INTO item_plain_brief (
        item_id, source_digest, situation, symptom, cause, fix,
-       key_facts_json, source, model, generated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       key_facts_json, confirmed_decisions_json, explored_options_json,
+       source, model, generated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(item_id) DO UPDATE SET
        source_digest = excluded.source_digest,
        situation = excluded.situation,
@@ -636,6 +707,8 @@ function savePlainBrief(db: Db, brief: ItemPlainBrief): void {
        cause = excluded.cause,
        fix = excluded.fix,
        key_facts_json = excluded.key_facts_json,
+       confirmed_decisions_json = excluded.confirmed_decisions_json,
+       explored_options_json = excluded.explored_options_json,
        source = excluded.source,
        model = excluded.model,
        generated_at = excluded.generated_at`,
@@ -647,6 +720,8 @@ function savePlainBrief(db: Db, brief: ItemPlainBrief): void {
     brief.cause,
     brief.fix,
     JSON.stringify(brief.keyFacts),
+    JSON.stringify(brief.confirmedDecisions ?? []),
+    JSON.stringify(brief.exploredOptions ?? []),
     brief.source,
     brief.model,
     brief.generatedAt,
@@ -767,6 +842,13 @@ export async function refreshItemPlainBrief(
             .filter((f) => f.value.length > 0)
         : [];
 
+      const aiConfirmed = Array.isArray(parsed.confirmedDecisions)
+        ? parseStoredStringList(JSON.stringify(parsed.confirmedDecisions))
+        : [];
+      const aiExplored = Array.isArray(parsed.exploredOptions)
+        ? parseStoredStringList(JSON.stringify(parsed.exploredOptions))
+        : [];
+
       const brief: ItemPlainBrief = {
         itemId: canonicalId,
         situation:
@@ -776,6 +858,10 @@ export async function refreshItemPlainBrief(
         cause: redactText(String(parsed.cause ?? '')).trim().slice(0, 300) || fallback.cause,
         fix: redactText(String(parsed.fix ?? '')).trim().slice(0, 300) || fallback.fix,
         keyFacts: aiFacts.length > 0 ? aiFacts : fallback.keyFacts,
+        confirmedDecisions:
+          aiConfirmed.length > 0 ? aiConfirmed : (fallback.confirmedDecisions ?? []),
+        exploredOptions:
+          aiExplored.length > 0 ? aiExplored : (fallback.exploredOptions ?? []),
         source: 'ai',
         sourceDigest: materials.sourceDigest,
         stale: false,

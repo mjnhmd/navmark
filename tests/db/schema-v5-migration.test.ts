@@ -157,8 +157,8 @@ describe('Schema v4 -> v5 Migration (Cross-Repo Context Columns)', () => {
       // Upgrade v4 -> v5
       const db = openDb(dbPath, { driver });
       try {
-        expect(SCHEMA_VERSION).toBe(5);
-        expect(readMeta(db, 'schema_version')).toBe('5');
+        expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(5);
+        expect(readMeta(db, 'schema_version')).toBe(String(SCHEMA_VERSION));
 
         const ruleCols = db.prepare<{ name: string }>('PRAGMA table_info(rule)').all().map((c) => c.name);
         expect(ruleCols).toContain('propagation');
@@ -236,7 +236,7 @@ describe('Schema v4 -> v5 Migration (Cross-Repo Context Columns)', () => {
 
         // Re-running migrate() is strictly idempotent
         migrate(db);
-        expect(readMeta(db, 'schema_version')).toBe('5');
+        expect(readMeta(db, 'schema_version')).toBe(String(SCHEMA_VERSION));
         expect(db.pragma('foreign_key_check')).toEqual([]);
       } finally {
         db.close();

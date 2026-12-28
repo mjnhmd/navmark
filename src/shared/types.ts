@@ -419,6 +419,10 @@ export interface ItemPlainBrief {
   cause: string;
   fix: string;
   keyFacts: SchemaKeyFact[];
+  /** Settled / confirmed decisions (kept distinct from explored hypotheses). */
+  confirmedDecisions?: string[];
+  /** Tentative hypotheses, explored options, or rejected alternatives. */
+  exploredOptions?: string[];
   source: 'ai' | 'fallback' | 'plugin';
   sourceDigest: string;
   stale: boolean;
@@ -1183,11 +1187,22 @@ export interface HistorySessionRef {
   commandsCount?: number;
 }
 
+export interface HistorySurroundingTurn {
+  ordinal: number;
+  role: string;
+  kind: 'message' | 'command' | 'error_fix';
+  excerpt: string;
+  isMatch: boolean;
+  time: string | null;
+}
+
 export interface HistorySearchHit {
   session: HistorySessionRef;
   title: string;
   count: number;
   snippets: string[];
+  /** Adjacent redacted turns (`[ordinal - N, ordinal + N]`) around the top matched message. */
+  surroundingTurns?: HistorySurroundingTurn[];
   score: number | null;
   tier: string;
   messagesTotal: number | null;
@@ -1800,4 +1815,74 @@ export interface EvalLeaderboardSummary {
     staleNeedsReview?: EvalMemoryGovernanceItem[];
     noisyFalseTrigger: EvalMemoryGovernanceItem[];
   };
+}
+
+// ============================================================================
+// Lightweight Outbox & Three-Tier Interruption Gating (L0 / L1 / L2)
+// ============================================================================
+
+export const OUTBOX_TIERS = ['L0', 'L1', 'L2'] as const;
+export type OutboxTier = (typeof OUTBOX_TIERS)[number];
+
+export const OUTBOX_CATEGORIES = [
+  'approval_request',
+  'decision_fork',
+  'delivery_ready',
+  'daily_brief',
+  'progress_card',
+  'patrol_alert',
+  'internal',
+] as const;
+export type OutboxCategory = (typeof OUTBOX_CATEGORIES)[number];
+
+export const OUTBOX_STATUSES = [
+  'pending',
+  'dispatched',
+  'acked',
+  'suppressed',
+  'expired',
+] as const;
+export type OutboxStatus = (typeof OUTBOX_STATUSES)[number];
+
+export interface OutboxMessageRecord {
+  id: string;
+  dedupKey: string | null;
+  tier: OutboxTier;
+  category: OutboxCategory;
+  title: string;
+  body: string;
+  drilldownRef: string | null;
+  itemId: string | null;
+  sessionId: string | null;
+  projectKey: string | null;
+  topicFingerprint: string;
+  contentDigest: string;
+  payload: Record<string, unknown>;
+  status: OutboxStatus;
+  suppressedReason: string | null;
+  deliveryCursor: number;
+  ackedBy: string | null;
+  ackedDevice: string | null;
+  ackedAt: string | null;
+  dispatchedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OutboxPastMessageRecord {
+  id: number;
+  topicFingerprint: string;
+  contentDigest: string;
+  tier: OutboxTier;
+  summary: string;
+  outboxId: string | null;
+  sentAt: string;
+}
+
+export interface OutboxDispatchResult {
+  dispatchedCount: number;
+  dispatchedL1: number;
+  dispatchedL2: number;
+  suppressedCount: number;
+  deferredByPacingCount: number;
 }

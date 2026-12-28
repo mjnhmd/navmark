@@ -18,6 +18,13 @@ import {
   readInstallation,
 } from '../../domain/installation.js';
 import { migrateFromPpm } from '../../domain/migrateFromPpm.js';
+import {
+  ackOutboxMessage,
+  ackOutboxUpToCursor,
+  dispatchPendingOutbox,
+  getOutboxUnreadSummary,
+  listOutboxMessages,
+} from '../../domain/outbox.js';
 import { runSelfHealPatrol } from '../../domain/selfHeal.js';
 import { runAgentSurfaceDoctor } from '../../domain/surfaceDoctor.js';
 import { inspectAgentConnectors } from '../../domain/systemSettings.js';
@@ -720,6 +727,74 @@ export async function runWorktreeCommand(parsed: ParsedArgs, io: CliIo): Promise
     throw new ValidationError(
       `Unknown worktree subcommand '${sub}' (expected: list, merge, cleanup)`,
     );
+  } finally {
+    db.close();
+  }
+}
+
+export async function runOutboxCommand(parsed: ParsedArgs, io: CliIo): Promise<number> {
+  const jsonMode = hasFlag(parsed, 'json');
+  const sub = (parsed.positionals[0] ?? 'list').toLowerCase();
+  const rest = parsed.positionals.slice(1);
+  const db = openDb(configuredDbPath());
+  try {
+    if (sub === 'summary') {
+      const sinceCursor = getNumberFlag(parsed, 'since-cursor', 0) ?? 0;
+      const summary = getOutboxUnreadSummary(db, sinceCursor);
+      emitOutput(io, jsonMode, summary, () =>
+        `Outbox unread: L2=${summary.unreadL2}, L1=${summary.unreadL1}, pending=${summary.pendingCount} (cursor=${summary.latestCursor})`,
+      );
+      return 0;
+    }
+    if (sub === 'dispatch') {
+      const res = dispatchPendingOutbox(db);
+      emitOutput(io, jsonMode, res, () =>
+        `Outbox dispatched ${res.dispatchedCount} (L2=${res.dispatchedL2}, L1=${res.dispatchedL1}, suppressed=${res.suppressedCount}, paced=${res.deferredByPacingCount})`,
+      );
+      return 0;
+    }
+    if (sub === 'ack') {
+      const id = rest[0];
+      if (!id) throw new ValidationError('Usage: navmark outbox ack <outboxId>');
+      const msg = ackOutboxMessage(db, id, { actor: 'cli', device: 'cli' });
+      emitOutput(io, jsonMode, { message: msg }, () => `Acked outbox message ${msg.id} [${msg.tier}]`);
+      return 0;
+    }
+    if (sub === 'ack-cursor') {
+      const raw = rest[0];
+      const cursor = raw !== undefined ? Number(raw) : Number.NaN;
+      if (!Number.isFinite(cursor)) {
+        throw new ValidationError('Usage: navmark outbox ack-cursor <cursor>');
+      }
+      const res = ackOutboxUpToCursor(db, cursor, { actor: 'cli', device: 'cli' });
+      emitOutput(io, jsonMode, res, () => `Acked ${res.ackedCount} outbox message(s) up to cursor ${res.cursor}`);
+      return 0;
+    }
+    const tier = getStringFlag(parsed, 'tier') as 'L0' | 'L1' | 'L2' | undefined;
+    const unackedOnly = hasFlag(parsed, 'unacked');
+    const limit = getNumberFlag(parsed, 'limit', 30) ?? 30;
+    const messages = listOutboxMessages(db, {
+      ...(tier ? { tier } : {}),
+      unackedOnly,
+      limit,
+    });
+    const summary = getOutboxUnreadSummary(db);
+    emitOutput(io, jsonMode, { messages, summary }, () =>
+      messages.length === 0
+        ? `Outbox empty (cursor=${summary.latestCursor}).`
+        : formatTable(
+            ['Cursor', 'Tier', 'Status', 'Category', 'Title', 'ID'],
+            messages.map((m) => [
+              String(m.deliveryCursor),
+              m.tier,
+              m.status,
+              m.category,
+              m.title.slice(0, 48),
+              m.id,
+            ]),
+          ),
+    );
+    return 0;
   } finally {
     db.close();
   }

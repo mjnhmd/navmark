@@ -24,6 +24,7 @@ import {
   type MaintenanceRunner,
 } from '../domain/maintenance.js';
 import { pruneExpiredRunContexts } from '../domain/runContext.js';
+import { dispatchPendingOutbox } from '../domain/outbox.js';
 import { drainPendingBlindEvaluations } from '../domain/sessionEval.js';
 import {
   createPluginContext,
@@ -297,6 +298,14 @@ export function startMaintenanceScheduler(
           triggerSource: 'poll',
           limit: 15,
         });
+      }
+
+      if (!stopped) {
+        try {
+          dispatchPendingOutbox(db);
+        } catch {
+          // ignore on minimal fixtures without outbox_message
+        }
       }
     } catch {
       // plugin boundary isolates individual adapter errors

@@ -135,6 +135,7 @@ export async function searchHistory(
       cwd: params.cwd,
       harness: params.harness,
       limit: params.limit,
+      contextTurns: params.contextTurns,
       includeReviews: params.includeReviews,
       autoSync: params.autoSync,
       homeDir,

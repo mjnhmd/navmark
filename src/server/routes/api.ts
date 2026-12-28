@@ -138,6 +138,15 @@ import {
   type ObservationState,
 } from '../../domain/observations.js';
 import {
+  ackOutboxMessage,
+  ackOutboxUpToCursor,
+  dispatchPendingOutbox,
+  enqueueOutboxMessage,
+  getOutboxUnreadSummary,
+  listOutboxMessages,
+  listRecentPastMessages,
+} from '../../domain/outbox.js';
+import {
   getItemPlainBrief,
   refreshItemPlainBrief,
 } from '../../domain/plainBrief.js';
@@ -2141,6 +2150,109 @@ export function createApiRoutes(db: Db): Hono {
   api.delete('/root-causes/:id', (c) => {
     const id = parseIntegerParam(c.req.param('id'), 'Root cause ID');
     return c.json(deleteDraftRootCause(db, id));
+  });
+
+  // ------------------------------------------------------------------ Outbox (L0/L1/L2 Gate)
+
+  api.get('/outbox', (c) => {
+    const tier = c.req.query('tier')?.trim() as 'L0' | 'L1' | 'L2' | undefined;
+    const status = c.req.query('status')?.trim() as
+      | 'pending'
+      | 'dispatched'
+      | 'acked'
+      | 'suppressed'
+      | 'expired'
+      | undefined;
+    const itemId = c.req.query('itemId')?.trim() || undefined;
+    const projectKey = c.req.query('projectKey')?.trim() || undefined;
+    const rawCursor = c.req.query('sinceCursor');
+    const sinceCursor = rawCursor !== undefined && rawCursor !== '' ? Number(rawCursor) : undefined;
+    const unackedOnly = c.req.query('unackedOnly') === '1' || c.req.query('unackedOnly') === 'true';
+    const limit = parseLimit(c.req.query('limit'), 50);
+    return c.json({
+      messages: listOutboxMessages(db, {
+        ...(tier ? { tier } : {}),
+        ...(status ? { status } : {}),
+        ...(itemId ? { itemId } : {}),
+        ...(projectKey ? { projectKey } : {}),
+        ...(sinceCursor !== undefined && Number.isFinite(sinceCursor) ? { sinceCursor } : {}),
+        unackedOnly,
+        limit,
+      }),
+      summary: getOutboxUnreadSummary(
+        db,
+        sinceCursor !== undefined && Number.isFinite(sinceCursor) ? sinceCursor : 0,
+      ),
+    });
+  });
+
+  api.get('/outbox/summary', (c) => {
+    const rawCursor = c.req.query('sinceCursor');
+    const sinceCursor = rawCursor !== undefined && rawCursor !== '' ? Number(rawCursor) : 0;
+    return c.json(getOutboxUnreadSummary(db, Number.isFinite(sinceCursor) ? sinceCursor : 0));
+  });
+
+  api.get('/outbox/past', (c) => {
+    const topicFingerprint = c.req.query('topicFingerprint')?.trim() || undefined;
+    const limit = parseLimit(c.req.query('limit'), 30);
+    return c.json({
+      pastMessages: listRecentPastMessages(db, { topicFingerprint, limit }),
+    });
+  });
+
+  api.post('/outbox', async (c) => {
+    const body = await readJson(c);
+    const tier = requiredString(body, 'tier') as 'L0' | 'L1' | 'L2';
+    const category = (optionalString(body, 'category') ?? 'progress_card') as
+      | 'approval_request'
+      | 'decision_fork'
+      | 'delivery_ready'
+      | 'daily_brief'
+      | 'progress_card'
+      | 'patrol_alert'
+      | 'internal';
+    const title = requiredString(body, 'title');
+    const msgBody = requiredString(body, 'body');
+    const res = enqueueOutboxMessage(db, {
+      dedupKey: optionalString(body, 'dedupKey') ?? undefined,
+      tier,
+      category,
+      title,
+      body: msgBody,
+      drilldownRef: optionalString(body, 'drilldownRef') ?? undefined,
+      itemId: optionalString(body, 'itemId') ?? undefined,
+      sessionId: optionalString(body, 'sessionId') ?? undefined,
+      projectKey: optionalString(body, 'projectKey') ?? undefined,
+    });
+    return c.json(res, res.deduplicated ? 200 : 201);
+  });
+
+  api.post('/outbox/:id/ack', async (c) => {
+    const body = await readJson(c).catch(() => ({} as Body));
+    const message = ackOutboxMessage(db, c.req.param('id'), {
+      actor: optionalString(body, 'actor') ?? 'human',
+      device: optionalString(body, 'device') ?? 'web',
+    });
+    return c.json({ message });
+  });
+
+  api.post('/outbox/ack-cursor', async (c) => {
+    const body = await readJson(c);
+    const cursor = optionalNumber(body, 'cursor');
+    if (cursor === undefined) throw new ValidationError('cursor is required');
+    const rawTier = optionalString(body, 'tier');
+    const tier = rawTier === 'L1' || rawTier === 'L2' ? rawTier : undefined;
+    return c.json(
+      ackOutboxUpToCursor(db, cursor, {
+        actor: optionalString(body, 'actor') ?? 'human',
+        device: optionalString(body, 'device') ?? 'web',
+        tier,
+      }),
+    );
+  });
+
+  api.post('/outbox/dispatch', (c) => {
+    return c.json(dispatchPendingOutbox(db));
   });
 
   // ------------------------------------------------------------------ Collector & Export

@@ -605,6 +605,57 @@ export async function buildRunContextTree(
       : `## Reproduction Steps\n\n${reproText}`
     : '';
 
+  // Separate confirmed decisions from open questions/explored options so agents do not
+  // resurrect already-rejected approaches and open questions never get crowded out by rules.
+  const confirmedDecisionLines: string[] = [];
+  const openQuestionLines: string[] = [];
+  if (detail?.acceptance?.trim()) {
+    confirmedDecisionLines.push(`- Acceptance: ${safe(detail.acceptance).replace(/\s+/g, ' ').slice(0, 140)}`);
+  }
+  for (const rc of detail?.rootCauses ?? []) {
+    if (rc.state === 'confirmed' || rc.state === 'auto_verified') {
+      confirmedDecisionLines.push(
+        `- Confirmed root cause (${safe(rc.category)}): ${safe(rc.mechanism).replace(/\s+/g, ' ').slice(0, 140)}`,
+      );
+    }
+  }
+  if (detail?.blockedReason?.trim()) {
+    openQuestionLines.push(`- Blocker: ${safe(detail.blockedReason).replace(/\s+/g, ' ').slice(0, 140)}`);
+  }
+  try {
+    const openNotes = db
+      .prepare<{ title: string; question: string }>(
+        `SELECT title, question
+           FROM tuning_note
+          WHERE status = 'open'
+            AND category IN ('decision_blocker', 'release_rule', 'worktree_policy', 'project_mapping')
+          ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC,
+                   updated_at DESC
+          LIMIT 3`,
+      )
+      .all();
+    for (const note of openNotes) {
+      openQuestionLines.push(
+        `- Pending decision: ${safe(note.title).slice(0, 72)} (${safe(note.question).slice(0, 80)})`,
+      );
+    }
+  } catch {
+    // ignore minimal fixtures without tuning_note
+  }
+
+  const decisionBoundarySection =
+    confirmedDecisionLines.length > 0 || openQuestionLines.length > 0
+      ? [
+          '## Decisions & Open Questions',
+          ...(confirmedDecisionLines.length > 0
+            ? ['### Confirmed Decisions', ...confirmedDecisionLines]
+            : []),
+          ...(openQuestionLines.length > 0
+            ? ['### Open Questions / Blockers (Do Not Assume Resolved)', ...openQuestionLines]
+            : []),
+        ].join('\n')
+      : '';
+
   const taskMarkdown = [
     taskHeading,
     '',
@@ -640,6 +691,7 @@ export async function buildRunContextTree(
     descriptionSection,
     reproSection,
     detail?.acceptance ? `## Acceptance Criteria\n\n${safe(detail.acceptance)}` : '',
+    decisionBoundarySection,
     extracted.strippedTaskNote ? `## Session Instructions\n\n${safe(extracted.strippedTaskNote)}` : '',
     trustedCommandsLines,
     verificationSection,
@@ -854,10 +906,38 @@ export async function buildRunContextTree(
             .join(', ')}`,
         ]
       : []),
-    ...(ruleSelection.inlinePromptBlock ? ['', ruleSelection.inlinePromptBlock] : []),
   ];
 
-  let missionPrompt = missionLines.join('\n');
+  // Reserve a guaranteed 30% character floor of the remaining MISSION budget for open questions /
+  // blockers so accumulated guardrail rules (<=70%) can never crowd out pending decisions.
+  const baseMission = missionLines.join('\n');
+  const tailBudget = Math.max(0, MISSION_MAX_CHARS - baseMission.length - 4);
+  const openQRaw =
+    openQuestionLines.length > 0
+      ? ['## Open Questions / Blockers', ...openQuestionLines].join('\n')
+      : '';
+  const rulesRaw = ruleSelection.inlinePromptBlock || '';
+
+  let reservedOpenQ = '';
+  let reservedRules = '';
+  if (openQRaw && rulesRaw && tailBudget > 80) {
+    const openQFloor = Math.max(120, Math.floor(tailBudget * 0.3));
+    const openQAlloc = Math.min(openQRaw.length, Math.max(openQFloor, tailBudget - rulesRaw.length));
+    const rulesAlloc = Math.max(0, tailBudget - openQAlloc - 2);
+    reservedOpenQ =
+      openQRaw.length <= openQAlloc ? openQRaw : `${openQRaw.slice(0, Math.max(1, openQAlloc - 1))}…`;
+    reservedRules =
+      rulesAlloc > 32
+        ? rulesRaw.length <= rulesAlloc
+          ? rulesRaw
+          : `${rulesRaw.slice(0, Math.max(1, rulesAlloc - 1))}…`
+        : '';
+  } else {
+    reservedOpenQ = openQRaw;
+    reservedRules = rulesRaw;
+  }
+
+  let missionPrompt = [baseMission, reservedRules, reservedOpenQ].filter(Boolean).join('\n\n');
   if (missionPrompt.length > MISSION_MAX_CHARS) {
     missionPrompt = `${missionPrompt.slice(0, MISSION_MAX_CHARS - 48)}\n(See TASK.md & RULES_INDEX.md in context dir)`;
   }

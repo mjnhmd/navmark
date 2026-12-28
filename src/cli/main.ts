@@ -29,6 +29,7 @@ import {
   runExportCommand,
   runInternalDrainCommand,
   runMigrateFromPpmCommand,
+  runOutboxCommand,
   runPluginsCommand,
   runTrackerCommand,
   runWorktreeCommand,
@@ -74,6 +75,7 @@ Repositories, Knowledge & Session History:
   eval <subcommand>       Inspect/run session evaluations, cross-model blind review & outcomes
 
 Plugins, Migration & Maintenance:
+  outbox <subcommand>     Inspect, dispatch, or ack L0/L1/L2 outbox messages (list, summary, ack, ack-cursor, dispatch)
   plugins <subcommand>    Inspect, scaffold, or validate plugins (list, init <dir>, check [dir])
   tracker <subcommand>    Preview or post tracker progress comments (comment, history)
   doctor [--repair]       Verify SQLite driver, agent surfaces, repo zero-intrusion & self-heal
@@ -165,6 +167,8 @@ export async function runCli(
         return await runExpCommand(subParsed, io);
       case 'eval':
         return await runEvalCommand(subParsed, io);
+      case 'outbox':
+        return await runOutboxCommand(subParsed, io);
       case 'plugins':
         return await runPluginsCommand(subParsed, io);
       case 'tracker':

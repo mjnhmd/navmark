@@ -792,6 +792,7 @@ export async function executeMcpTool(
         projectKey,
         cwd: inferred?.checkoutRoot ?? argCwd,
         limit: 5,
+        contextTurns: 1,
         homeDir: env.userHome ?? homedir(),
         autoSync: false,
       });
@@ -803,6 +804,16 @@ export async function executeMcpTool(
         gitBranch: h.session.gitBranch,
         updated: h.session.updated,
         snippet: redactText(h.snippets.join(' … ')),
+        ...(h.surroundingTurns?.length
+          ? {
+              surroundingTurns: h.surroundingTurns.map((t) => ({
+                ordinal: t.ordinal,
+                role: t.role,
+                isMatch: t.isMatch,
+                excerpt: redactText(t.excerpt).slice(0, 180),
+              })),
+            }
+          : {}),
       }));
     }
 

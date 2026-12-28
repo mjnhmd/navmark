@@ -33,6 +33,7 @@ import type {
   HistorySearchHit,
   HistorySearchResult,
   HistorySessionRef,
+  HistorySurroundingTurn,
 } from '../shared/types.js';
 import {
   BUILTIN_HISTORY_ADAPTERS,
@@ -49,6 +50,8 @@ export interface HistorySearchOptions {
   cwd?: string | null;
   harness?: string | null;
   limit?: number;
+  /** Number of adjacent turns (`[ordinal - N, ordinal + N]`) to fetch around the top match per session (default 1, max 3, 0 disables). */
+  contextTurns?: number;
   includeReviews?: boolean;
   homeDir?: string;
   extraAdapters?: readonly HistoryAdapter[];
@@ -541,17 +544,80 @@ export async function searchHistory(
   const selectedMsgIds = topGroups.flatMap((g) => g.topMessageIds);
   const hydratedMessages = new Map<
     number,
-    { id: number; content_redacted: string; command_text: string | null }
+    {
+      id: number;
+      harness: string;
+      session_id: string;
+      ordinal: number;
+      content_redacted: string;
+      command_text: string | null;
+    }
   >();
   if (selectedMsgIds.length > 0) {
     const placeholders = selectedMsgIds.map(() => '?').join(',');
     const msgRows = historyDb
-      .prepare<{ id: number; content_redacted: string; command_text: string | null }>(
-        `SELECT id, content_redacted, command_text FROM history_message WHERE id IN (${placeholders})`,
+      .prepare<{
+        id: number;
+        harness: string;
+        session_id: string;
+        ordinal: number;
+        content_redacted: string;
+        command_text: string | null;
+      }>(
+        `SELECT id, harness, session_id, ordinal, content_redacted, command_text FROM history_message WHERE id IN (${placeholders})`,
       )
       .all(...selectedMsgIds);
     for (const row of msgRows) {
       hydratedMessages.set(row.id, row);
+    }
+  }
+
+  // Batch-fetch adjacent `[ordinal - contextTurns, ordinal + contextTurns]` turns for top hits
+  // so callers never read an initial proposal while missing the immediate user veto in the next turn.
+  const contextTurns = Math.min(Math.max(Math.floor(options.contextTurns ?? 1), 0), 3);
+  const surroundingBySession = new Map<string, HistorySurroundingTurn[]>();
+  if (contextTurns > 0 && topGroups.length > 0) {
+    const windowQuery = historyDb.prepare<{
+      ordinal: number;
+      role: string;
+      kind: 'message' | 'command' | 'error_fix';
+      content_redacted: string;
+      command_text: string | null;
+      timestamp: string | null;
+    }>(
+      `SELECT ordinal, role, kind, content_redacted, command_text, timestamp
+         FROM history_message
+        WHERE harness = ?
+          AND session_id = ?
+          AND ordinal BETWEEN ? AND ?
+        ORDER BY ordinal ASC`,
+    );
+    for (const grp of topGroups) {
+      const primaryId = grp.topMessageIds[0];
+      const primary = primaryId !== undefined ? hydratedMessages.get(primaryId) : undefined;
+      if (!primary) continue;
+      const minOrd = Math.max(0, primary.ordinal - contextTurns);
+      const maxOrd = primary.ordinal + contextTurns;
+      const rows = windowQuery.all(grp.harness, grp.sessionId, minOrd, maxOrd);
+      if (rows.length > 0) {
+        surroundingBySession.set(
+          `${grp.harness}:${grp.sessionId}`,
+          rows.map((r) => {
+            const rawText = r.command_text
+              ? `$ ${r.command_text}${r.content_redacted ? ` — ${r.content_redacted}` : ''}`
+              : r.content_redacted;
+            const clean = redactCredentials(rawText.replace(/\s+/g, ' ').trim());
+            return {
+              ordinal: r.ordinal,
+              role: r.role,
+              kind: r.kind,
+              excerpt: clean.length > 220 ? `${clean.slice(0, 219)}…` : clean,
+              isMatch: r.ordinal === primary.ordinal,
+              time: r.timestamp,
+            };
+          }),
+        );
+      }
     }
   }
 
@@ -576,11 +642,13 @@ export async function searchHistory(
       if (snippet && !snippets.includes(snippet)) snippets.push(snippet);
     }
     const ref = toSessionRef(sRow);
+    const surroundingTurns = surroundingBySession.get(key);
     finalHits.push({
       session: ref,
       title: ref.title,
       count: grp.count,
       snippets,
+      ...(surroundingTurns && surroundingTurns.length > 0 ? { surroundingTurns } : {}),
       score: Number(grp.bestScore.toFixed(4)),
       tier: grp.tier,
       messagesTotal: sRow.message_count,

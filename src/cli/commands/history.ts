@@ -46,6 +46,7 @@ export async function runHistoryCommand(parsed: ParsedArgs, io: CliIo): Promise<
         projectKey: getStringFlag(parsed, 'project'),
         harness: getStringFlag(parsed, 'harness'),
         limit: getNumberFlag(parsed, 'limit', 15) ?? 15,
+        contextTurns: getNumberFlag(parsed, 'context', 1) ?? 1,
         includeReviews: hasFlag(parsed, 'include-reviews'),
         options: { mainDb: db },
       });

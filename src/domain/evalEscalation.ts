@@ -47,6 +47,7 @@ import {
 import { saveItemRelation } from './itemRelations.js';
 import { createItem, findItem, updateItem } from './items.js';
 import { parseUnifiedDiffAddedLines } from './evalSnapshot.js';
+import { enqueueOutboxSafe } from './outbox.js';
 import { redactText } from './projectKey.js';
 import { computeFindingIdentityKey, getSessionEvalDetail, submitFindingFeedback } from './sessionEval.js';
 import { getSessionEvalById } from './sessionHarvest.js';
@@ -507,6 +508,15 @@ export function reconcileEscalationVerdicts(
 
     if (isFalsePositive) {
       falsePositives += 1;
+      enqueueOutboxSafe(db, {
+        dedupKey: `eval_fp_reconcile:${sourceEvalId}:${itemId}`,
+        tier: 'L0',
+        category: 'internal',
+        title: `Reconciled false-positive escalation ${itemId}`,
+        body: evidence.slice(0, 200),
+        itemId,
+        sessionId: row.session_id,
+      });
       // Close the Bug: a verified false positive must not stay open forever.
       const item = findItem(db, itemId);
       if (item && item.status !== 'released') {
@@ -1130,6 +1140,17 @@ export async function escalateEvalFindingsToBug(
       findings: allRefs,
     },
     status: 'ok',
+  });
+  enqueueOutboxSafe(db, {
+    dedupKey: `eval_escalate:${evalRec.id}:${bugItem.id}`,
+    tier: 'L1',
+    category: 'progress_card',
+    title: `Eval finding tracked as ${bugItem.id}`,
+    body: `${bugFields.title}${dispatchedSessionId ? ' (verification session dispatched)' : ''}`,
+    drilldownRef: `item:${bugItem.id}`,
+    itemId: bugItem.id,
+    sessionId: dispatchedSessionId,
+    projectKey,
   });
 
   return {

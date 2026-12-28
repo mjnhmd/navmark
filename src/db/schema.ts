@@ -9,7 +9,7 @@
  * IMPORTANT (`SQLITE_DQS=0` compliance): All string literals in SQL MUST use single quotes `'...'`.
  */
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 export const HISTORY_SCHEMA_VERSION = 2;
 
 export interface Migration {
@@ -497,16 +497,18 @@ CREATE INDEX IF NOT EXISTS item_relation_source_idx ON item_relation(source_item
 CREATE INDEX IF NOT EXISTS item_relation_target_idx ON item_relation(target_item_id);
 
 CREATE TABLE IF NOT EXISTS item_plain_brief (
-  item_id        TEXT PRIMARY KEY REFERENCES item(id) ON DELETE CASCADE,
-  source_digest  TEXT NOT NULL,
-  situation      TEXT NOT NULL DEFAULT '',
-  symptom        TEXT NOT NULL DEFAULT '',
-  cause          TEXT NOT NULL DEFAULT '',
-  fix            TEXT NOT NULL DEFAULT '',
-  key_facts_json TEXT NOT NULL DEFAULT '[]',
-  source         TEXT NOT NULL DEFAULT 'fallback' CHECK (source IN ('ai', 'fallback', 'plugin')),
-  model          TEXT,
-  generated_at   TEXT NOT NULL
+  item_id                  TEXT PRIMARY KEY REFERENCES item(id) ON DELETE CASCADE,
+  source_digest            TEXT NOT NULL,
+  situation                TEXT NOT NULL DEFAULT '',
+  symptom                  TEXT NOT NULL DEFAULT '',
+  cause                    TEXT NOT NULL DEFAULT '',
+  fix                      TEXT NOT NULL DEFAULT '',
+  key_facts_json           TEXT NOT NULL DEFAULT '[]',
+  confirmed_decisions_json TEXT NOT NULL DEFAULT '[]',
+  explored_options_json    TEXT NOT NULL DEFAULT '[]',
+  source                   TEXT NOT NULL DEFAULT 'fallback' CHECK (source IN ('ai', 'fallback', 'plugin')),
+  model                    TEXT,
+  generated_at             TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS item_history_link (
@@ -1178,6 +1180,48 @@ CREATE TABLE IF NOT EXISTS metric_event (
 );
 CREATE INDEX IF NOT EXISTS metric_event_kind_time_idx
   ON metric_event(kind, created_at DESC, project_key);
+
+-- ---------------------------------------------------------------- Lightweight Outbox & Past Messages (Schema v6)
+
+CREATE TABLE IF NOT EXISTS outbox_message (
+  id                TEXT PRIMARY KEY,
+  dedup_key         TEXT UNIQUE,
+  tier              TEXT NOT NULL CHECK (tier IN ('L0','L1','L2')),
+  category          TEXT NOT NULL CHECK (category IN ('approval_request','decision_fork','delivery_ready','daily_brief','progress_card','patrol_alert','internal')),
+  title             TEXT NOT NULL,
+  body              TEXT NOT NULL,
+  drilldown_ref     TEXT,
+  item_id           TEXT REFERENCES item(id) ON DELETE SET NULL,
+  session_id        TEXT REFERENCES agent_session(session_id) ON DELETE SET NULL,
+  project_key       TEXT,
+  topic_fingerprint TEXT NOT NULL DEFAULT '',
+  content_digest    TEXT NOT NULL DEFAULT '',
+  payload_json      TEXT NOT NULL DEFAULT '{}',
+  status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','dispatched','acked','suppressed','expired')),
+  suppressed_reason TEXT,
+  delivery_cursor   INTEGER NOT NULL DEFAULT 0,
+  acked_by          TEXT,
+  acked_device      TEXT,
+  acked_at          TEXT,
+  dispatched_at     TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_message_status_idx ON outbox_message(status, tier, created_at DESC);
+CREATE INDEX IF NOT EXISTS outbox_message_cursor_idx ON outbox_message(delivery_cursor DESC);
+CREATE INDEX IF NOT EXISTS outbox_message_item_idx ON outbox_message(item_id) WHERE item_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS outbox_past_message (
+  id                INTEGER PRIMARY KEY,
+  topic_fingerprint TEXT NOT NULL,
+  content_digest    TEXT NOT NULL,
+  tier              TEXT NOT NULL CHECK (tier IN ('L0','L1','L2')),
+  summary           TEXT NOT NULL,
+  outbox_id         TEXT REFERENCES outbox_message(id) ON DELETE SET NULL,
+  sent_at           TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_past_topic_idx ON outbox_past_message(topic_fingerprint, sent_at DESC);
+CREATE INDEX IF NOT EXISTS outbox_past_sent_idx ON outbox_past_message(sent_at DESC);
 `;
 
 const SESSION_EVAL_V2_TABLES_SQL = `
@@ -1331,6 +1375,48 @@ CREATE TABLE IF NOT EXISTS metric_event (
 );
 CREATE INDEX IF NOT EXISTS metric_event_kind_time_idx
   ON metric_event(kind, created_at DESC, project_key);
+
+-- ---------------------------------------------------------------- Lightweight Outbox & Past Messages (Schema v6)
+
+CREATE TABLE IF NOT EXISTS outbox_message (
+  id                TEXT PRIMARY KEY,
+  dedup_key         TEXT UNIQUE,
+  tier              TEXT NOT NULL CHECK (tier IN ('L0','L1','L2')),
+  category          TEXT NOT NULL CHECK (category IN ('approval_request','decision_fork','delivery_ready','daily_brief','progress_card','patrol_alert','internal')),
+  title             TEXT NOT NULL,
+  body              TEXT NOT NULL,
+  drilldown_ref     TEXT,
+  item_id           TEXT REFERENCES item(id) ON DELETE SET NULL,
+  session_id        TEXT REFERENCES agent_session(session_id) ON DELETE SET NULL,
+  project_key       TEXT,
+  topic_fingerprint TEXT NOT NULL DEFAULT '',
+  content_digest    TEXT NOT NULL DEFAULT '',
+  payload_json      TEXT NOT NULL DEFAULT '{}',
+  status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','dispatched','acked','suppressed','expired')),
+  suppressed_reason TEXT,
+  delivery_cursor   INTEGER NOT NULL DEFAULT 0,
+  acked_by          TEXT,
+  acked_device      TEXT,
+  acked_at          TEXT,
+  dispatched_at     TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_message_status_idx ON outbox_message(status, tier, created_at DESC);
+CREATE INDEX IF NOT EXISTS outbox_message_cursor_idx ON outbox_message(delivery_cursor DESC);
+CREATE INDEX IF NOT EXISTS outbox_message_item_idx ON outbox_message(item_id) WHERE item_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS outbox_past_message (
+  id                INTEGER PRIMARY KEY,
+  topic_fingerprint TEXT NOT NULL,
+  content_digest    TEXT NOT NULL,
+  tier              TEXT NOT NULL CHECK (tier IN ('L0','L1','L2')),
+  summary           TEXT NOT NULL,
+  outbox_id         TEXT REFERENCES outbox_message(id) ON DELETE SET NULL,
+  sent_at           TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_past_topic_idx ON outbox_past_message(topic_fingerprint, sent_at DESC);
+CREATE INDEX IF NOT EXISTS outbox_past_sent_idx ON outbox_past_message(sent_at DESC);
 `;
 
 const DOC_FTS_V4_TABLES_SQL = `
@@ -1350,6 +1436,48 @@ CREATE VIRTUAL TABLE doc_chunk_fts_trigram USING fts5 (
   body,
   tokenize = 'trigram'
 );
+`;
+
+const OUTBOX_V6_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS outbox_message (
+  id                TEXT PRIMARY KEY,
+  dedup_key         TEXT UNIQUE,
+  tier              TEXT NOT NULL CHECK (tier IN ('L0','L1','L2')),
+  category          TEXT NOT NULL CHECK (category IN ('approval_request','decision_fork','delivery_ready','daily_brief','progress_card','patrol_alert','internal')),
+  title             TEXT NOT NULL,
+  body              TEXT NOT NULL,
+  drilldown_ref     TEXT,
+  item_id           TEXT REFERENCES item(id) ON DELETE SET NULL,
+  session_id        TEXT REFERENCES agent_session(session_id) ON DELETE SET NULL,
+  project_key       TEXT,
+  topic_fingerprint TEXT NOT NULL DEFAULT '',
+  content_digest    TEXT NOT NULL DEFAULT '',
+  payload_json      TEXT NOT NULL DEFAULT '{}',
+  status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','dispatched','acked','suppressed','expired')),
+  suppressed_reason TEXT,
+  delivery_cursor   INTEGER NOT NULL DEFAULT 0,
+  acked_by          TEXT,
+  acked_device      TEXT,
+  acked_at          TEXT,
+  dispatched_at     TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_message_status_idx ON outbox_message(status, tier, created_at DESC);
+CREATE INDEX IF NOT EXISTS outbox_message_cursor_idx ON outbox_message(delivery_cursor DESC);
+CREATE INDEX IF NOT EXISTS outbox_message_item_idx ON outbox_message(item_id) WHERE item_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS outbox_past_message (
+  id                INTEGER PRIMARY KEY,
+  topic_fingerprint TEXT NOT NULL,
+  content_digest    TEXT NOT NULL,
+  tier              TEXT NOT NULL CHECK (tier IN ('L0','L1','L2')),
+  summary           TEXT NOT NULL,
+  outbox_id         TEXT REFERENCES outbox_message(id) ON DELETE SET NULL,
+  sent_at           TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_past_topic_idx ON outbox_past_message(topic_fingerprint, sent_at DESC);
+CREATE INDEX IF NOT EXISTS outbox_past_sent_idx ON outbox_past_message(sent_at DESC);
 `;
 
 export const MIGRATIONS: readonly Migration[] = [
@@ -1405,6 +1533,25 @@ export const MIGRATIONS: readonly Migration[] = [
     description: 'Add is_cross_repo column to rule_evaluation for cross-repo Darwinian attribution protection',
     guard: { table: 'rule_evaluation', column: 'is_cross_repo' },
     sql: `ALTER TABLE rule_evaluation ADD COLUMN is_cross_repo INTEGER NOT NULL DEFAULT 0;`,
+  },
+  {
+    version: 6,
+    description: 'Create lightweight outbox_message and outbox_past_message tables for L0/L1/L2 interruption gating',
+    sql: OUTBOX_V6_TABLES_SQL,
+  },
+  {
+    version: 6,
+    description: 'Add confirmed_decisions_json to item_plain_brief to separate settled decisions from explored options',
+    requiresTable: 'item_plain_brief',
+    guard: { table: 'item_plain_brief', column: 'confirmed_decisions_json' },
+    sql: `ALTER TABLE item_plain_brief ADD COLUMN confirmed_decisions_json TEXT NOT NULL DEFAULT '[]';`,
+  },
+  {
+    version: 6,
+    description: 'Add explored_options_json to item_plain_brief to separate explored hypotheses from settled decisions',
+    requiresTable: 'item_plain_brief',
+    guard: { table: 'item_plain_brief', column: 'explored_options_json' },
+    sql: `ALTER TABLE item_plain_brief ADD COLUMN explored_options_json TEXT NOT NULL DEFAULT '[]';`,
   },
 ];
 

@@ -42,6 +42,7 @@ import {
 import { recoverRunningDocDigests } from './docDigest.js';
 import { refreshHistory, type HistoryRefreshResult } from './history.js';
 import { redactText } from './projectKey.js';
+import { enqueueOutboxSafe } from './outbox.js';
 import { enforceRuleDarwinism } from './ruleAttribution.js';
 
 export type SelfHealTrigger = 'schedule' | 'maintenance' | 'manual' | 'startup';
@@ -553,6 +554,15 @@ export async function runSelfHealPatrol(
         contextText: integrity.messages.join('\n'),
         question: 'Run `navmark backup` / `navmark export` and inspect database integrity.',
         injectToAi: false,
+      });
+      enqueueOutboxSafe(db, {
+        dedupKey: `self_heal:sqlite_integrity:${sig}`,
+        tier: 'L2',
+        category: 'patrol_alert',
+        title: 'SQLite integrity check requires attention',
+        body: `${integrity.messages[0] ?? 'PRAGMA quick_check failed'}. Run navmark backup/doctor to inspect.`,
+        drilldownRef: 'doctor',
+        topicFingerprint: `self_heal:sqlite_integrity:${sig}`,
       });
       writeCooldowns(db, [...cooldowns, { signature: sig, at: startedAt, noteId: note.id }]);
       escalatedCount += 1;
