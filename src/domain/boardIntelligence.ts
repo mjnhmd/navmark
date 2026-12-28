@@ -27,11 +27,12 @@ import type {
   PluginContext,
 } from '../shared/pluginSdk.js';
 import { listAgentSessions } from './agentSessions.js';
-import { aiConfigOf, createAiTransport, TokenBudgetExceededError } from './aiProvider.js';
+import { aiConfigOf, createAiTransport, TokenBudgetExceededError, UpstreamQuotaExceededError } from './aiProvider.js';
 import {
   activeTuningPoliciesPromptBlock,
   finishAutomationRun,
   isDailyTokenBudgetExceeded,
+  isUpstreamQuotaTripped,
   recordAutomationStep,
   startAutomationRun,
 } from './automationAudit.js';
@@ -706,6 +707,31 @@ export async function evolveBoardIntelligence(
   });
   const sessions = listAgentSessions(db, { limit: 40 });
 
+  const openItemTokens = new Set<string>();
+  for (const item of openItems) {
+    openItemTokens.add(item.id.toLowerCase());
+    if (item.trackerKey) openItemTokens.add(item.trackerKey.toLowerCase());
+    for (const pk of item.projectKeys ?? []) {
+      const repo = pk.split('/').pop()?.toLowerCase();
+      if (repo && repo.length >= 4) openItemTokens.add(repo);
+    }
+  }
+  const LIFECYCLE_CUE_RE =
+    /\b(merged?|released?|deploy(?:ed)?|hotfix|rollback|qa|verified?|prod(?:uction)?|staging|pr\s*#?\d+|mr\s*!?\d+)\b|上线|发版|合入|合并|提测|回归|修复|已修|通过测试|验证通过/i;
+  const relevantInboxSignals = inboxSignals.filter((s) => {
+    const text = s.contentText || '';
+    if (!text) return false;
+    const lower = text.toLowerCase();
+    for (const tok of openItemTokens) {
+      if (lower.includes(tok)) return true;
+    }
+    return LIFECYCLE_CUE_RE.test(text);
+  });
+  const openItemIdSet = new Set(openItems.map((i) => i.id));
+  const relevantSessions = sessions
+    .filter((s) => (s.itemId !== null && openItemIdSet.has(s.itemId)) || s.settled)
+    .slice(0, 15);
+
   const evalDigest = createHash('sha256')
     .update(
       JSON.stringify({
@@ -714,10 +740,11 @@ export async function evolveBoardIntelligence(
           p: g.projectKey,
           m: g.mergedBranches,
           t: g.recentTags.map((t) => t.tag),
+          h: g.recentCommits[0]?.sha ?? '',
         })),
-        sigCount: inboxSignals.length,
-        lastSig: inboxSignals[0]?.tsMs ?? 0,
-        sessions: sessions.slice(0, 15).map((s) => `${s.sessionId}:${s.status}:${s.settled}`),
+        relSigCount: relevantInboxSignals.length,
+        lastRelSig: relevantInboxSignals[0]?.tsMs ?? 0,
+        sessions: relevantSessions.map((s) => `${s.sessionId}:${s.status}:${s.settled}`),
       }),
     )
     .digest('hex')
@@ -763,7 +790,10 @@ export async function evolveBoardIntelligence(
   }
 
   let budgetExceeded = false;
-  if (triggerSource === 'poll' && isDailyTokenBudgetExceeded(db, 'navmark_brain')) {
+  if (
+    triggerSource === 'poll' &&
+    (isDailyTokenBudgetExceeded(db, 'navmark_brain') || isUpstreamQuotaTripped(db))
+  ) {
     budgetExceeded = true;
   } else {
     let transport = options.transport;
@@ -862,7 +892,9 @@ export async function evolveBoardIntelligence(
           }
         }
       } catch (err) {
-        if (err instanceof TokenBudgetExceededError) budgetExceeded = true;
+        if (err instanceof TokenBudgetExceededError || err instanceof UpstreamQuotaExceededError) {
+          budgetExceeded = true;
+        }
       }
     }
   }

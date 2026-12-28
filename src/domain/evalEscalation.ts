@@ -416,8 +416,9 @@ export function reconcileEscalationVerdicts(
       typeof meta.evalEscalationSourceEvalId === 'number' ? meta.evalEscalationSourceEvalId : null;
     if (!itemId || sourceEvalId === null) continue;
 
-    // The verification session reports its verdict through `navmark_item_checkpoint` progress.
-    const latestProgress = db
+    // The verification session reports its verdict through `navmark_item_checkpoint` progress
+    // (either with the structured prefix or natural-language confirmation of false positive).
+    const progressEntries = db
       .prepare<{ new_value: string | null }>(
         `SELECT new_value
            FROM item_revision
@@ -426,20 +427,47 @@ export function reconcileEscalationVerdicts(
           LIMIT 20`,
       )
       .all(itemId)
-      .map((r) => r.new_value ?? '')
-      .find(
-        (v) =>
-          v.startsWith(EVAL_VERDICT_FALSE_POSITIVE_PREFIX) ||
-          v.startsWith(EVAL_VERDICT_CONFIRMED_FIXED_PREFIX),
-      );
-    if (!latestProgress) continue;
+      .map((r) => r.new_value ?? '');
 
-    const isFalsePositive = latestProgress.startsWith(EVAL_VERDICT_FALSE_POSITIVE_PREFIX);
-    const evidence = latestProgress.slice(
-      isFalsePositive
-        ? EVAL_VERDICT_FALSE_POSITIVE_PREFIX.length
-        : EVAL_VERDICT_CONFIRMED_FIXED_PREFIX.length,
+    const FALSE_POSITIVE_NL_RE =
+      /(?:证实为|确认为|判定为|属于)[^。\n]{0,24}误报|不构成真实(?:代码)?(?:缺陷|Bug)|评委(?:漏看上下文|误判)[^。\n]{0,24}误报/i;
+    const NO_CODE_CHANGE_RE = /未修改任何代码|无代码改动|零编辑|未改动(?:业务)?代码|touch(?:ed)?\s+0\s+files/i;
+
+    let isFalsePositive: boolean | null = null;
+    let evidence = '';
+
+    const prefixed = progressEntries.find(
+      (v) =>
+        v.startsWith(EVAL_VERDICT_FALSE_POSITIVE_PREFIX) ||
+        v.startsWith(EVAL_VERDICT_CONFIRMED_FIXED_PREFIX),
     );
+    if (prefixed) {
+      isFalsePositive = prefixed.startsWith(EVAL_VERDICT_FALSE_POSITIVE_PREFIX);
+      evidence = prefixed.slice(
+        isFalsePositive
+          ? EVAL_VERDICT_FALSE_POSITIVE_PREFIX.length
+          : EVAL_VERDICT_CONFIRMED_FIXED_PREFIX.length,
+      );
+    } else {
+      const nlMatch = progressEntries.find(
+        (v) => FALSE_POSITIVE_NL_RE.test(v) && NO_CODE_CHANGE_RE.test(v),
+      );
+      if (nlMatch) {
+        isFalsePositive = true;
+        evidence = nlMatch.trim();
+      } else {
+        const sessReply = db
+          .prepare<{ last_assistant_message: string | null }>(
+            'SELECT last_assistant_message FROM agent_session WHERE session_id = ?',
+          )
+          .get(row.session_id)?.last_assistant_message;
+        if (sessReply && FALSE_POSITIVE_NL_RE.test(sessReply) && NO_CODE_CHANGE_RE.test(sessReply)) {
+          isFalsePositive = true;
+          evidence = sessReply.trim().slice(0, 400);
+        }
+      }
+    }
+    if (isFalsePositive === null) continue;
 
     // Mark reconciled first so a partial failure cannot loop forever on the same session.
     const nextMeta = { ...meta, evalEscalationVerdictReconciled: new Date().toISOString() };

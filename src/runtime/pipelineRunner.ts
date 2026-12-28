@@ -54,7 +54,7 @@ import {
 } from '../domain/inbox.js';
 import { nowIso } from '../domain/ids.js';
 import { redactText } from '../domain/projectKey.js';
-import { formatTrustedCommandLine, resolveProject } from '../domain/projects.js';
+import { formatTrustedCommandLine, resolveProject, resolveTrustedExecutable } from '../domain/projects.js';
 import { recordRuleInjections } from '../domain/ruleAttribution.js';
 import {
   buildRunContextTree,
@@ -265,8 +265,18 @@ function writeReadOnlyArtifact(rootDir: string, relPath: string, content: string
 const defaultExecTrustedCommand: TrustedCommandExecFn = (spec, opts) =>
   new Promise((done) => {
     const started = Date.now();
+    const resolved = resolveTrustedExecutable(spec.executable, opts.cwd);
+    if (resolved.missing) {
+      done({
+        exitCode: 127,
+        stdout: '',
+        stderr: `Trusted executable not found at ${resolved.resolvedPath} (cwd=${opts.cwd}); check project checkout or cwdRel`,
+        durationMs: Date.now() - started,
+      });
+      return;
+    }
     execFile(
-      spec.executable,
+      resolved.resolvedPath,
       spec.args,
       {
         cwd: opts.cwd,

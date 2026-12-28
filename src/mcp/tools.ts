@@ -42,6 +42,7 @@ import {
   getProjectTrustedCommands,
   listCheckouts,
   resolveProject,
+  resolveTrustedExecutable,
   syncFastProjectCache,
 } from '../domain/projects.js';
 import {
@@ -158,9 +159,19 @@ function execTrustedCommandSpec(
 ): Promise<{ exitCode: number; stdout: string; stderr: string; durationMs: number; executedCwd: string }> {
   const executedCwd = spec.cwdRel ? resolve(checkoutRoot, spec.cwdRel) : resolve(checkoutRoot);
   const started = Date.now();
+  const resolved = resolveTrustedExecutable(spec.executable, executedCwd);
+  if (resolved.missing) {
+    return Promise.resolve({
+      exitCode: 127,
+      stdout: '',
+      stderr: `Trusted executable not found at ${resolved.resolvedPath} (cwd=${executedCwd}); check project checkout or cwdRel`,
+      durationMs: Date.now() - started,
+      executedCwd,
+    });
+  }
   return new Promise((done) => {
     execFile(
-      spec.executable,
+      resolved.resolvedPath,
       spec.args,
       {
         cwd: executedCwd,

@@ -6,7 +6,14 @@
 import { randomUUID } from 'node:crypto';
 
 import { readMeta, withTx, writeMeta, type Db } from '../db/index.js';
-import type { AiBudgetCheck, AiTelemetryRecord, AiTelemetrySink, AiUsageSource } from './aiProvider.js';
+import {
+  upstreamCooldownKey,
+  type AiBudgetCheck,
+  type AiTelemetryRecord,
+  type AiTelemetrySink,
+  type AiUpstreamCooldownHit,
+  type AiUsageSource,
+} from './aiProvider.js';
 import { recordImplicitNegativeSample } from './correctionLoop.js';
 import { NotFoundError, ValidationError } from './errors.js';
 import { nowIso } from './ids.js';
@@ -339,14 +346,113 @@ export function compactNoisyAutomationLogs(db: Db, retainDays = 30): number {
   return info.changes;
 }
 
-const BULK_KNOWLEDGE_FEATURES = new Set([
+const LOW_PRIORITY_BACKGROUND_FEATURES = new Set([
   'knowledge_topic',
   'knowledge_digest',
   'knowledge_summary',
+  'board_lifecycle',
+  'board_workstream',
+  'experience_distill',
+  'experience_rules',
 ]);
+
+const UPSTREAM_QUOTA_COOLDOWNS_META_KEY = 'upstream_quota_cooldowns_json';
+
+interface StoredUpstreamCooldownEntry {
+  untilIso: string;
+  reason: string;
+}
+
+function readStoredUpstreamCooldowns(
+  db: Db,
+  nowMs = Date.now(),
+): Record<string, StoredUpstreamCooldownEntry> {
+  const raw = readMeta(db, UPSTREAM_QUOTA_COOLDOWNS_META_KEY);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const active: Record<string, StoredUpstreamCooldownEntry> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!v || typeof v !== 'object') continue;
+      const rec = v as { untilIso?: unknown; reason?: unknown };
+      if (typeof rec.untilIso !== 'string') continue;
+      const ts = Date.parse(rec.untilIso);
+      if (Number.isFinite(ts) && ts > nowMs) {
+        active[k] = {
+          untilIso: rec.untilIso,
+          reason: typeof rec.reason === 'string' ? rec.reason : 'Upstream quota exhausted',
+        };
+      }
+    }
+    return active;
+  } catch {
+    return {};
+  }
+}
+
+export function getActiveUpstreamQuotaCooldown(
+  db: Db,
+  baseUrl: string,
+  model: string,
+  nowMs = Date.now(),
+): AiUpstreamCooldownHit | null {
+  const map = readStoredUpstreamCooldowns(db, nowMs);
+  const hit = map[upstreamCooldownKey(baseUrl, model)];
+  if (!hit) return null;
+  return { blocked: true, untilIso: hit.untilIso, reason: hit.reason };
+}
+
+export function isUpstreamQuotaTripped(
+  db: Db,
+  params: { baseUrl?: string; model?: string; nowMs?: number } = {},
+): boolean {
+  const map = readStoredUpstreamCooldowns(db, params.nowMs ?? Date.now());
+  if (params.baseUrl && params.model) {
+    return Boolean(map[upstreamCooldownKey(params.baseUrl, params.model)]);
+  }
+  if (params.baseUrl) {
+    const prefix = `${params.baseUrl.trim().replace(/\/+$/, '').toLowerCase()}::`;
+    return Object.keys(map).some((k) => k.startsWith(prefix));
+  }
+  return Object.keys(map).length > 0;
+}
+
+export function tripStoredUpstreamQuotaCooldown(
+  db: Db,
+  input: { baseUrl: string; model: string; untilIso: string; reason: string },
+): void {
+  const nowMs = Date.now();
+  const untilMs = Date.parse(input.untilIso);
+  if (!Number.isFinite(untilMs) || untilMs <= nowMs) return;
+  const active = readStoredUpstreamCooldowns(db, nowMs);
+  active[upstreamCooldownKey(input.baseUrl, input.model)] = {
+    untilIso: input.untilIso,
+    reason: redactText(input.reason).slice(0, 240),
+  };
+  writeMeta(db, UPSTREAM_QUOTA_COOLDOWNS_META_KEY, JSON.stringify(active));
+}
+
+export function clearUpstreamQuotaCooldowns(db: Db): void {
+  writeMeta(db, UPSTREAM_QUOTA_COOLDOWNS_META_KEY, '{}');
+}
 
 export function createDatabaseTelemetrySink(db: Db): AiTelemetrySink {
   return {
+    checkUpstreamCooldown(baseUrl: string, model: string): AiUpstreamCooldownHit | null {
+      try {
+        return getActiveUpstreamQuotaCooldown(db, baseUrl, model);
+      } catch {
+        return null;
+      }
+    },
+    tripUpstreamCooldown(input): void {
+      try {
+        tripStoredUpstreamQuotaCooldown(db, input);
+      } catch {
+        // ignore minimal test schemas without schema_meta
+      }
+    },
     checkBudget(feature: string, source: AiUsageSource): AiBudgetCheck {
       // Physically isolated daily token budget bucket for blind session evaluation
       if (feature === SESSION_EVAL_FEATURE) {
@@ -365,9 +471,10 @@ export function createDatabaseTelemetrySink(db: Db): AiTelemetrySink {
       if (limit === 0) {
         return { allowed: true, used, limit: 0 };
       }
-      // Reserve 15% of daily Brain budget so overnight bulk knowledge compilation never starves real-time inbox triage
-      const effectiveLimit = BULK_KNOWLEDGE_FEATURES.has(feature)
-        ? Math.max(1, Math.floor(limit * 0.85))
+      // Reserve 20% of daily Brain budget so low-priority background patrols/compilation
+      // never starve real-time inbox triage or foreground user requests.
+      const effectiveLimit = LOW_PRIORITY_BACKGROUND_FEATURES.has(feature)
+        ? Math.max(1, Math.floor(limit * 0.8))
         : limit;
       return { allowed: used < effectiveLimit, used, limit: effectiveLimit };
     },

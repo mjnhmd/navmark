@@ -271,7 +271,7 @@ export function defaultEvalConfig(): InstallationEvalConfig {
     dailyTokenLimit: DEFAULT_EVAL_DAILY_TOKEN_LIMIT,
     cliCrossJudge: false,
     judges: [],
-    autoEscalateMustFix: true,
+    autoEscalateMustFix: false,
     autoEscalateDailyLimit: DEFAULT_EVAL_AUTO_ESCALATE_DAILY_LIMIT,
   };
 }
@@ -306,7 +306,7 @@ export function normalizeEvalConfig(
   const autoEscalateMustFix =
     typeof obj.autoEscalateMustFix === 'boolean'
       ? obj.autoEscalateMustFix
-      : (base.autoEscalateMustFix ?? true);
+      : (base.autoEscalateMustFix ?? false);
   const autoEscalateDailyLimit =
     typeof obj.autoEscalateDailyLimit === 'number' &&
     Number.isSafeInteger(obj.autoEscalateDailyLimit) &&

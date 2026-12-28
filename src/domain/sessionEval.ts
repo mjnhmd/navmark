@@ -80,11 +80,13 @@ import {
   createAiTransport,
   runToolAgent,
   TokenBudgetExceededError,
+  UpstreamQuotaExceededError,
   validateAiBaseUrl,
   type AgentToolDefinition,
 } from './aiProvider.js';
 import {
   createDatabaseTelemetrySink,
+  isUpstreamQuotaTripped,
   recordAutomationStep,
   SESSION_EVAL_FEATURE,
 } from './automationAudit.js';
@@ -3156,6 +3158,22 @@ export async function runSessionEvaluation(
         });
         break;
       }
+      if (err instanceof UpstreamQuotaExceededError) {
+        failedJudges += 1;
+        lastFailureReason = err.message;
+        recordAutomationStep(db, {
+          runId: options.runId ?? null,
+          stage: 'guard',
+          module: 'session_eval',
+          action: 'eval_upstream_quota_cooldown',
+          targetKind: 'agent_session',
+          targetId: sessionId,
+          title: `Blind judge '${judge.id}' paused by upstream quota cooldown until ${err.untilIso}`,
+          reason: err.message,
+          status: 'warning',
+        });
+        continue;
+      }
       failedJudges += 1;
       lastFailureReason = redactText(err instanceof Error ? err.message : String(err)).slice(0, 400);
       recordAutomationStep(db, {
@@ -3449,6 +3467,24 @@ export async function drainPendingBlindEvaluations(
     const postBudget = sink.checkBudget?.(SESSION_EVAL_FEATURE, 'navmark_brain');
     if (postReviewCount === 0 && postBudget && !postBudget.allowed) {
       // Paused by daily budget -> leave unmarked so the next day retries automatically
+      break;
+    }
+    const pausedByUpstreamQuota =
+      postReviewCount === 0 &&
+      Boolean(
+        db
+          .prepare(
+            `SELECT 1 FROM automation_step
+              WHERE id > ?
+                AND module = 'session_eval'
+                AND action = 'eval_upstream_quota_cooldown'
+                AND target_id = ?
+              LIMIT 1`,
+          )
+          .get(dispatchStartStepId, row.session_id),
+      );
+    if (pausedByUpstreamQuota && isUpstreamQuotaTripped(db)) {
+      // Upstream quota exhausted -> stop batch cleanly without burning retries or flooding 403s
       break;
     }
 

@@ -31,6 +31,7 @@ import {
   formatTrustedCommandLine,
   getProjectTrustedCommands,
   requireProject,
+  resolveTrustedExecutable,
 } from '../../domain/projects.js';
 import {
   ITEM_KINDS,
@@ -57,9 +58,17 @@ function runTrustedSubprocess(
   checkoutRoot: string,
 ): Promise<{ exitCode: number; output: string; executedCwd: string }> {
   const executedCwd = spec.cwdRel ? resolve(checkoutRoot, spec.cwdRel) : resolve(checkoutRoot);
+  const resolved = resolveTrustedExecutable(spec.executable, executedCwd);
+  if (resolved.missing) {
+    return Promise.resolve({
+      exitCode: 127,
+      output: `Trusted executable not found at ${resolved.resolvedPath} (cwd=${executedCwd}); check project checkout or cwdRel`,
+      executedCwd,
+    });
+  }
   return new Promise((done) => {
     execFile(
-      spec.executable,
+      resolved.resolvedPath,
       spec.args,
       {
         cwd: executedCwd,

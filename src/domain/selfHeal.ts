@@ -17,7 +17,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 
-import { readMeta, withTx, writeMeta, type Db } from '../db/index.js';
+import { readMeta, rebuildAllDocChunkFts, withTx, writeMeta, type Db } from '../db/index.js';
 import { sessionHotStateBaseDir } from '../hooks/sessionHotState.js';
 import { recoverRunningSummaryJobs } from '../indexer/summarize.js';
 import type {
@@ -216,6 +216,120 @@ function healStuckJobsAndLocks(
   };
 }
 
+export function rebuildItemFtsIndex(db: Db): number {
+  const items = db
+    .prepare<{
+      id: string;
+      title: string;
+      description: string;
+      acceptance: string | null;
+      latest_progress: string | null;
+      reproduction_steps: string | null;
+    }>(
+      'SELECT id, title, description, acceptance, latest_progress, reproduction_steps FROM item',
+    )
+    .all();
+
+  const populate = () => {
+    const ins = db.prepare('INSERT INTO item_fts (item_id, title, body) VALUES (?, ?, ?)');
+    for (const it of items) {
+      const body = [
+        it.description,
+        it.acceptance ?? '',
+        it.latest_progress ?? '',
+        it.reproduction_steps ?? '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      ins.run(it.id, it.title, body);
+    }
+  };
+
+  try {
+    withTx(db, () => {
+      db.prepare('DELETE FROM item_fts').run();
+      populate();
+    });
+  } catch {
+    // Corrupted FTS5 shadow tables (e.g. checksum mismatch) can fail DELETE; recreate cleanly.
+    withTx(db, () => {
+      db.exec(`
+        DROP TABLE IF EXISTS item_fts;
+        CREATE VIRTUAL TABLE item_fts USING fts5 (
+          item_id UNINDEXED,
+          title,
+          body,
+          tokenize = 'trigram'
+        );
+      `);
+      populate();
+    });
+  }
+  return items.length;
+}
+
+function tryRepairFtsIntegrity(
+  db: Db,
+  messages: readonly string[],
+  dryRun: boolean,
+): { repairedTables: string[]; stillOk: boolean; remainingMessages: string[] } {
+  const wantsItemFts = messages.some((m) => /fts5:.*item_fts\b/i.test(m));
+  const wantsDocFts = messages.some((m) => /fts5:.*doc_chunk_fts(?:_trigram)?\b/i.test(m));
+  if (!wantsItemFts && !wantsDocFts) {
+    return { repairedTables: [], stillOk: false, remainingMessages: [...messages] };
+  }
+  if (dryRun) {
+    const targets = [
+      ...(wantsItemFts ? ['item_fts'] : []),
+      ...(wantsDocFts ? ['doc_chunk_fts'] : []),
+    ];
+    return { repairedTables: targets, stillOk: false, remainingMessages: [...messages] };
+  }
+
+  const repairedTables: string[] = [];
+  if (wantsItemFts) {
+    try {
+      rebuildItemFtsIndex(db);
+      repairedTables.push('item_fts');
+    } catch {
+      // fall through to integrity recheck
+    }
+  }
+  if (wantsDocFts) {
+    try {
+      rebuildAllDocChunkFts(db);
+      repairedTables.push('doc_chunk_fts');
+    } catch {
+      // fall through to integrity recheck
+    }
+  }
+
+  const recheck = checkSqliteIntegrity(db);
+  return {
+    repairedTables,
+    stillOk: recheck.ok,
+    remainingMessages: recheck.messages,
+  };
+}
+
+function autoResolveIntegrityTuningNotes(db: Db, resolvedAt: string): void {
+  try {
+    db.prepare(
+      `UPDATE tuning_note
+          SET status = 'applied',
+              user_answer = COALESCE(user_answer, 'Auto-repaired corrupted FTS5 index; PRAGMA quick_check now ok'),
+              answered_at = COALESCE(answered_at, ?),
+              updated_at = ?
+        WHERE module = 'self_heal'
+          AND category = 'workbench_issue'
+          AND status = 'open'
+          AND title LIKE '%quick_check%'`,
+    ).run(resolvedAt, resolvedAt);
+  } catch {
+    // ignore minimal fixtures without tuning_note
+  }
+}
+
 function healItemFtsParity(db: Db, dryRun: boolean): SelfHealIssueReport | null {
   const itemCount = db.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM item').get()?.n ?? 0;
   const ftsCount = db.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM item_fts').get()?.n ?? 0;
@@ -223,33 +337,7 @@ function healItemFtsParity(db: Db, dryRun: boolean): SelfHealIssueReport | null 
 
   const diff = Math.abs(itemCount - ftsCount);
   if (!dryRun) {
-    withTx(db, () => {
-      db.prepare('DELETE FROM item_fts').run();
-      const items = db
-        .prepare<{
-          id: string;
-          title: string;
-          description: string;
-          acceptance: string | null;
-          latest_progress: string | null;
-          reproduction_steps: string | null;
-        }>(
-          'SELECT id, title, description, acceptance, latest_progress, reproduction_steps FROM item',
-        )
-        .all();
-      const ins = db.prepare('INSERT INTO item_fts (item_id, title, body) VALUES (?, ?, ?)');
-      for (const it of items) {
-        const body = [
-          it.description,
-          it.acceptance ?? '',
-          it.latest_progress ?? '',
-          it.reproduction_steps ?? '',
-        ]
-          .filter(Boolean)
-          .join('\n');
-        ins.run(it.id, it.title, body);
-      }
-    });
+    rebuildItemFtsIndex(db);
   }
 
   return {
@@ -338,8 +426,30 @@ export async function runSelfHealPatrol(
     compactNoisyAutomationLogs(db);
   }
 
-  // 1. SQLite Integrity
-  const integrity = checkSqliteIntegrity(db);
+  // 1. SQLite Integrity (with Tier-1 auto-rebuild for corrupted FTS5 virtual tables)
+  let integrity = checkSqliteIntegrity(db);
+  if (!integrity.ok) {
+    const ftsRepair = tryRepairFtsIntegrity(db, integrity.messages, dryRun);
+    if (ftsRepair.repairedTables.length > 0 && !dryRun && ftsRepair.stillOk) {
+      autoFixedCount += ftsRepair.repairedTables.length;
+      autoResolveIntegrityTuningNotes(db, startedAt);
+      issues.push({
+        code: 'sqlite_fts_integrity_repaired',
+        tier: 1,
+        severity: 'warning',
+        title: `Auto-rebuilt corrupted FTS5 table(s): ${ftsRepair.repairedTables.join(', ')}`,
+        detail: `Recovered from: ${integrity.messages.join('; ')}`,
+        action: 'auto_fixed',
+        fixedCount: ftsRepair.repairedTables.length,
+      });
+      integrity = { ok: true, messages: [] };
+    } else if (!dryRun && ftsRepair.repairedTables.length > 0) {
+      integrity = { ok: false, messages: ftsRepair.remainingMessages };
+    }
+  } else if (!dryRun) {
+    autoResolveIntegrityTuningNotes(db, startedAt);
+  }
+
   if (!integrity.ok) {
     const sig = createHash('sha256')
       .update(`sqlite_integrity:${integrity.messages.join('|')}`)

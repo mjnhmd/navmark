@@ -10,14 +10,20 @@
 
 import { createHash } from 'node:crypto';
 
-import type { Db } from '../db/index.js';
+import { readMeta, writeMeta, type Db } from '../db/index.js';
 import { tokenizeSearchText } from '../indexer/chunks.js';
 import type { LlmTransport } from '../indexer/summarize.js';
-import { aiConfigOf, createAiTransport, TokenBudgetExceededError } from './aiProvider.js';
+import {
+  aiConfigOf,
+  createAiTransport,
+  TokenBudgetExceededError,
+  UpstreamQuotaExceededError,
+} from './aiProvider.js';
 import {
   activeTuningPoliciesPromptBlock,
   finishAutomationRun,
   getDailyTokenLimit,
+  isUpstreamQuotaTripped,
   recordAutomationStep,
   startAutomationRun,
   todayBrainTokensUsed,
@@ -1038,9 +1044,11 @@ export async function distillExperienceBatch(
     .all(limit);
 
   const bugIds = rows.map((r) => r.id);
-  const hasCandidates =
-    options.reviewExistingCandidates !== false &&
-    listRules(db, { status: 'candidate' }).length > 0;
+  const candidateRuleIds =
+    options.reviewExistingCandidates !== false
+      ? listRules(db, { status: 'candidate' }).map((r) => r.id)
+      : [];
+  const hasCandidates = candidateRuleIds.length > 0;
 
   let pendingEvalSessions: Array<{ session_id: string }> = [];
   let hasConsolidatableNegatives = false;
@@ -1051,6 +1059,9 @@ export async function distillExperienceBatch(
            FROM rule_evaluation re
            JOIN session_harvest sh ON sh.session_id = re.session_id
           WHERE re.verdict = 'pending'
+            AND NOT EXISTS (SELECT 1 FROM session_memory_eval sme WHERE sme.session_id = re.session_id)
+            AND NOT EXISTS (SELECT 1 FROM session_eval se WHERE se.session_id = re.session_id)
+            AND json_extract(sh.metadata_json, '$.evalCandidate.evalEpoch') IS NULL
           LIMIT 12`,
       )
       .all();
@@ -1069,12 +1080,26 @@ export async function distillExperienceBatch(
     hasConsolidatableNegatives = false;
   }
 
+  const distillDigest = createHash('sha256')
+    .update(
+      JSON.stringify({
+        bugs: bugIds,
+        candidates: candidateRuleIds,
+        pendingEvals: pendingEvalSessions.map((r) => r.session_id),
+        neg: hasConsolidatableNegatives,
+      }),
+    )
+    .digest('hex')
+    .slice(0, 20);
+
   if (
     triggerSource === 'poll' &&
-    bugIds.length === 0 &&
-    !hasCandidates &&
-    pendingEvalSessions.length === 0 &&
-    !hasConsolidatableNegatives
+    ((bugIds.length === 0 &&
+      !hasCandidates &&
+      pendingEvalSessions.length === 0 &&
+      !hasConsolidatableNegatives) ||
+      readMeta(db, 'experience_distill_last_digest') === distillDigest ||
+      (!options.transport && isUpstreamQuotaTripped(db)))
   ) {
     return {
       runId: '',
@@ -1085,7 +1110,7 @@ export async function distillExperienceBatch(
       autoRetiredRules: [],
       skipped: 0,
       failed: 0,
-      budgetExceeded: false,
+      budgetExceeded: !options.transport && isUpstreamQuotaTripped(db),
     };
   }
 
@@ -1111,7 +1136,7 @@ export async function distillExperienceBatch(
         if (rc) createdRootCauses.push(rc);
         else skipped += 1;
       } catch (err) {
-        if (err instanceof TokenBudgetExceededError) {
+        if (err instanceof TokenBudgetExceededError || err instanceof UpstreamQuotaExceededError) {
           budgetExceeded = true;
           break;
         }
@@ -1134,8 +1159,9 @@ export async function distillExperienceBatch(
       autoActivatedRules.push(...reviewed.activated);
       autoRetiredRules.push(...reviewed.retired);
     } catch (err) {
-      if (err instanceof TokenBudgetExceededError) budgetExceeded = true;
-      else failed += 1;
+      if (err instanceof TokenBudgetExceededError || err instanceof UpstreamQuotaExceededError) {
+        budgetExceeded = true;
+      } else failed += 1;
     }
   }
 
@@ -1146,8 +1172,9 @@ export async function distillExperienceBatch(
       createdRules = await synthesizeCandidateRules(db, { ...options, runId });
       autoActivatedRules.push(...createdRules);
     } catch (err) {
-      if (err instanceof TokenBudgetExceededError) budgetExceeded = true;
-      else failed += 1;
+      if (err instanceof TokenBudgetExceededError || err instanceof UpstreamQuotaExceededError) {
+        budgetExceeded = true;
+      } else failed += 1;
     }
   }
 
@@ -1184,8 +1211,14 @@ export async function distillExperienceBatch(
         consolidateNegativeSamples(db, 3, options.pluginConsolidationRules ?? []);
       }
     } catch (err) {
-      if (err instanceof TokenBudgetExceededError) budgetExceeded = true;
+      if (err instanceof TokenBudgetExceededError || err instanceof UpstreamQuotaExceededError) {
+        budgetExceeded = true;
+      }
     }
+  }
+
+  if (!budgetExceeded && triggerSource === 'poll') {
+    writeMeta(db, 'experience_distill_last_digest', distillDigest);
   }
 
   const summary = `Scanned ${bugIds.length} bug(s): ${createdRootCauses.length} root cause(s), ${autoActivatedRules.length} activated rule(s), ${autoRetiredRules.length} retired rule(s) (skipped ${skipped}, failed ${failed})`;

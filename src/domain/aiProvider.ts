@@ -38,9 +38,22 @@ export interface AiBudgetCheck {
   limit: number;
 }
 
+export interface AiUpstreamCooldownHit {
+  blocked: boolean;
+  untilIso: string;
+  reason: string;
+}
+
 export interface AiTelemetrySink {
   record(entry: AiTelemetryRecord): void;
   checkBudget?(feature: string, source: AiUsageSource): AiBudgetCheck;
+  checkUpstreamCooldown?(baseUrl: string, model: string): AiUpstreamCooldownHit | null;
+  tripUpstreamCooldown?(input: {
+    baseUrl: string;
+    model: string;
+    untilIso: string;
+    reason: string;
+  }): void;
 }
 
 export interface AiTelemetryContext {
@@ -66,6 +79,99 @@ export class TokenBudgetExceededError extends AppError {
     this.used = used;
     this.limit = limit;
   }
+}
+
+export class UpstreamQuotaExceededError extends AppError {
+  readonly untilIso: string;
+  readonly upstreamReason: string;
+
+  constructor(untilIso: string, reason: string) {
+    super(
+      'upstream_quota_exceeded',
+      `Upstream LLM quota exhausted (cooling down until ${untilIso}): ${redactText(reason).slice(0, 180)}`,
+    );
+    this.name = 'UpstreamQuotaExceededError';
+    this.untilIso = untilIso;
+    this.upstreamReason = redactText(reason).slice(0, 240);
+  }
+}
+
+const upstreamCooldowns = new Map<string, { untilMs: number; reason: string }>();
+
+export function upstreamCooldownKey(baseUrl: string, model: string): string {
+  return `${baseUrl.trim().replace(/\/+$/, '').toLowerCase()}::${model.trim().toLowerCase()}`;
+}
+
+export function isUpstreamQuotaError(status: number, responseText: string): boolean {
+  if (status === 402) return true;
+  if (status !== 403 && status !== 429) return false;
+  const lower = responseText.toLowerCase();
+  return (
+    lower.includes('quota_exceeded') ||
+    lower.includes('daily_quota') ||
+    lower.includes('daily quota') ||
+    lower.includes('overage limit') ||
+    lower.includes('insufficient_quota') ||
+    lower.includes('quota reached') ||
+    lower.includes('credit balance')
+  );
+}
+
+export function computeUpstreamQuotaCooldownUntil(
+  status: number,
+  responseText: string,
+  now = new Date(),
+): string {
+  const lower = responseText.toLowerCase();
+  if (
+    lower.includes('daily_quota') ||
+    lower.includes('daily quota') ||
+    lower.includes('aigw_group_daily_quota_exceeded')
+  ) {
+    // Cool down until next local midnight (+2 min margin)
+    const nextDay = new Date(now);
+    nextDay.setHours(24, 2, 0, 0);
+    return nextDay.toISOString();
+  }
+  const minutes = status === 402 ? 120 : 30;
+  return new Date(now.getTime() + minutes * 60 * 1000).toISOString();
+}
+
+export function resetUpstreamQuotaCooldownsForTest(): void {
+  upstreamCooldowns.clear();
+}
+
+function readProcessUpstreamCooldown(
+  baseUrl: string,
+  model: string,
+  nowMs = Date.now(),
+): AiUpstreamCooldownHit | null {
+  const key = upstreamCooldownKey(baseUrl, model);
+  const hit = upstreamCooldowns.get(key);
+  if (!hit) return null;
+  if (hit.untilMs <= nowMs) {
+    upstreamCooldowns.delete(key);
+    return null;
+  }
+  return {
+    blocked: true,
+    untilIso: new Date(hit.untilMs).toISOString(),
+    reason: hit.reason,
+  };
+}
+
+function recordProcessUpstreamCooldown(
+  baseUrl: string,
+  model: string,
+  untilIso: string,
+  reason: string,
+): void {
+  const untilMs = Date.parse(untilIso);
+  if (!Number.isFinite(untilMs) || untilMs <= Date.now()) return;
+  upstreamCooldowns.set(upstreamCooldownKey(baseUrl, model), {
+    untilMs,
+    reason: redactText(reason).slice(0, 240),
+  });
 }
 
 let globalTelemetrySink: AiTelemetrySink | null = null;
@@ -289,6 +395,33 @@ async function postChat(
   const stepId = config.telemetry?.stepId ?? null;
   const targetRef = config.telemetry?.targetRef ?? null;
 
+  if (!config.telemetry?.bypassBudget) {
+    const cooldownHit =
+      readProcessUpstreamCooldown(config.baseUrl, config.model) ??
+      sink?.checkUpstreamCooldown?.(config.baseUrl, config.model) ??
+      null;
+    if (cooldownHit?.blocked) {
+      const err = new UpstreamQuotaExceededError(cooldownHit.untilIso, cooldownHit.reason);
+      emitTelemetry(config, {
+        source,
+        feature,
+        model: config.model,
+        promptTokens: 0,
+        completionTokens: 0,
+        cachedTokens: 0,
+        totalTokens: 0,
+        estimated: false,
+        latencyMs: 0,
+        status: 'circuit_broken',
+        errorText: redactText(err.message),
+        runId,
+        stepId,
+        targetRef,
+      });
+      throw err;
+    }
+  }
+
   if (sink?.checkBudget && !config.telemetry?.bypassBudget) {
     const check = sink.checkBudget(feature, source);
     if (!check.allowed) {
@@ -344,6 +477,38 @@ async function postChat(
       }
       const latencyMs = Math.max(0, Date.now() - startedAt);
       const message = `LLM HTTP ${response.status}: ${redactText(text).slice(0, 240)}`;
+      if (isUpstreamQuotaError(response.status, text)) {
+        const untilIso = computeUpstreamQuotaCooldownUntil(response.status, text);
+        recordProcessUpstreamCooldown(config.baseUrl, config.model, untilIso, message);
+        try {
+          sink?.tripUpstreamCooldown?.({
+            baseUrl: config.baseUrl,
+            model: config.model,
+            untilIso,
+            reason: message,
+          });
+        } catch {
+          // ignore persistence failure
+        }
+        const err = new UpstreamQuotaExceededError(untilIso, message);
+        emitTelemetry(config, {
+          source,
+          feature,
+          model: config.model,
+          promptTokens: 0,
+          completionTokens: 0,
+          cachedTokens: 0,
+          totalTokens: 0,
+          estimated: false,
+          latencyMs,
+          status: 'circuit_broken',
+          errorText: redactText(err.message),
+          runId,
+          stepId,
+          targetRef,
+        });
+        throw err;
+      }
       emitTelemetry(config, {
         source,
         feature,
@@ -388,7 +553,9 @@ async function postChat(
     return { data, usage };
   } catch (error) {
     const latencyMs = Math.max(0, Date.now() - startedAt);
-    if (error instanceof TokenBudgetExceededError) throw error;
+    if (error instanceof TokenBudgetExceededError || error instanceof UpstreamQuotaExceededError) {
+      throw error;
+    }
     const isTimeout = error instanceof Error && error.name === 'AbortError';
     const message = isTimeout
       ? 'LLM request timed out'

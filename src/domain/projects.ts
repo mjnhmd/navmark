@@ -396,6 +396,32 @@ export function formatTrustedCommandLine(spec: TrustedCommandSpec): string {
   return spec.cwdRel ? `(cd ${spec.cwdRel} && ${cmd})` : cmd;
 }
 
+/**
+ * Resolve relative trusted executables (such as `./gradlew`) against `executedCwd`.
+ * POSIX `execFile('./gradlew', ..., { cwd, shell: false })` resolves relative paths against the
+ * parent server process's working directory instead of `cwd`, causing spurious `ENOENT` failures.
+ */
+export function resolveTrustedExecutable(
+  executable: string,
+  executedCwd: string,
+): { resolvedPath: string; isExplicitPath: boolean; missing: boolean } {
+  const trimmed = executable.trim();
+  const isExplicitPath =
+    trimmed.startsWith('./') ||
+    trimmed.startsWith('../') ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\');
+  if (!isExplicitPath) {
+    return { resolvedPath: trimmed, isExplicitPath: false, missing: false };
+  }
+  const resolvedPath = resolve(executedCwd, trimmed);
+  return {
+    resolvedPath,
+    isExplicitPath: true,
+    missing: !existsSync(resolvedPath),
+  };
+}
+
 export function getProjectTrustedCommands(db: Db, keyOrAlias: string): TrustedCommandSpec[] {
   const project = requireProject(db, keyOrAlias);
   const row = db
