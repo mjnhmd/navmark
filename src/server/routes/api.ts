@@ -32,6 +32,13 @@ import {
   validateAiBaseUrl,
 } from '../../domain/aiProvider.js';
 import {
+  evaluateItemArchitectureGate,
+  getProjectArchitecture,
+  promoteClauseToProjectRule,
+  saveItemArchContract,
+  saveItemArchWaiver,
+} from '../../domain/architecture.js';
+import {
   getDualTokenSummary,
   setEvalDailyTokenLimit,
 } from '../../domain/automationAudit.js';
@@ -173,6 +180,7 @@ import {
   retireCandidateRules,
   retireRule,
   ruleCandidates,
+  updateRuleCheckSpec,
   updateRulePropagation,
 } from '../../domain/rules.js';
 import { ingestScanSnapshot } from '../../domain/scanIngestion.js';
@@ -1288,6 +1296,32 @@ export function createApiRoutes(db: Db): Hono {
     });
   });
 
+  api.get('/projects/:key/architecture', (c) => {
+    const projectKey = decodeURIComponent(c.req.param('key'));
+    const checkoutIdRaw = c.req.query('checkoutId');
+    const checkoutId =
+      checkoutIdRaw !== undefined && checkoutIdRaw.trim() !== ''
+        ? Number(checkoutIdRaw)
+        : undefined;
+    if (checkoutId !== undefined && !Number.isInteger(checkoutId)) {
+      throw new ValidationError('checkoutId must be an integer');
+    }
+    const compareBase = c.req.query('compareBase')?.trim() || undefined;
+    const includeTypeParam = (c.req.query('includeTypeEdges') ?? '').toLowerCase();
+    const includeTypeEdges = !['0', 'false', 'no'].includes(includeTypeParam);
+    const forceRefresh = ['1', 'true', 'yes'].includes(
+      (c.req.query('refresh') ?? '').toLowerCase(),
+    );
+    return c.json(
+      getProjectArchitecture(db, projectKey, {
+        ...(checkoutId !== undefined ? { checkoutId } : {}),
+        ...(compareBase ? { compareBase } : {}),
+        includeTypeEdges,
+        forceRefresh,
+      }),
+    );
+  });
+
   api.post('/projects/:key/flags', async (c) => {
     const body = await readJson(c);
     const project = setProjectFlags(db, decodeURIComponent(c.req.param('key')), {
@@ -1657,6 +1691,97 @@ export function createApiRoutes(db: Db): Hono {
       commitSha: optionalString(body, 'commitSha') ?? undefined,
     });
     return c.json({ branch }, 201);
+  });
+
+  api.get('/items/:id/architecture', (c) => {
+    const itemId = decodeURIComponent(c.req.param('id'));
+    const checkoutIdRaw = c.req.query('checkoutId');
+    const checkoutId =
+      checkoutIdRaw !== undefined && checkoutIdRaw.trim() !== ''
+        ? Number(checkoutIdRaw)
+        : undefined;
+    if (checkoutId !== undefined && !Number.isInteger(checkoutId)) {
+      throw new ValidationError('checkoutId must be an integer');
+    }
+    const projectKey = c.req.query('projectKey')?.trim() || undefined;
+    return c.json(
+      evaluateItemArchitectureGate(db, itemId, {
+        ...(projectKey ? { projectKey } : {}),
+        ...(checkoutId !== undefined ? { checkoutId } : {}),
+      }),
+    );
+  });
+
+  api.put('/items/:id/architecture', async (c) => {
+    const itemId = decodeURIComponent(c.req.param('id'));
+    const body = await readJson(c);
+    const modeRaw = optionalString(body, 'mode');
+    if (modeRaw !== undefined && modeRaw !== null && modeRaw !== 'observe' && modeRaw !== 'enforce') {
+      throw new ValidationError("mode must be 'observe' or 'enforce'");
+    }
+    const expectRevision =
+      typeof body.expectRevision === 'number' && Number.isInteger(body.expectRevision)
+        ? body.expectRevision
+        : undefined;
+    const projectKey = optionalString(body, 'projectKey') ?? undefined;
+    saveItemArchContract(db, itemId, {
+      ...(projectKey ? { projectKey } : {}),
+      ...(expectRevision !== undefined ? { expectRevision } : {}),
+      ...(modeRaw === 'observe' || modeRaw === 'enforce' ? { mode: modeRaw } : {}),
+      ...(body.baseBranch !== undefined ? { baseBranch: optionalString(body, 'baseBranch') } : {}),
+      ...(body.baseCommitSha !== undefined
+        ? { baseCommitSha: optionalString(body, 'baseCommitSha') }
+        : {}),
+      ...(Array.isArray(body.clauses) ? { clauses: body.clauses as never[] } : {}),
+      ...(Array.isArray(body.rejectedNotes)
+        ? { rejectedNotes: body.rejectedNotes.map((s) => String(s)) }
+        : {}),
+      actor: (c.req.header('X-NavMark-Actor') ?? 'human') as Actor,
+    });
+    return c.json(
+      evaluateItemArchitectureGate(db, itemId, {
+        ...(projectKey ? { projectKey } : {}),
+      }),
+    );
+  });
+
+  api.post('/items/:id/architecture/waivers', async (c) => {
+    const itemId = decodeURIComponent(c.req.param('id'));
+    const body = await readJson(c);
+    const projectKey = optionalString(body, 'projectKey') ?? undefined;
+    const actor = (c.req.header('X-NavMark-Actor') ?? 'human') as Actor;
+
+    const promoteClauseId = optionalString(body, 'promoteClauseId');
+    if (promoteClauseId) {
+      const propagationRaw = optionalString(body, 'propagation');
+      const rule = promoteClauseToProjectRule(db, itemId, promoteClauseId, {
+        ...(projectKey ? { projectKey } : {}),
+        ...(optionalString(body, 'cue') ? { cue: optionalString(body, 'cue')! } : {}),
+        ...(propagationRaw === 'cross_repo' || propagationRaw === 'local'
+          ? { propagation: propagationRaw }
+          : {}),
+        actor,
+      });
+      return c.json(
+        {
+          rule,
+          evaluation: evaluateItemArchitectureGate(db, itemId, {
+            ...(projectKey ? { projectKey } : {}),
+          }),
+        },
+        201,
+      );
+    }
+
+    const targetId = requiredString(body, 'targetId');
+    const evaluation = saveItemArchWaiver(db, itemId, {
+      ...(projectKey ? { projectKey } : {}),
+      targetId,
+      reason: optionalString(body, 'reason') ?? undefined,
+      revoke: body.revoke === true,
+      actor,
+    });
+    return c.json({ evaluation });
   });
 
   // ------------------------------------------------------------------ Global Search, Knowledge & History
@@ -2086,6 +2211,19 @@ export function createApiRoutes(db: Db): Hono {
       throw new ValidationError("propagation must be 'local' or 'cross_repo'");
     }
     const rule = updateRulePropagation(db, ruleId, propagation);
+    return c.json({ rule });
+  });
+
+  api.patch('/rules/:id/check-spec', async (c) => {
+    const ruleId = parseIntegerParam(c.req.param('id'), 'Rule ID');
+    const body = await readJson(c);
+    if (!('checkSpec' in body)) {
+      throw new ValidationError('Missing checkSpec field (object or null)');
+    }
+    if (body.checkSpec !== null && (typeof body.checkSpec !== 'object' || Array.isArray(body.checkSpec))) {
+      throw new ValidationError('checkSpec must be an object or null');
+    }
+    const rule = updateRuleCheckSpec(db, ruleId, (body.checkSpec as never) ?? null);
     return c.json({ rule });
   });
 

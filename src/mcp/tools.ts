@@ -20,6 +20,14 @@ import { readMeta, type Db } from '../db/index.js';
 import { HISTORY_SCHEMA_VERSION, SCHEMA_VERSION } from '../db/schema.js';
 import { agentHome } from '../domain/agentIntegration.js';
 import { listAgentSessions } from '../domain/agentSessions.js';
+import {
+  computeItemArchContractDigest,
+  evaluateItemArchitectureGate,
+  getProjectArchitecture,
+  listActiveArchitectureRules,
+  renderArchitectureDrilldownMarkdown,
+  renderProjectArchitectureDrilldownMarkdown,
+} from '../domain/architecture.js';
 import { recordImplicitNegativeSample } from '../domain/correctionLoop.js';
 import { NotFoundError, ValidationError } from '../domain/errors.js';
 import { inspectWorkspaceGuardrailTampering } from '../domain/evalSnapshot.js';
@@ -400,7 +408,18 @@ function truncatePayloadToBudget(
     { listCap: 2, strCap: 120 },
     { listCap: 1, strCap: 60 },
   ];
-  const preserveKeys = new Set(['id', 'itemId', 'projectKey', 'ref', 'drilldownRef', 'status', 'attestationTier']);
+  const preserveKeys = new Set([
+    'id',
+    'itemId',
+    'projectKey',
+    'ref',
+    'drilldownRef',
+    'status',
+    'attestationTier',
+    'mode',
+    'rev',
+    'freshness',
+  ]);
 
   const shrink = (val: unknown, keyName: string, listCap: number, strCap: number): unknown => {
     if (typeof val === 'string') {
@@ -448,6 +467,7 @@ function truncatePayloadToBudget(
     query: data.query,
     projectKey: data.projectKey ?? null,
     handoff: data.handoff ? shrink(data.handoff, '', 1, 80) : null,
+    ...(data.archGate ? { archGate: data.archGate } : {}),
     ...(Array.isArray(primaryInline) && primaryInline.length > 0
       ? { rules: { inlineHighMatch: shrink(primaryInline, '', 2, 100), onDemandIndex: [] } }
       : {}),
@@ -465,6 +485,7 @@ function truncatePayloadToBudget(
       query: data.query,
       projectKey: data.projectKey ?? null,
       handoff: data.handoff ? shrink(data.handoff, '', 1, 80) : null,
+      ...(data.archGate ? { archGate: data.archGate } : {}),
       budget: { maxChars, truncated: true, note: 'Use navmark_drilldown on specific refs for full content.' },
     },
     truncated: true,
@@ -609,6 +630,48 @@ export async function executeMcpTool(
       detail?.projects[0]?.projectKey ??
       null;
 
+    // Fallback item resolution when caller omitted `itemId`:
+    // 1) Active MCP session window bound itemId
+    // 2) Unique open item linked to the current non-main feature branch in this repository
+    if (!detail) {
+      const winItemId = activeWin?.itemId ?? env.windowManager.getActiveWindow()?.itemId ?? null;
+      if (winItemId) {
+        try {
+          detail = graphItemDetail(env.db, winItemId);
+        } catch {
+          detail = null;
+        }
+      }
+    }
+    if (!detail && projectKey && existsSync(workspaceRoot)) {
+      const fastWs = resolveGitWorkspaceFast(workspaceRoot);
+      const curBranch = fastWs?.branch?.trim() ?? '';
+      if (
+        curBranch &&
+        !['main', 'master', 'develop', 'dev', 'trunk', 'HEAD'].includes(curBranch)
+      ) {
+        try {
+          const branchItems = env.db
+            .prepare<{ item_id: string }>(
+              `SELECT DISTINCT ib.item_id
+                 FROM item_branch ib
+                 JOIN item i ON i.id = ib.item_id
+                 LEFT JOIN project p ON p.id = ib.project_id
+                WHERE ib.branch_name = ?
+                  AND i.status <> 'released'
+                  AND (p.project_key = ? OR ib.project_id IS NULL)
+                LIMIT 2`,
+            )
+            .all(curBranch, projectKey);
+          if (branchItems.length === 1 && branchItems[0]?.item_id) {
+            detail = graphItemDetail(env.db, branchItems[0].item_id);
+          }
+        } catch {
+          // ignore minimal fixtures without item_branch
+        }
+      }
+    }
+
     const sources = Array.isArray(rawArgs.sources) && rawArgs.sources.length > 0
       ? new Set(rawArgs.sources.map((s) => String(s)))
       : new Set(['ledger', 'knowledge', 'rules', 'history']);
@@ -629,6 +692,19 @@ export async function executeMcpTool(
       );
       deliveredHandoffSessionId = hasSubstantiveHarvestHandoff ? latestHarvest!.sessionId : null;
       const trusted = projectKey ? getProjectTrustedCommands(env.db, projectKey) : [];
+      const archContractDigest = projectKey
+        ? computeItemArchContractDigest(env.db, detail.id, projectKey)
+        : null;
+      const archEval =
+        projectKey && archContractDigest
+          ? evaluateItemArchitectureGate(env.db, detail.id, {
+              projectKey,
+              workspaceDir: inferred?.checkoutRoot ?? argCwd,
+            })
+          : null;
+      if (archEval) {
+        out.archGate = archEval.compact;
+      }
       const currentInputsFp = computeInputsFingerprint({
         title: detail.title,
         description: detail.description,
@@ -636,6 +712,7 @@ export async function executeMcpTool(
         reproductionSteps: detail.reproductionSteps,
         trackerKey: detail.trackerKey,
         trustedCommands: trusted,
+        archContractDigest,
       });
       const currentRunmark = captureWorkspaceRunmark(inferred?.checkoutRoot ?? argCwd, {
         inputsFingerprint: currentInputsFp,
@@ -715,6 +792,12 @@ export async function executeMcpTool(
         ...(projectKey ? { projectKey } : {}),
       }).hits;
       out.knowledge = {
+        ...(projectKey
+          ? {
+              architectureRef: `arch:project:${projectKey}`,
+              activeArchGuardrails: listActiveArchitectureRules(env.db, projectKey).length,
+            }
+          : {}),
         topics: topics.map((t) => ({
           topicId: t.topicId,
           drilldownRef: `topic:${t.topicId}`,
@@ -927,6 +1010,64 @@ export async function executeMcpTool(
         {
           ref: 'doctor',
           ...buildRedactedDoctorReport(env),
+        },
+        maxChars,
+        page,
+      );
+    }
+
+    if (ref.startsWith('arch:project:')) {
+      const targetProjKey = ref.slice('arch:project:'.length).trim();
+      if (!targetProjKey) throw new ValidationError(`Invalid project architecture ref: ${ref}`);
+      const inferred = inferProjectFromCwd(env.db, argCwd);
+      const snap = getProjectArchitecture(env.db, targetProjKey, {
+        ...(inferred && inferred.projectKey === targetProjKey
+          ? { workspaceDir: inferred.checkoutRoot }
+          : {}),
+      });
+      return pageDrilldownPayload(
+        {
+          ref: `arch:project:${snap.projectKey}`,
+          projectKey: snap.projectKey,
+          branch: snap.branch,
+          headSha: snap.headSha,
+          fileCount: snap.fileCount,
+          moduleCount: snap.modules.length,
+          edgeCount: snap.moduleEdges.length,
+          activeGuardrails: snap.activeGuardrailRules.map((r) => ({
+            ruleId: r.id,
+            title: redactText(r.title),
+            checkSpec: r.checkSpec,
+          })),
+          markdown: renderProjectArchitectureDrilldownMarkdown(snap),
+        },
+        maxChars,
+        page,
+      );
+    }
+
+    if (ref.startsWith('arch:')) {
+      const targetItemId = ref.slice('arch:'.length).trim();
+      if (!targetItemId) throw new ValidationError(`Invalid architecture ref: ${ref}`);
+      const inferred = inferProjectFromCwd(env.db, argCwd);
+      const evalRes = evaluateItemArchitectureGate(env.db, targetItemId, {
+        ...(inferred ? { workspaceDir: inferred.checkoutRoot } : {}),
+      });
+      return pageDrilldownPayload(
+        {
+          ref: `arch:${evalRes.itemId}`,
+          itemId: evalRes.itemId,
+          projectKey: evalRes.projectKey,
+          mode: evalRes.mode,
+          revision: evalRes.revision,
+          overallStatus: evalRes.overallStatus,
+          freshness: evalRes.freshness,
+          canReleaseGate: evalRes.canReleaseGate,
+          evaluations: evalRes.evaluations,
+          undeclaredAddedEdges: evalRes.undeclaredAddedEdges,
+          undeclaredRemovedEdges: evalRes.undeclaredRemovedEdges,
+          rejectedNotes: evalRes.rejectedNotes,
+          markdown: renderArchitectureDrilldownMarkdown(evalRes),
         },
         maxChars,
         page,

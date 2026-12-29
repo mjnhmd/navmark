@@ -4,6 +4,7 @@ import { describeError, getProjectChanges, type ProjectChange } from '../api';
 import { formatTime, projectLabel, shortProjectKey } from '../format';
 import { useI18n } from '../i18n';
 import { useSpace } from '../universe/context';
+import { ProjectArchitecturePanel } from './ProjectArchitecturePanel';
 
 export type RelationDirection = 'depended_by' | 'depends_on' | 'shared';
 
@@ -163,6 +164,11 @@ export function ProjectRelations({
 
   return (
     <div className="proj-relations-view" aria-label={pick('Project relations and profile', '项目关系与档案')}>
+      <ProjectArchitecturePanel
+        projectKey={project.projectKey}
+        defaultBranch={defaultBranch}
+      />
+
       <div className="proj-rel-grid">
         <section className="proj-panel" aria-label={pick('Downstream dependents', '被以下项目依赖')}>
           <header className="proj-panel-head">

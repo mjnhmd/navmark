@@ -15,8 +15,9 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, rmSync, unlinkSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 
-import type { Db } from '../db/index.js';
+import { tableExists, type Db } from '../db/index.js';
 import type { PluginSecurityPolicy } from '../shared/pluginSdk.js';
+import { evaluateItemArchitectureGate, getItemArchContract } from './architecture.js';
 import { recordImplicitNegativeSample } from './correctionLoop.js';
 import { scanWorkspaceCredentialTripwire } from './credentialTripwire.js';
 import { AppError, NotFoundError, ValidationError } from './errors.js';
@@ -173,6 +174,26 @@ export function commitCleanSessionChanges(
   }
 
   const session = loadSession(db, sessionId);
+  if (session.item_id && tableExists(db, 'item_arch_contract')) {
+    const contract = getItemArchContract(db, session.item_id, session.project_key);
+    if (contract?.mode === 'enforce') {
+      const archGate = evaluateItemArchitectureGate(db, session.item_id, {
+        projectKey: session.project_key,
+        workspaceDir: review.effectiveDir,
+        sessionId,
+      });
+      if (!archGate.canReleaseGate) {
+        const reason =
+          archGate.compact.topIssue ??
+          archGate.staleReason ??
+          `status=${archGate.overallStatus}, freshness=${archGate.freshness}`;
+        throw new AppError(
+          'architecture_violation',
+          `Architecture gate blocked commit on ${session.item_id} (enforce mode, rev ${archGate.revision}): ${reason}`,
+        );
+      }
+    }
+  }
   const preRunmark = parseStoredRunmark(session.pre_runmark_json);
   const diffInfo = diffWorkspaceRunmark(review.effectiveDir, preRunmark);
   const preDirtySet = new Set(Object.keys(preRunmark?.dirtyFileHashes ?? {}));
@@ -191,7 +212,11 @@ export function commitCleanSessionChanges(
   }
   const headRes = execGit(review.effectiveDir, ['rev-parse', 'HEAD']);
   db.prepare(
-    'UPDATE agent_session SET archive_blocked = 0, updated_at = ? WHERE session_id = ?',
+    `UPDATE agent_session
+        SET archive_blocked = 0,
+            status = CASE WHEN status = 'architecture_blocked' THEN 'completed' ELSE status END,
+            updated_at = ?
+      WHERE session_id = ?`,
   ).run(nowIso(), sessionId);
   return {
     commitSha: headRes.stdout.trim(),

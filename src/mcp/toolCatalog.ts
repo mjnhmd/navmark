@@ -73,7 +73,7 @@ export const NAVMARK_MCP_TOOLS: readonly McpToolSchema[] = [
   {
     name: 'navmark_drilldown',
     description:
-      'Read paginated full details for any handle returned by navmark_context: item:<id>, topic:<id>, doc:<id>, rule:<id>, session:<harness>:<id>, or "doctor" for a read-only redacted NavMark health report. Reading rule:<id> records deterministic on-demand rule attribution.',
+      'Read paginated full details for any handle returned by navmark_context: item:<id>, arch:<id>, arch:project:<key>, topic:<id>, doc:<id>, rule:<id>, session:<harness>:<id>, or "doctor" for a redacted health report. Reading rule:<id> records deterministic on-demand rule attribution.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -81,7 +81,8 @@ export const NAVMARK_MCP_TOOLS: readonly McpToolSchema[] = [
       properties: {
         ref: {
           type: 'string',
-          description: 'Handle: item:BUG-0001, topic:12, doc:45, rule:7, session:codex:id, or doctor.',
+          description:
+            'Handle: item:BUG-0001, arch:BUG-0001, arch:project:key, topic:12, doc:45, rule:7, session:codex:id, or doctor.',
         },
         page: { type: 'integer', minimum: 1, description: '1-based page number (default 1).' },
         maxChars: { type: 'integer', minimum: 1000, maximum: 32000, description: 'Page budget (default 12000).' },

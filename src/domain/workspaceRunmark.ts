@@ -78,7 +78,9 @@ export function computeInputsFingerprint(input: {
   trackerKey?: string | null;
   trackerState?: string | null;
   trustedCommands?: readonly TrustedCommandSpec[];
+  archContractDigest?: string | null;
 }): string {
+  const archDigest = (input.archContractDigest ?? '').trim();
   return createHash('sha256')
     .update(
       JSON.stringify({
@@ -94,6 +96,7 @@ export function computeInputsFingerprint(input: {
           args: c.args,
           cwdRel: c.cwdRel ?? null,
         })),
+        ...(archDigest ? { archContractDigest: archDigest } : {}),
       }),
     )
     .digest('hex')
@@ -362,7 +365,7 @@ export function explainRunmarkStaleness(
     current.inputsFingerprint &&
     recorded.inputsFingerprint !== current.inputsFingerprint
   ) {
-    reasons.push('Item acceptance criteria or trusted commands changed');
+    reasons.push('Item acceptance criteria, architecture contract, or trusted commands changed');
   }
   if (reasons.length === 0) {
     return { status: 'fresh', whyStale: null, changedReasons: [] };

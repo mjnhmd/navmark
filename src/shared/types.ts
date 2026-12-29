@@ -577,6 +577,55 @@ export interface RuleCodeRef {
   fileDigest: string;
 }
 
+export const ARCH_CONTRACT_MODES = ['observe', 'enforce'] as const;
+export type ArchContractMode = (typeof ARCH_CONTRACT_MODES)[number];
+
+export const ARCH_EVAL_STATUSES = ['pass', 'fail', 'pending_decision', 'waived'] as const;
+export type ArchEvalStatus = (typeof ARCH_EVAL_STATUSES)[number];
+
+export type ArchAssertSpec =
+  | {
+      kind: 'forbid_builtin_modules';
+      runtime: 'node';
+      includeTypeImports?: boolean;
+      includeDynamicLiterals?: boolean;
+    }
+  | {
+      kind: 'forbid_module_edge';
+      fromModule: string;
+      toModule: string;
+      allowTypeOnly?: boolean;
+    }
+  | {
+      kind: 'require_module_edge';
+      fromModule: string;
+      toModule: string;
+    }
+  | {
+      kind: 'remove_module_edge';
+      fromModule: string;
+      toModule: string;
+    }
+  | {
+      kind: 'command_with_test_anchor';
+      trustedCommandKind: 'check' | 'test';
+      commandLabel?: string;
+      testFile: string;
+      anchorText: string;
+    }
+  | {
+      kind: 'require_readonly_capability';
+      stage?: 'forensic' | 'review';
+      adapterGlobs?: string[];
+    };
+
+export interface ArchCheckSpec {
+  id: string;
+  title: string;
+  scopeGlobs?: string[];
+  assert: ArchAssertSpec;
+}
+
 export interface Rule {
   id: number;
   projectKey?: string | null;
@@ -586,6 +635,7 @@ export interface Rule {
   cue?: string;
   cueGlobs?: string[];
   codeRefs?: RuleCodeRef[];
+  checkSpec?: ArchCheckSpec | null;
   mechanism: string;
   scope: string | null;
   action: string;
@@ -1893,4 +1943,184 @@ export interface OutboxDispatchResult {
   suppressedCount: number;
   deferredByPacingCount: number;
   dispatchedMessages?: OutboxMessageRecord[];
+}
+
+// ============================================================================
+// Architecture Memory, Zero-Dependency Snapshots & 4-State Contract Gating
+// ============================================================================
+
+export type ArchSpecifierKind = 'static_import' | 're_export' | 'dynamic_import' | 'require';
+
+export interface ArchModuleNode {
+  id: string;
+  label: string;
+  rootDir: string;
+  fileCount: number;
+  incomingCount: number;
+  outgoingCount: number;
+  topicId?: number | null;
+  topicTitle?: string | null;
+  activeRuleIds: number[];
+}
+
+export interface ArchFileEdge {
+  fromFile: string;
+  toFile: string;
+  fromModule: string;
+  toModule: string;
+  line: number;
+  specifier: string;
+  typeOnly: boolean;
+  dynamic: boolean;
+}
+
+export interface ArchModuleEdgeSample {
+  fromFile: string;
+  toFile: string;
+  line: number;
+  specifier: string;
+  typeOnly: boolean;
+}
+
+export interface ArchModuleEdge {
+  fromModule: string;
+  toModule: string;
+  fileCount: number;
+  runtimeCount: number;
+  typeOnlyCount: number;
+  sampleFiles: ArchModuleEdgeSample[];
+  change?: 'unchanged' | 'added' | 'removed';
+}
+
+export interface ArchBuiltinImportHit {
+  file: string;
+  moduleId: string;
+  specifier: string;
+  line: number;
+  kind: ArchSpecifierKind;
+  typeOnly: boolean;
+}
+
+export type ArchCoverageGapReason =
+  | 'symlink_skipped'
+  | 'large_file_skipped'
+  | 'unreadable'
+  | 'dynamic_expression'
+  | 'unterminated_syntax'
+  | 'unresolved_relative';
+
+export interface ArchCoverageGap {
+  path: string;
+  reason: ArchCoverageGapReason;
+  detail?: string;
+  line?: number;
+}
+
+export interface ArchSnapshotView {
+  id: number | null;
+  projectKey: string;
+  checkoutId: number | null;
+  checkoutPath: string | null;
+  branch: string | null;
+  headSha: string | null;
+  dirtyCount: number;
+  codeFingerprint: string;
+  analyzerVersion: string;
+  fileCount: number;
+  reusedFileCount: number;
+  rescannedFileCount: number;
+  scanDurationMs: number;
+  modules: ArchModuleNode[];
+  moduleEdges: ArchModuleEdge[];
+  builtinImports: ArchBuiltinImportHit[];
+  coverageGaps: ArchCoverageGap[];
+  compareBaseRef?: string | null;
+  compareBaseSha?: string | null;
+  addedModuleEdges?: ArchModuleEdge[];
+  removedModuleEdges?: ArchModuleEdge[];
+  activeGuardrailRules: Rule[];
+  checkouts?: Array<{
+    id: number;
+    path: string;
+    kind: string;
+    branch: string | null;
+    headSha: string | null;
+    dirtyCount: number;
+    isManagedWorktree?: boolean;
+  }>;
+  capturedAt: string;
+}
+
+export interface ArchWaiverEntry {
+  targetId: string;
+  reason: string;
+  violationSignature: string;
+  waivedViolations: string[];
+  actor: string;
+  createdAt: string;
+}
+
+export interface ArchViolationItem {
+  file?: string;
+  line?: number;
+  detail: string;
+  key: string;
+}
+
+export interface ArchClauseEvaluation {
+  targetId: string;
+  source: 'rule' | 'item_clause';
+  ruleId?: number | null;
+  clauseId?: string | null;
+  title: string;
+  spec: ArchCheckSpec;
+  status: ArchEvalStatus;
+  freshness: 'fresh' | 'stale';
+  summary: string;
+  violations: ArchViolationItem[];
+  baselineDebtCount: number;
+  waiver?: ArchWaiverEntry | null;
+}
+
+export interface ItemArchGateCompact {
+  itemId: string;
+  mode: ArchContractMode;
+  rev: number;
+  status: ArchEvalStatus;
+  freshness: 'fresh' | 'stale';
+  fail: number;
+  pending: number;
+  waived: number;
+  topIssue?: string | null;
+  drilldownRef: string;
+}
+
+export interface ItemArchitectureEvaluation {
+  itemId: string;
+  projectKey: string;
+  checkoutId: number | null;
+  checkoutPath: string | null;
+  branch: string | null;
+  mode: ArchContractMode;
+  revision: number;
+  baseBranch: string | null;
+  baseCommitSha: string | null;
+  effectiveMergeBaseSha: string | null;
+  currentHeadSha: string | null;
+  codeFingerprint: string;
+  archContractDigest: string;
+  overallStatus: ArchEvalStatus;
+  freshness: 'fresh' | 'stale';
+  staleReason: string | null;
+  canReleaseGate: boolean;
+  clauses: ArchCheckSpec[];
+  waivers: ArchWaiverEntry[];
+  rejectedNotes: string[];
+  evaluations: ArchClauseEvaluation[];
+  undeclaredAddedEdges: ArchModuleEdge[];
+  undeclaredRemovedEdges: ArchModuleEdge[];
+  unattributableInScopeFiles: string[];
+  coverageGaps: ArchCoverageGap[];
+  compact: ItemArchGateCompact;
+  updatedAt: string;
 }

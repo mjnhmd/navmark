@@ -25,6 +25,7 @@ import {
 } from './agentSessions.js';
 import { listWorkstreams } from './boardIntelligence.js';
 import { enrichItemDetailMeta } from './detailEnrichment.js';
+import { computeItemArchContractDigest } from './architecture.js';
 import {
   computeDualTokenSummary,
   computeEvolutionPulse24h,
@@ -881,6 +882,11 @@ export function getItemWorkbenchDetail(
   let staleness: RunmarkStalenessExplanation | null = null;
   if (harvest?.postRunmark && options.probeLocalGit && primaryCheckout?.exists) {
     const trusted = getProjectTrustedCommands(db, primaryCheckout.projectKey);
+    const archContractDigest = computeItemArchContractDigest(
+      db,
+      detail.id,
+      primaryCheckout.projectKey,
+    );
     const inputsFp = computeInputsFingerprint({
       title: detail.title,
       description: detail.description,
@@ -888,6 +894,7 @@ export function getItemWorkbenchDetail(
       reproductionSteps: reproductionStepsOf(detail),
       trackerKey: detail.trackerKey,
       trustedCommands: trusted,
+      archContractDigest,
     });
     const currentRunmark = captureWorkspaceRunmark(primaryCheckout.path, {
       inputsFingerprint: inputsFp,

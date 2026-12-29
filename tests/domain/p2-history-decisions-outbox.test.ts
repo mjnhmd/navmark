@@ -84,8 +84,8 @@ describe('P2 Minimal High-Value Upgrades: History Turn Window, Decisions/30% Flo
 
       const db = openDb(dbPath, { driver });
       try {
-        expect(SCHEMA_VERSION).toBe(6);
-        expect(readMeta(db, 'schema_version')).toBe('6');
+        expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(6);
+        expect(readMeta(db, 'schema_version')).toBe(String(SCHEMA_VERSION));
         const cols = db
           .prepare<{ name: string }>('PRAGMA table_info(item_plain_brief)')
           .all()

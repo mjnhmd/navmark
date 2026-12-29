@@ -19,6 +19,11 @@ import type { Db } from '../db/index.js';
 import type { LlmTransport } from '../indexer/summarize.js';
 import type { BriefExtractionMaterials, BriefExtractorAdapter } from '../shared/pluginSdk.js';
 import { aiConfigOf, createAiTransport } from './aiProvider.js';
+import {
+  computeItemArchContractDigest,
+  getItemArchContract,
+  listActiveArchitectureRules,
+} from './architecture.js';
 import { redactCredentialsPreserveSignedMedia } from './credentialTripwire.js';
 import { nowIso } from './ids.js';
 import { readInstallation } from './installation.js';
@@ -61,6 +66,14 @@ export interface ItemBriefMaterials extends BriefExtractionMaterials {
     sender: string | null;
     channelName: string | null;
     sourcePlugin: string | null;
+  } | null;
+  archMaterials: {
+    mode: 'observe' | 'enforce';
+    revision: number;
+    guardrailTitles: string[];
+    clauseTitles: string[];
+    waiverNotes: string[];
+    rejectedNotes: string[];
   } | null;
   sourceDigest: string;
 }
@@ -376,6 +389,26 @@ export function collectItemBriefMaterials(
     (rc) => `[${rc.category}] ${redactText(rc.mechanism)}${rc.avoidance ? ` -> ${redactText(rc.avoidance)}` : ''}`,
   );
 
+  const primaryProjectKey = detail.projects[0]?.projectKey ?? null;
+  const archDigest = primaryProjectKey
+    ? computeItemArchContractDigest(db, detail.id, primaryProjectKey)
+    : null;
+  let archMaterials: ItemBriefMaterials['archMaterials'] = null;
+  if (primaryProjectKey && archDigest) {
+    const contract = getItemArchContract(db, detail.id, primaryProjectKey);
+    const guardrails = listActiveArchitectureRules(db, primaryProjectKey);
+    archMaterials = {
+      mode: contract?.mode ?? 'observe',
+      revision: contract?.revision ?? 0,
+      guardrailTitles: guardrails.slice(0, 4).map((r) => r.title),
+      clauseTitles: (contract?.clauses ?? []).slice(0, 4).map((c) => c.title),
+      waiverNotes: (contract?.waivers ?? [])
+        .slice(0, 3)
+        .map((w) => `${w.targetId}: ${w.reason}`),
+      rejectedNotes: (contract?.rejectedNotes ?? []).slice(0, 3),
+    };
+  }
+
   const digestPayload = {
     v: BRIEF_PROMPT_VERSION,
     extractor: options.briefExtractor?.id ?? 'core',
@@ -390,6 +423,7 @@ export function collectItemBriefMaterials(
     harvestHypothesis: harvestSummary?.forensicHypothesis ?? '',
     changedFiles: harvestSummary?.changedFiles ?? [],
     untrustedNames: untrustedFiles.map((u) => `${u.name}:${u.content.length}`),
+    ...(archDigest ? { archDigest } : {}),
   };
   const sourceDigest = createHash('sha256')
     .update(JSON.stringify(digestPayload))
@@ -406,6 +440,7 @@ export function collectItemBriefMaterials(
     harvestSummary,
     sessionReplies,
     inboxInfo,
+    archMaterials,
     sourceDigest,
   };
 }
@@ -538,13 +573,28 @@ function parseStoredStringList(raw: string | null | undefined): string[] {
 export function extractDecisionsAndOptionsDeterministic(
   materials: ItemBriefMaterials,
 ): { confirmedDecisions: string[]; exploredOptions: string[] } {
-  const { item, harvestSummary } = materials;
+  const { item, harvestSummary, archMaterials } = materials;
   const confirmed: string[] = [];
   const explored: string[] = [];
   const pushUnique = (list: string[], text: string) => {
     const clean = redactText(text).replace(/\s+/g, ' ').trim().slice(0, 180);
     if (clean && !list.includes(clean) && list.length < 6) list.push(clean);
   };
+
+  if (archMaterials) {
+    for (const title of archMaterials.clauseTitles) {
+      pushUnique(confirmed, `Arch contract (${archMaterials.mode} v${archMaterials.revision}): ${title}`);
+    }
+    for (const gTitle of archMaterials.guardrailTitles.slice(0, 2)) {
+      pushUnique(confirmed, `Arch guardrail: ${gTitle}`);
+    }
+    for (const w of archMaterials.waiverNotes) {
+      pushUnique(confirmed, `Arch waiver: ${w}`);
+    }
+    for (const rej of archMaterials.rejectedNotes) {
+      pushUnique(explored, `Rejected option: ${rej}`);
+    }
+  }
 
   if (item.acceptance?.trim()) {
     pushUnique(confirmed, `Acceptance: ${item.acceptance}`);

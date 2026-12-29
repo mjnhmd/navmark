@@ -18,7 +18,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 
-import { readMeta, withTx, writeMeta, type Db } from '../db/index.js';
+import { readMeta, tableExists, withTx, writeMeta, type Db } from '../db/index.js';
 import type { LlmTransport } from '../indexer/summarize.js';
 import type {
   GitProjectSignal,
@@ -28,6 +28,7 @@ import type {
 } from '../shared/pluginSdk.js';
 import { listAgentSessions } from './agentSessions.js';
 import { aiConfigOf, createAiTransport, TokenBudgetExceededError, UpstreamQuotaExceededError } from './aiProvider.js';
+import { evaluateItemArchitectureGate, listItemArchContracts } from './architecture.js';
 import {
   activeTuningPoliciesPromptBlock,
   finishAutomationRun,
@@ -925,7 +926,32 @@ export async function evolveBoardIntelligence(
       continue;
     }
 
-    if (autoApply && decision.confidence === 'high') {
+    // Unified Architecture Gate (Gate #4): blocks BOTH deterministic Git merge transitions AND
+    // Brain LLM high-confidence transitions from auto-advancing `item.status` when ANY enforced
+    // project architecture contract on this item has unfulfilled or stale requirements.
+    let archBlockReason: string | null = null;
+    if (tableExists(db, 'item_arch_contract')) {
+      const enforcedContracts = listItemArchContracts(db, current.id).filter(
+        (c) => c.mode === 'enforce',
+      );
+      for (const contract of enforcedContracts) {
+        const archGate = evaluateItemArchitectureGate(db, current.id, {
+          projectKey: contract.projectKey,
+        });
+        if (!archGate.canReleaseGate) {
+          archBlockReason =
+            archGate.compact.topIssue ??
+            archGate.staleReason ??
+            `Architecture gate ${archGate.overallStatus} (${archGate.freshness}) on ${contract.projectKey}`;
+          break;
+        }
+      }
+    }
+    const effectiveReason = archBlockReason
+      ? `[Arch gate hold: ${redactText(archBlockReason).slice(0, 110)}] ${decision.reason}`.slice(0, 240)
+      : decision.reason;
+
+    if (autoApply && decision.confidence === 'high' && !archBlockReason) {
       const prevStatus = current.status;
       updateItem(
         db,
@@ -1016,7 +1042,7 @@ export async function evolveBoardIntelligence(
         current.status,
         decision.proposedStatus,
         decision.confidence,
-        decision.reason,
+        effectiveReason,
         JSON.stringify(decision.evidence),
         JSON.stringify(decision.signalSources),
         evalDigest,
@@ -1029,7 +1055,7 @@ export async function evolveBoardIntelligence(
         tier: 'L1',
         category: 'progress_card',
         title: `看板建议推进 ${current.id}：${current.status} → ${decision.proposedStatus}`,
-        body: `${current.title}\n依据：${decision.reason}`,
+        body: `${current.title}\n依据：${effectiveReason}`,
         drilldownRef: `item:${current.id}`,
         itemId: current.id,
         topicFingerprint: `lifecycle_proposal:${current.id}:${decision.proposedStatus}`,

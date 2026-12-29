@@ -29,6 +29,11 @@ import { dirname, join, resolve } from 'node:path';
 
 import type { Db } from '../db/index.js';
 import type { PluginSecurityPolicy } from '../shared/pluginSdk.js';
+import {
+  computeItemArchContractDigest,
+  evaluateItemArchitectureGate,
+  renderArchitectureDrilldownMarkdown,
+} from './architecture.js';
 import { activeTuningPoliciesPromptBlock } from './automationAudit.js';
 import {
   assertNoCredentialLeak,
@@ -609,6 +614,31 @@ export async function buildRunContextTree(
   // resurrect already-rejected approaches and open questions never get crowded out by rules.
   const confirmedDecisionLines: string[] = [];
   const openQuestionLines: string[] = [];
+  const archContractDigest =
+    detail && projectKey ? computeItemArchContractDigest(db, detail.id, projectKey) : null;
+  const archEval =
+    detail && projectKey && archContractDigest
+      ? evaluateItemArchitectureGate(db, detail.id, { projectKey, workspaceDir: cwd })
+      : null;
+  let archMarkdown = '';
+  if (archEval) {
+    archMarkdown = renderArchitectureDrilldownMarkdown(archEval);
+    writeReadOnlyFile(runContextDir, 'ARCHITECTURE.md', `${archMarkdown}\n`, filesWritten);
+    for (const ev of archEval.evaluations) {
+      if (ev.status === 'fail' || ev.status === 'pending_decision') {
+        openQuestionLines.push(
+          `- Arch gate [${archEval.mode}/rev${archEval.revision} ${ev.status}]: ${safe(ev.title).slice(0, 64)} (${safe(ev.summary).slice(0, 90)})`,
+        );
+      } else {
+        confirmedDecisionLines.push(
+          `- Arch boundary [${ev.status}]: ${safe(ev.title).slice(0, 120)}`,
+        );
+      }
+    }
+    for (const rej of archEval.rejectedNotes) {
+      confirmedDecisionLines.push(`- Rejected approach (do NOT re-introduce): ${safe(rej).slice(0, 130)}`);
+    }
+  }
   if (detail?.acceptance?.trim()) {
     confirmedDecisionLines.push(`- Acceptance: ${safe(detail.acceptance).replace(/\s+/g, ' ').slice(0, 140)}`);
   }
@@ -881,6 +911,11 @@ export async function buildRunContextTree(
       : ['- Constraints: Edit only files required for this task. Local commits allowed; NEVER git push.']),
     `- Context bundle (read-only): \`${runContextDir}\``,
     `  - Task & acceptance: \`TASK.md\` & \`ITEM.json\``,
+    ...(archEval
+      ? [
+          `  - Architecture gate (${archEval.mode}, rev ${archEval.revision}, ${archEval.overallStatus}): \`ARCHITECTURE.md\``,
+        ]
+      : []),
     ...(topicsBundle.topicIds.length > 0
       ? [`  - Matched architecture topics (${topicsBundle.topicIds.length}): \`TOPICS.md\``]
       : []),
@@ -952,6 +987,7 @@ export async function buildRunContextTree(
         inlineContextBlock,
         topicsBundle.markdown,
         priorWorkMarkdown,
+        archMarkdown,
         JSON.stringify(itemSnapshot),
       ].join('\n'),
       {
@@ -976,12 +1012,13 @@ export async function buildRunContextTree(
   }
 
   const inputsFingerprint = computeInputsFingerprint({
-    title,
+    title: detail ? detail.title : title,
     description: detail?.description ?? null,
     acceptance: detail?.acceptance ?? null,
     reproductionSteps: detail ? reproductionStepsOf(detail) : null,
     trackerKey: detail?.trackerKey ?? null,
     trustedCommands,
+    archContractDigest,
   });
   const preRunmark = captureWorkspaceRunmark(cwd, { inputsFingerprint });
 

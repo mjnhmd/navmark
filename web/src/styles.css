@@ -9572,3 +9572,414 @@ html, body { font-size: var(--font-body); }
 .outbox-acked-label {
   font-size: 11.5px;
 }
+
+/* ==========================================================================
+   Intra-Repo Architecture Topology & Item Architecture Guardrail Card (v7)
+   ========================================================================== */
+
+.arch-intra-panel {
+  margin-bottom: 18px;
+}
+.arch-intra-head {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.arch-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.arch-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.arch-toolbar-label {
+  font-weight: 500;
+}
+.arch-checkout-select {
+  min-width: 210px;
+  max-width: 310px;
+  height: 28px;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+.arch-check-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+.arch-filter-input {
+  width: 175px;
+  height: 28px;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+.arch-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--surface-alt);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+.arch-meta-ok {
+  color: var(--ok);
+  font-weight: 600;
+}
+.arch-meta-warn {
+  color: var(--warn);
+  font-weight: 600;
+}
+.arch-diff-add {
+  color: var(--ok);
+}
+.arch-diff-rem {
+  color: var(--danger);
+}
+.arch-guardrail-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+  font-size: 12px;
+}
+.arch-guardrail-label {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.arch-grid {
+  display: grid;
+  grid-template-columns: minmax(250px, 0.9fr) minmax(320px, 1.3fr);
+  gap: 14px;
+}
+@media (max-width: 860px) {
+  .arch-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.arch-col {
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  padding: 10px;
+  background: var(--surface);
+}
+.arch-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.arch-col-head h3 {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-secondary);
+}
+.arch-module-list,
+.arch-edge-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 410px;
+  overflow-y: auto;
+}
+.arch-module-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--surface-alt);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.arch-module-row:hover {
+  border-color: var(--border);
+}
+.arch-module-row.is-selected {
+  border-color: var(--accent);
+  background: var(--surface-elevated);
+}
+.arch-module-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.arch-module-id {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.arch-module-sub {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.arch-module-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.arch-rule-dot {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.arch-edge-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 6px 9px;
+  background: var(--surface-alt);
+}
+.arch-edge-card.is-added {
+  border-left: 3px solid var(--ok);
+}
+.arch-edge-card.is-removed {
+  border-left: 3px solid var(--danger);
+  opacity: 0.85;
+}
+.arch-edge-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 12.5px;
+}
+.arch-edge-pair {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.arch-arrow {
+  color: var(--text-secondary);
+}
+.arch-change-pill {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.arch-change-pill.is-added {
+  background: var(--ok-soft, rgba(22, 163, 74, 0.14));
+  color: var(--ok);
+}
+.arch-change-pill.is-removed {
+  background: var(--danger-soft, rgba(220, 38, 38, 0.14));
+  color: var(--danger);
+}
+.arch-edge-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.arch-sample-files {
+  list-style: none;
+  margin: 7px 0 2px;
+  padding: 6px 8px;
+  border-top: 1px dashed var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.arch-sample-files li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.arch-type-tag {
+  padding: 0 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  font-size: 10px;
+}
+.arch-gaps-disclosure {
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* ItemWorkbenchDrawer Architecture Card */
+.wb-arch-card.is-fail {
+  border-left: 3px solid var(--danger);
+}
+.wb-arch-card.is-pending {
+  border-left: 3px solid var(--warn);
+}
+.wb-arch-head {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.wb-arch-title-group,
+.wb-arch-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.hub-chip-btn.is-active-gate {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.wb-arch-headline {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.wb-arch-body {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.wb-arch-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.wb-arch-clause-form {
+  padding: 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--surface-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.wb-arch-form-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.wb-arch-form-row .input {
+  flex: 1;
+  font-size: 12px;
+  padding: 4px 8px;
+}
+.wb-arch-clause-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wb-arch-clause {
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--surface-alt);
+}
+.wb-arch-clause-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.wb-arch-clause-title,
+.wb-arch-clause-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+.wb-arch-target-id {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.wb-arch-clause-summary {
+  margin: 5px 0 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.wb-arch-violations {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--surface);
+  font-size: 11.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.wb-arch-waive-box {
+  margin-top: 7px;
+  display: flex;
+  gap: 6px;
+}
+.wb-arch-waive-box .input {
+  flex: 1;
+  font-size: 12px;
+}
+.wb-arch-delta {
+  padding: 8px 10px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.wb-arch-delta-title {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.wb-arch-delta-list {
+  list-style: none;
+  margin: 5px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.wb-arch-delta-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}

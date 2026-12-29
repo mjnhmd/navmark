@@ -43,6 +43,7 @@ import { useI18n } from '../i18n';
 import { kindLabel, MOVE_TARGETS, statusLabel } from '../labels';
 import { resolveItemTrackerChips } from '../trackerLinks';
 import { Icon } from './Icon';
+import { ItemArchitectureCard } from './ItemArchitectureCard';
 import { ItemExternalOrigins } from './ItemExternalOrigins';
 import { ItemPlainOverview } from './ItemPlainOverview';
 import { LaunchButtons } from './LaunchButtons';
@@ -167,6 +168,8 @@ export function ItemWorkbenchDrawer({
         return pick('Idle', '空闲待命');
       case 'failed':
         return pick('Failed', '处理异常');
+      case 'architecture_blocked':
+        return pick('Arch blocked', '架构未放行');
       case 'stopped':
         return pick('Stopped', '已停止');
       case 'archived':
@@ -1064,6 +1067,22 @@ export function ItemWorkbenchDrawer({
                 onRefresh={() => void triggerBriefRefresh(item.id, true)}
                 compact
                 onNotice={onNotice}
+              />
+
+              <ItemArchitectureCard
+                itemId={item.id}
+                projectKey={data?.defaultProjectKey ?? item.projectKeys[0] ?? null}
+                activeSessionId={activeSession?.sessionId ?? null}
+                localLaunchEnabled={localLaunchEnabled}
+                onChanged={() => {
+                  void loadDetail(item.id, true);
+                  onChanged?.();
+                }}
+                onNotice={onNotice}
+                onPrefillPrompt={(promptText) => {
+                  setCustomPrompt(promptText);
+                  setShowLaunchForm(true);
+                }}
               />
 
               {hasQuickResources ? (

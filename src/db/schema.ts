@@ -9,7 +9,7 @@
  * IMPORTANT (`SQLITE_DQS=0` compliance): All string literals in SQL MUST use single quotes `'...'`.
  */
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 export const HISTORY_SCHEMA_VERSION = 2;
 
 export interface Migration {
@@ -828,6 +828,7 @@ CREATE TABLE IF NOT EXISTS rule (
   cue                      TEXT NOT NULL DEFAULT '',
   cue_globs_json           TEXT NOT NULL DEFAULT '[]',
   code_refs_json           TEXT NOT NULL DEFAULT '[]',
+  check_spec_json          TEXT,
   mechanism                TEXT NOT NULL,
   scope                    TEXT,
   action                   TEXT NOT NULL,
@@ -1222,6 +1223,49 @@ CREATE TABLE IF NOT EXISTS outbox_past_message (
 );
 CREATE INDEX IF NOT EXISTS outbox_past_topic_idx ON outbox_past_message(topic_fingerprint, sent_at DESC);
 CREATE INDEX IF NOT EXISTS outbox_past_sent_idx ON outbox_past_message(sent_at DESC);
+
+-- ---------------------------------------------------------------- Architecture Memory & 4-State Contracts (v7)
+
+CREATE TABLE IF NOT EXISTS arch_snapshot (
+  id                   INTEGER PRIMARY KEY,
+  project_id           INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+  checkout_id          INTEGER REFERENCES checkout(id) ON DELETE CASCADE,
+  head_sha             TEXT,
+  code_fingerprint     TEXT NOT NULL,
+  analyzer_version     TEXT NOT NULL,
+  modules_json         TEXT NOT NULL DEFAULT '[]',
+  module_edges_json    TEXT NOT NULL DEFAULT '[]',
+  file_edges_json      TEXT NOT NULL DEFAULT '[]',
+  builtin_imports_json TEXT NOT NULL DEFAULT '[]',
+  coverage_gaps_json   TEXT NOT NULL DEFAULT '[]',
+  file_cache_json      TEXT NOT NULL DEFAULT '{}',
+  file_count           INTEGER NOT NULL DEFAULT 0,
+  scan_duration_ms     INTEGER NOT NULL DEFAULT 0,
+  created_at           TEXT NOT NULL,
+  UNIQUE (project_id, code_fingerprint, analyzer_version)
+);
+CREATE INDEX IF NOT EXISTS arch_snapshot_project_head_idx
+  ON arch_snapshot(project_id, head_sha, created_at DESC);
+CREATE INDEX IF NOT EXISTS arch_snapshot_checkout_idx
+  ON arch_snapshot(project_id, checkout_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS item_arch_contract (
+  item_id             TEXT NOT NULL REFERENCES item(id) ON DELETE CASCADE,
+  project_id          INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+  mode                TEXT NOT NULL DEFAULT 'observe' CHECK (mode IN ('observe','enforce')),
+  revision            INTEGER NOT NULL DEFAULT 1,
+  base_branch         TEXT,
+  base_commit_sha     TEXT,
+  clauses_json        TEXT NOT NULL DEFAULT '[]',
+  waivers_json        TEXT NOT NULL DEFAULT '[]',
+  rejected_notes_json TEXT NOT NULL DEFAULT '[]',
+  updated_by          TEXT NOT NULL DEFAULT 'human',
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL,
+  PRIMARY KEY (item_id, project_id)
+);
+CREATE INDEX IF NOT EXISTS item_arch_contract_item_idx
+  ON item_arch_contract(item_id);
 `;
 
 const SESSION_EVAL_V2_TABLES_SQL = `
@@ -1434,8 +1478,51 @@ CREATE TABLE IF NOT EXISTS outbox_past_message (
   outbox_id         TEXT REFERENCES outbox_message(id) ON DELETE SET NULL,
   sent_at           TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS outbox_past_topic_idx ON outbox_past_message(topic_fingerprint, sent_at DESC);
-CREATE INDEX IF NOT EXISTS outbox_past_sent_idx ON outbox_past_message(sent_at DESC);
+  CREATE INDEX IF NOT EXISTS outbox_past_topic_idx ON outbox_past_message(topic_fingerprint, sent_at DESC);
+  CREATE INDEX IF NOT EXISTS outbox_past_sent_idx ON outbox_past_message(sent_at DESC);
+`;
+
+export const ARCH_V7_TABLES_SQL = `
+CREATE TABLE IF NOT EXISTS arch_snapshot (
+  id                   INTEGER PRIMARY KEY,
+  project_id           INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+  checkout_id          INTEGER REFERENCES checkout(id) ON DELETE CASCADE,
+  head_sha             TEXT,
+  code_fingerprint     TEXT NOT NULL,
+  analyzer_version     TEXT NOT NULL,
+  modules_json         TEXT NOT NULL DEFAULT '[]',
+  module_edges_json    TEXT NOT NULL DEFAULT '[]',
+  file_edges_json      TEXT NOT NULL DEFAULT '[]',
+  builtin_imports_json TEXT NOT NULL DEFAULT '[]',
+  coverage_gaps_json   TEXT NOT NULL DEFAULT '[]',
+  file_cache_json      TEXT NOT NULL DEFAULT '{}',
+  file_count           INTEGER NOT NULL DEFAULT 0,
+  scan_duration_ms     INTEGER NOT NULL DEFAULT 0,
+  created_at           TEXT NOT NULL,
+  UNIQUE (project_id, code_fingerprint, analyzer_version)
+);
+CREATE INDEX IF NOT EXISTS arch_snapshot_project_head_idx
+  ON arch_snapshot(project_id, head_sha, created_at DESC);
+CREATE INDEX IF NOT EXISTS arch_snapshot_checkout_idx
+  ON arch_snapshot(project_id, checkout_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS item_arch_contract (
+  item_id             TEXT NOT NULL REFERENCES item(id) ON DELETE CASCADE,
+  project_id          INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+  mode                TEXT NOT NULL DEFAULT 'observe' CHECK (mode IN ('observe','enforce')),
+  revision            INTEGER NOT NULL DEFAULT 1,
+  base_branch         TEXT,
+  base_commit_sha     TEXT,
+  clauses_json        TEXT NOT NULL DEFAULT '[]',
+  waivers_json        TEXT NOT NULL DEFAULT '[]',
+  rejected_notes_json TEXT NOT NULL DEFAULT '[]',
+  updated_by          TEXT NOT NULL DEFAULT 'human',
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL,
+  PRIMARY KEY (item_id, project_id)
+);
+CREATE INDEX IF NOT EXISTS item_arch_contract_item_idx
+  ON item_arch_contract(item_id);
 `;
 
 export const MIGRATIONS: readonly Migration[] = [
@@ -1510,6 +1597,17 @@ export const MIGRATIONS: readonly Migration[] = [
     requiresTable: 'item_plain_brief',
     guard: { table: 'item_plain_brief', column: 'explored_options_json' },
     sql: `ALTER TABLE item_plain_brief ADD COLUMN explored_options_json TEXT NOT NULL DEFAULT '[]';`,
+  },
+  {
+    version: 7,
+    description: 'Add optional check_spec_json column to rule for deterministic architecture guardrails',
+    guard: { table: 'rule', column: 'check_spec_json' },
+    sql: `ALTER TABLE rule ADD COLUMN check_spec_json TEXT;`,
+  },
+  {
+    version: 7,
+    description: 'Create arch_snapshot and item_arch_contract tables for architecture memory and 4-state contract gating',
+    sql: ARCH_V7_TABLES_SQL,
   },
 ];
 

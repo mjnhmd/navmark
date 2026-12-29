@@ -1703,6 +1703,100 @@ export function getProject(key: string): Promise<ProjectDetailResponse> {
   return request(`/api/projects/${encodeURIComponent(key)}`);
 }
 
+export function getProjectArchitectureApi(
+  key: string,
+  options: {
+    checkoutId?: number | null;
+    compareBase?: string | null;
+    includeTypeEdges?: boolean;
+    refresh?: boolean;
+  } = {},
+): Promise<import('../../src/shared/types').ArchSnapshotView> {
+  return request(
+    `/api/projects/${encodeURIComponent(key)}/architecture${query({
+      checkoutId: options.checkoutId ?? undefined,
+      compareBase: options.compareBase ?? undefined,
+      includeTypeEdges:
+        options.includeTypeEdges === undefined ? undefined : options.includeTypeEdges ? '1' : '0',
+      refresh: options.refresh ? '1' : undefined,
+    })}`,
+  );
+}
+
+export function getItemArchitectureApi(
+  itemId: string,
+  options: { checkoutId?: number | null; projectKey?: string | null } = {},
+): Promise<import('../../src/shared/types').ItemArchitectureEvaluation> {
+  return request(
+    `/api/items/${encodeURIComponent(itemId)}/architecture${query({
+      checkoutId: options.checkoutId ?? undefined,
+      projectKey: options.projectKey ?? undefined,
+    })}`,
+  );
+}
+
+export function saveItemArchitectureApi(
+  itemId: string,
+  body: {
+    projectKey?: string | null;
+    expectRevision?: number;
+    mode?: import('../../src/shared/types').ArchContractMode;
+    baseBranch?: string | null;
+    baseCommitSha?: string | null;
+    clauses?: import('../../src/shared/types').ArchCheckSpec[];
+    rejectedNotes?: string[];
+  },
+): Promise<import('../../src/shared/types').ItemArchitectureEvaluation> {
+  return request(`/api/items/${encodeURIComponent(itemId)}/architecture`, {
+    method: 'PUT',
+    body,
+  });
+}
+
+export function saveItemArchitectureWaiverApi(
+  itemId: string,
+  body: {
+    projectKey?: string | null;
+    targetId: string;
+    reason?: string;
+    revoke?: boolean;
+  },
+): Promise<{ evaluation: import('../../src/shared/types').ItemArchitectureEvaluation }> {
+  return request(`/api/items/${encodeURIComponent(itemId)}/architecture/waivers`, {
+    method: 'POST',
+    body,
+  });
+}
+
+export function promoteItemClauseToRuleApi(
+  itemId: string,
+  body: {
+    projectKey?: string | null;
+    promoteClauseId: string;
+    cue?: string;
+    propagation?: 'local' | 'cross_repo';
+  },
+): Promise<{
+  rule: import('../../src/shared/types').Rule;
+  evaluation: import('../../src/shared/types').ItemArchitectureEvaluation;
+}> {
+  return request(`/api/items/${encodeURIComponent(itemId)}/architecture/waivers`, {
+    method: 'POST',
+    body,
+  });
+}
+
+export function sendAgentSessionMessageApi(
+  sessionId: string,
+  text: string,
+): Promise<{ ok: boolean; sent: boolean; session: import('../../src/shared/types').AgentSessionRecord | null }> {
+  return request(`/api/sessions/${encodeURIComponent(sessionId)}/message`, {
+    method: 'POST',
+    body: { text },
+    timeoutMs: 25_000,
+  });
+}
+
 export function searchKnowledge(
   q: string,
   options: { project?: string; limit?: number; expand?: number } = {},

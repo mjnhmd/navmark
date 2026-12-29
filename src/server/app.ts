@@ -158,7 +158,9 @@ export function createApp(db: Db, opts: CreateAppOptions = {}): Hono {
               : err.code === 'rollback_conflict' ||
                   err.code === 'git_conflict' ||
                   err.code === 'conflict' ||
-                  err.code === 'maintenance_busy'
+                  err.code === 'maintenance_busy' ||
+                  err.code === 'architecture_violation' ||
+                  err.code === 'architecture_pending_decision'
                 ? 409
                 : err.code === 'token_budget_exceeded'
                   ? 429

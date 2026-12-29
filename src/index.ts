@@ -30,4 +30,23 @@ export {
   SCHEMA_VERSION,
 } from './db/schema.js';
 export * from './history/index.js';
+export {
+  computeItemArchContractDigest,
+  evaluateItemArchitectureGate,
+  getItemArchContract,
+  getProjectArchitecture,
+  listActiveArchitectureRules,
+  promoteClauseToProjectRule,
+  renderArchitectureDrilldownMarkdown,
+  renderProjectArchitectureDrilldownMarkdown,
+  saveItemArchContract,
+  saveItemArchWaiver,
+} from './domain/architecture.js';
+export {
+  ARCH_ANALYZER_VERSION,
+  extractModuleSpecifiers,
+  isNodeBuiltinSpecifier,
+  scanGitCommitArchitecture,
+  scanWorkspaceArchitecture,
+} from './indexer/archScan.js';
 export { migrateFromPpm, type MigrateFromPpmOptions, type MigrateFromPpmResult } from './domain/migrateFromPpm.js';

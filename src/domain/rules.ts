@@ -7,6 +7,8 @@ import { nowIso } from './ids.js';
 import { redactText } from './projectKey.js';
 import type {
   Actor,
+  ArchAssertSpec,
+  ArchCheckSpec,
   RootCause,
   RootCauseState,
   Rule,
@@ -27,6 +29,7 @@ interface RuleRow {
   cue?: string | null;
   cue_globs_json?: string | null;
   code_refs_json?: string | null;
+  check_spec_json?: string | null;
   mechanism: string;
   scope: string | null;
   action: string;
@@ -94,6 +97,116 @@ function parseCodeRefs(raw: string | null | undefined): RuleCodeRef[] {
     );
   } catch {
     return [];
+  }
+}
+
+export function validateArchCheckSpec(raw: unknown): ArchCheckSpec {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ValidationError('Architecture checkSpec must be a JSON object');
+  }
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+  const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+  if (!id || !/^[A-Za-z0-9._:-]{1,80}$/.test(id)) {
+    throw new ValidationError('checkSpec.id must be 1-80 alphanumeric/._:- characters');
+  }
+  if (!title) {
+    throw new ValidationError('checkSpec.title cannot be empty');
+  }
+  const scopeGlobs = Array.isArray(obj.scopeGlobs)
+    ? obj.scopeGlobs
+        .filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
+        .map((g) => g.trim())
+        .slice(0, 24)
+    : undefined;
+
+  const rawAssert = obj.assert;
+  if (!rawAssert || typeof rawAssert !== 'object' || Array.isArray(rawAssert)) {
+    throw new ValidationError('checkSpec.assert must be an object');
+  }
+  const a = rawAssert as Record<string, unknown>;
+  const kind = typeof a.kind === 'string' ? a.kind.trim() : '';
+  let assertSpec: ArchAssertSpec;
+
+  if (kind === 'forbid_builtin_modules') {
+    if (a.runtime !== undefined && a.runtime !== 'node') {
+      throw new ValidationError('forbid_builtin_modules currently supports runtime="node"');
+    }
+    assertSpec = {
+      kind: 'forbid_builtin_modules',
+      runtime: 'node',
+      includeTypeImports: a.includeTypeImports !== false,
+      includeDynamicLiterals: a.includeDynamicLiterals !== false,
+    };
+  } else if (
+    kind === 'forbid_module_edge' ||
+    kind === 'require_module_edge' ||
+    kind === 'remove_module_edge'
+  ) {
+    const fromModule = typeof a.fromModule === 'string' ? a.fromModule.trim() : '';
+    const toModule = typeof a.toModule === 'string' ? a.toModule.trim() : '';
+    if (!fromModule || !toModule) {
+      throw new ValidationError(`${kind} requires non-empty fromModule and toModule`);
+    }
+    if (kind === 'forbid_module_edge') {
+      assertSpec = {
+        kind,
+        fromModule,
+        toModule,
+        ...(typeof a.allowTypeOnly === 'boolean' ? { allowTypeOnly: a.allowTypeOnly } : {}),
+      };
+    } else {
+      assertSpec = { kind, fromModule, toModule };
+    }
+  } else if (kind === 'command_with_test_anchor') {
+    const trustedCommandKind = a.trustedCommandKind === 'check' ? 'check' : a.trustedCommandKind === 'test' ? 'test' : null;
+    const testFile = typeof a.testFile === 'string' ? a.testFile.trim().replace(/\\/g, '/').replace(/^\.\//, '') : '';
+    const anchorText = typeof a.anchorText === 'string' ? a.anchorText.trim() : '';
+    if (!trustedCommandKind || !testFile || !anchorText) {
+      throw new ValidationError(
+        'command_with_test_anchor requires trustedCommandKind ("check"|"test"), testFile, and anchorText',
+      );
+    }
+    assertSpec = {
+      kind: 'command_with_test_anchor',
+      trustedCommandKind,
+      ...(typeof a.commandLabel === 'string' && a.commandLabel.trim()
+        ? { commandLabel: a.commandLabel.trim() }
+        : {}),
+      testFile,
+      anchorText,
+    };
+  } else if (kind === 'require_readonly_capability') {
+    const stage = a.stage === 'forensic' || a.stage === 'review' ? a.stage : undefined;
+    const adapterGlobs = Array.isArray(a.adapterGlobs)
+      ? a.adapterGlobs
+          .filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
+          .map((g) => g.trim())
+          .slice(0, 12)
+      : undefined;
+    assertSpec = {
+      kind: 'require_readonly_capability',
+      ...(stage ? { stage } : {}),
+      ...(adapterGlobs && adapterGlobs.length > 0 ? { adapterGlobs } : {}),
+    };
+  } else {
+    throw new ValidationError(`Unsupported checkSpec.assert.kind: ${kind}`);
+  }
+
+  return {
+    id,
+    title,
+    ...(scopeGlobs && scopeGlobs.length > 0 ? { scopeGlobs } : {}),
+    assert: assertSpec,
+  };
+}
+
+function parseCheckSpec(raw: string | null | undefined): ArchCheckSpec | null {
+  if (!raw) return null;
+  try {
+    return validateArchCheckSpec(JSON.parse(raw));
+  } catch {
+    return null;
   }
 }
 
@@ -175,6 +288,7 @@ function toRule(row: RuleRow): Rule {
     cue: row.cue ?? '',
     cueGlobs: parseStringList(row.cue_globs_json),
     codeRefs: parseCodeRefs(row.code_refs_json),
+    checkSpec: parseCheckSpec(row.check_spec_json),
     mechanism: row.mechanism,
     scope: row.scope,
     action: row.action,
@@ -341,6 +455,7 @@ export interface CreateRuleInput {
   cue?: string;
   cueGlobs?: string[];
   codeRefs?: RuleCodeRef[];
+  checkSpec?: ArchCheckSpec | null;
   mechanism: string;
   action: string;
   scope?: string;
@@ -491,7 +606,31 @@ export function createRule(db: Db, input: CreateRuleInput): Rule {
       now,
       now,
     );
-  return toRule(requireRule(db, Number(info.lastInsertRowid)));
+  const newId = Number(info.lastInsertRowid);
+  if (input.checkSpec !== undefined) {
+    const validated = input.checkSpec ? validateArchCheckSpec(input.checkSpec) : null;
+    db.prepare('UPDATE rule SET check_spec_json = ? WHERE id = ?').run(
+      validated ? JSON.stringify(validated) : null,
+      newId,
+    );
+  }
+  return toRule(requireRule(db, newId));
+}
+
+export function updateRuleCheckSpec(
+  db: Db,
+  idOrPrefix: number | string,
+  checkSpec: ArchCheckSpec | null,
+): Rule {
+  const row = resolveRule(db, idOrPrefix);
+  const validated = checkSpec ? validateArchCheckSpec(checkSpec) : null;
+  const now = nowIso();
+  db.prepare('UPDATE rule SET check_spec_json = ?, updated_at = ? WHERE id = ?').run(
+    validated ? JSON.stringify(validated) : null,
+    now,
+    row.id,
+  );
+  return toRule(requireRule(db, row.id));
 }
 
 export function updateRulePropagation(

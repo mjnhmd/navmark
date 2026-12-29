@@ -15,7 +15,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 
-import type { Db } from '../db/index.js';
+import { tableExists, type Db } from '../db/index.js';
 import {
   getAgentSession,
   linkAgentSessionToItem,
@@ -23,6 +23,11 @@ import {
   upsertAgentSession,
   type WorktreeMode,
 } from '../domain/agentSessions.js';
+import {
+  computeItemArchContractDigest,
+  evaluateItemArchitectureGate,
+  getItemArchContract,
+} from '../domain/architecture.js';
 import {
   finishAutomationRun,
   isDailyTokenBudgetExceeded,
@@ -40,7 +45,7 @@ import {
   recordWrongRepoCorrection,
   type RegisteredConsolidationRule,
 } from '../domain/correctionLoop.js';
-import { NotFoundError, ValidationError } from '../domain/errors.js';
+import { AppError, NotFoundError, ValidationError } from '../domain/errors.js';
 import { graphItemDetail } from '../domain/graph.js';
 import { readInstallation } from '../domain/installation.js';
 import { pickCheckout } from '../domain/itemContext.js';
@@ -214,6 +219,7 @@ export interface PipelineRunResult {
     | 'readonly_completed'
     | 'verify_failed'
     | 'review_blocked'
+    | 'architecture_blocked'
     | 'wrong_repo'
     | 'rerouted'
     | 'dedup_skipped'
@@ -813,6 +819,57 @@ export async function runAgentPipeline(
   };
 
   try {
+    // Gate #1 (Pre-dispatch architecture conflict / capability check):
+    // When an item explicitly enabled `enforce` mode and already has an unwaived `pending_decision`
+    // (contradictory clauses or unsandboxed read-only runtime capability conflict), reject dispatch
+    // synchronously instead of hanging a coroutine or burning runtime quota.
+    if (item && tableExists(db, 'item_arch_contract')) {
+      const preContract = getItemArchContract(db, item.id, options.projectKey);
+      if (preContract?.mode === 'enforce') {
+        const checkReviewRt = options.enableReview ?? true;
+        const checkForensicRt = options.enableForensic ?? item.kind === 'bug';
+        const preArch = evaluateItemArchitectureGate(db, item.id, {
+          projectKey: options.projectKey,
+          workspaceDir: options.repoRoot,
+          selectedRuntimeCapabilities: checkReviewRt
+            ? {
+                id: reviewRuntime.id,
+                enforcesReadOnlySandbox: reviewRuntime.capabilities.enforcesReadOnlySandbox,
+              }
+            : checkForensicRt
+              ? {
+                  id: runtime.id,
+                  enforcesReadOnlySandbox: runtime.capabilities.enforcesReadOnlySandbox,
+                }
+              : null,
+        });
+        const pendingBlockers = preArch.evaluations.filter(
+          (e) => e.status === 'pending_decision',
+        );
+        if (pendingBlockers.length > 0) {
+          const reasonText = pendingBlockers
+            .map((e) => `${e.targetId} (${e.title}): ${e.summary}`)
+            .join('; ')
+            .slice(0, 340);
+          enqueueOutboxSafe(db, {
+            dedupKey: `arch_decision:${item.id}:rev${preArch.revision}:pre_dispatch`,
+            tier: 'L2',
+            category: 'decision_fork',
+            title: `${item.id} 架构约束待拍板，暂停派发`,
+            body: `${item.title}\n${reasonText}`,
+            drilldownRef: `arch:${item.id}`,
+            itemId: item.id,
+            projectKey: options.projectKey,
+            topicFingerprint: `arch_decision:${item.id}`,
+          });
+          throw new AppError(
+            'architecture_pending_decision',
+            `Architecture contract on ${item.id} has unresolved decision(s) before dispatch: ${reasonText}`,
+          );
+        }
+      }
+    }
+
     // Pre-dispatch session deduplication guard: runs BEFORE quota reclaim, worktree creation,
     // and runtime stage execution so duplicate auto-dispatches never create useless worktrees
     // or burn tokens when an active or recently updated session already covers the same anchors.
@@ -3047,11 +3104,36 @@ export async function runAgentPipeline(
     let commitSha: string | null = null;
     let committedFiles: string[] = [];
 
+    // Gate #2 (Post-review / Pre-Stage-5 Architecture Gate):
+    // Evaluates against the final workspace (compatible with `rebaseRunmarkForExternalWorktree`).
+    // In `enforce` mode, unfulfilled or stale contracts skip Stage 5 auto-commit, keep worktree
+    // edits intact, and settle cleanly as `architecture_blocked`.
+    const postExecArch =
+      item &&
+      tableExists(db, 'item_arch_contract') &&
+      computeItemArchContractDigest(db, item.id, options.projectKey)
+        ? evaluateItemArchitectureGate(db, item.id, {
+            projectKey: options.projectKey,
+            workspaceDir: workspace.cwd,
+            sessionId: mainSessionId,
+            selectedRuntimeCapabilities: shouldRunReview
+              ? {
+                  id: reviewRuntime.id,
+                  enforcesReadOnlySandbox: reviewRuntime.capabilities.enforcesReadOnlySandbox,
+                }
+              : null,
+          })
+        : null;
+    const archGateBlocked = Boolean(
+      postExecArch && postExecArch.mode === 'enforce' && !postExecArch.canReleaseGate,
+    );
+
     if (
       autoCommitMode === 'on_pass' &&
       verifyPass.allPassed &&
       !reviewMutatedWorkspace &&
-      finalReviewVerdict !== 'block'
+      finalReviewVerdict !== 'block' &&
+      !archGateBlocked
     ) {
       const preCommitDiff = getCleanWorkspaceDiff(db, mainSessionId, { securityPolicy });
       if (preCommitDiff.tripwireClean && preCommitDiff.changedFiles.length > 0) {
@@ -3084,13 +3166,20 @@ export async function runAgentPipeline(
       ? 'verify_failed'
       : finalReviewVerdict === 'block'
         ? 'review_blocked'
-        : 'succeeded';
+        : archGateBlocked
+          ? 'architecture_blocked'
+          : 'succeeded';
 
     updateAgentSessionStatus(db, mainSessionId, {
       status: pipelineStatus === 'succeeded' ? 'completed' : pipelineStatus,
       settled: true,
       lastAssistantMessage: editSummary,
     });
+    if (archGateBlocked) {
+      db.prepare('UPDATE agent_session SET archive_blocked = 1 WHERE session_id = ?').run(
+        mainSessionId,
+      );
+    }
     mainSessionSettled = true;
 
     const targetLabel = item ? `${item.id} ${item.title}` : options.projectKey;
@@ -3125,6 +3214,19 @@ export async function runAgentPipeline(
         sessionId: mainSessionId,
         projectKey: options.projectKey,
         topicFingerprint: `pipeline_review_blocked:${item?.id ?? options.projectKey}`,
+      });
+    } else if (pipelineStatus === 'architecture_blocked' && item && postExecArch) {
+      enqueueOutboxSafe(db, {
+        dedupKey: `arch_decision:${item.id}:rev${postExecArch.revision}:${mainSessionId}`,
+        tier: 'L2',
+        category: 'decision_fork',
+        title: `${item.id} 架构约束未放行，已暂停自动提交`,
+        body: `${targetLabel}\n${postExecArch.compact.topIssue ?? postExecArch.staleReason ?? '存在未满足的架构护栏或待拍板项'}`,
+        drilldownRef: `arch:${item.id}`,
+        itemId: item.id,
+        sessionId: mainSessionId,
+        projectKey: options.projectKey,
+        topicFingerprint: `arch_decision:${item.id}`,
       });
     } else if (pipelineStatus === 'succeeded' && item) {
       enqueueOutboxSafe(db, {
