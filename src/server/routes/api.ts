@@ -174,6 +174,7 @@ import {
   clearDraftRootCauses,
   confirmRootCause,
   confirmRule,
+  createRule,
   deleteDraftRootCause,
   listRootCauses,
   listRules,
@@ -182,6 +183,7 @@ import {
   ruleCandidates,
   updateRuleCheckSpec,
   updateRulePropagation,
+  validateArchCheckSpec,
 } from '../../domain/rules.js';
 import { ingestScanSnapshot } from '../../domain/scanIngestion.js';
 import { searchAll } from '../../domain/search.js';
@@ -1320,6 +1322,72 @@ export function createApiRoutes(db: Db): Hono {
         forceRefresh,
       }),
     );
+  });
+
+  api.post('/projects/:key/architecture/guardrails', async (c) => {
+    const proj = requireProject(db, decodeURIComponent(c.req.param('key')));
+    const body = await readJson(c);
+    if (!('checkSpec' in body) || !body.checkSpec || typeof body.checkSpec !== 'object') {
+      throw new ValidationError('Missing checkSpec object');
+    }
+    const parsedSpec = validateArchCheckSpec(body.checkSpec);
+    const derivedScopeGlobs =
+      parsedSpec.scopeGlobs && parsedSpec.scopeGlobs.length > 0
+        ? parsedSpec.scopeGlobs
+        : parsedSpec.assert.kind === 'forbid_module_edge' ||
+            parsedSpec.assert.kind === 'require_module_edge' ||
+            parsedSpec.assert.kind === 'remove_module_edge'
+          ? [`${parsedSpec.assert.fromModule}/**`]
+          : undefined;
+    const normalizedSpec = derivedScopeGlobs
+      ? { ...parsedSpec, scopeGlobs: derivedScopeGlobs }
+      : parsedSpec;
+
+    const targetAssertKey = JSON.stringify({
+      assert: normalizedSpec.assert,
+      scopeGlobs: normalizedSpec.scopeGlobs ?? [],
+    });
+    const existing = listRules(db, { status: 'active' }).find(
+      (r) =>
+        r.projectKey === proj.projectKey &&
+        r.checkSpec &&
+        (r.checkSpec.id === normalizedSpec.id ||
+          JSON.stringify({
+            assert: r.checkSpec.assert,
+            scopeGlobs: r.checkSpec.scopeGlobs ?? [],
+          }) === targetAssertKey),
+    );
+    if (existing) {
+      return c.json({ rule: existing, created: false }, 200);
+    }
+
+    const propagationRaw = optionalString(body, 'propagation')?.trim();
+    const propagation = propagationRaw === 'cross_repo' ? 'cross_repo' : 'local';
+    const mechanism =
+      optionalString(body, 'mechanism')?.trim() ||
+      `Project architecture guardrail (${normalizedSpec.id}): ${normalizedSpec.title}`;
+    const action =
+      optionalString(body, 'action')?.trim() ||
+      `Enforce architecture guardrail '${normalizedSpec.title}' (${normalizedSpec.assert.kind})`;
+    const cue =
+      optionalString(body, 'cue')?.trim() || normalizedSpec.id.replace(/[-_:.]+/g, ' ').trim();
+
+    const rule = createRule(db, {
+      projectKey: proj.projectKey,
+      dimension: 'inv',
+      propagation,
+      title: normalizedSpec.title,
+      cue,
+      cueGlobs: derivedScopeGlobs,
+      checkSpec: normalizedSpec,
+      mechanism,
+      action,
+      scope: derivedScopeGlobs?.join(', ') || proj.projectKey,
+      confidence: 'high',
+      status: 'active',
+      actor: (c.req.header('X-NavMark-Actor') ?? 'human') as Actor,
+    });
+    return c.json({ rule, created: true }, 201);
   });
 
   api.post('/projects/:key/flags', async (c) => {

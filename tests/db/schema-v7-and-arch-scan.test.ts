@@ -266,4 +266,131 @@ describe('Schema v7 migration & zero-dependency architecture scanner', () => {
     expect(malformed.gaps.some((g) => g.reason === 'unterminated_syntax')).toBe(true);
     expect(malformed.specifiers).toEqual([]);
   });
+
+  it('scans Android Gradle + Kotlin/Java + mixed RN repos and polyglot Flutter/Dart + Maven + Vue monorepos', () => {
+    // 1. Multi-module Android repo (`course`, `neocoursemain`, `aftersale`, plus mixed `rnJPK`)
+    const androidRepo = join(tempDir, 'course-android-fixture');
+    mkdirSync(join(androidRepo, 'course', 'src', 'main', 'java', 'com', 'youdao', 'course'), { recursive: true });
+    mkdirSync(join(androidRepo, 'neocoursemain', 'src', 'main', 'java', 'com', 'youdao', 'neo'), { recursive: true });
+    mkdirSync(join(androidRepo, 'aftersale', 'src', 'main', 'java', 'com', 'youdao', 'aftersale'), { recursive: true });
+    mkdirSync(join(androidRepo, 'rnJPK', 'src'), { recursive: true });
+
+    writeFileSync(
+      join(androidRepo, 'settings.gradle'),
+      "include ':course'\ninclude ':neocoursemain'\ninclude ':aftersale'\n// include ':legacy'\n",
+    );
+    writeFileSync(
+      join(androidRepo, 'course', 'build.gradle'),
+      "dependencies {\n  implementation project(':neocoursemain')\n  // implementation project(':commented')\n}\n",
+    );
+    writeFileSync(
+      join(androidRepo, 'neocoursemain', 'build.gradle'),
+      "dependencies {\n  api (project(':aftersale'))\n}\n",
+    );
+    writeFileSync(join(androidRepo, 'aftersale', 'build.gradle'), "dependencies {}\n");
+    writeFileSync(
+      join(androidRepo, 'aftersale', 'src', 'main', 'java', 'com', 'youdao', 'aftersale', 'AfterSaleActivity.kt'),
+      'package com.youdao.aftersale\n\nclass AfterSaleActivity\n',
+    );
+    writeFileSync(
+      join(androidRepo, 'neocoursemain', 'src', 'main', 'java', 'com', 'youdao', 'neo', 'NeoHomeFragment.kt'),
+      'package com.youdao.neo\n\nimport com.youdao.aftersale.AfterSaleActivity\n\nclass NeoHomeFragment\n',
+    );
+    writeFileSync(
+      join(androidRepo, 'course', 'src', 'main', 'java', 'com', 'youdao', 'course', 'MainActivity.java'),
+      'package com.youdao.course;\n\nimport com.youdao.neo.NeoHomeFragment;\nimport com.youdao.aftersale.AfterSaleActivity;\n\npublic class MainActivity {}\n',
+    );
+    writeFileSync(
+      join(androidRepo, 'rnJPK', 'package.json'),
+      JSON.stringify({ name: 'rn-jpk', version: '1.0.0' }),
+    );
+    writeFileSync(
+      join(androidRepo, 'rnJPK', 'src', 'MineScreen.tsx'),
+      'export function MineScreen() { return null; }\n',
+    );
+
+    const androidScan = scanWorkspaceArchitecture(androidRepo);
+    expect(androidScan.modules.map((m) => m.id)).toEqual([
+      'aftersale',
+      'course',
+      'neocoursemain',
+      'rnJPK',
+    ]);
+    expect(androidScan.moduleEdges.map((e) => `${e.fromModule}->${e.toModule}:${e.fileCount}`)).toEqual([
+      'course->aftersale:1',
+      'course->neocoursemain:2',
+      'neocoursemain->aftersale:2',
+    ]);
+
+    // 2. Polyglot Flutter/Dart (`pubspec.yaml` + `package:`) + Maven Java (`pom.xml`) + Vue SFC (`App.vue` + `@/` alias)
+    const classroomRepo = join(tempDir, 'course-classroom-fixture');
+    mkdirSync(join(classroomRepo, 'qinghe_core', 'lib', 'models'), { recursive: true });
+    mkdirSync(join(classroomRepo, 'qinghe_core', 'android', 'app'), { recursive: true });
+    mkdirSync(join(classroomRepo, 'capabilities', 'qinghe_ai', 'lib'), { recursive: true });
+    mkdirSync(join(classroomRepo, 'server', 'qinghe_backend', 'src', 'main', 'java', 'com', 'qinghe', 'api'), {
+      recursive: true,
+    });
+    mkdirSync(join(classroomRepo, 'server', 'qinghe_web', 'src', 'api'), { recursive: true });
+
+    writeFileSync(
+      join(classroomRepo, 'qinghe_core', 'pubspec.yaml'),
+      'name: qinghe_core\nversion: 1.0.0\n',
+    );
+    writeFileSync(
+      join(classroomRepo, 'qinghe_core', 'android', 'app', 'build.gradle'),
+      'dependencies {}\n',
+    );
+    writeFileSync(
+      join(classroomRepo, 'qinghe_core', 'lib', 'models', 'slide.dart'),
+      "part 'slide.g.dart';\nclass Slide {}\n",
+    );
+    writeFileSync(
+      join(classroomRepo, 'capabilities', 'qinghe_ai', 'pubspec.yaml'),
+      'name: qinghe_ai\ndependencies:\n  qinghe_core:\n    path: ../../qinghe_core\n',
+    );
+    writeFileSync(
+      join(classroomRepo, 'capabilities', 'qinghe_ai', 'lib', 'ai_panel.dart'),
+      "import 'package:qinghe_core/models/slide.dart';\nclass AiPanel {}\n",
+    );
+    writeFileSync(
+      join(classroomRepo, 'server', 'qinghe_backend', 'pom.xml'),
+      '<project><artifactId>qinghe-backend</artifactId></project>\n',
+    );
+    writeFileSync(
+      join(classroomRepo, 'server', 'qinghe_backend', 'src', 'main', 'java', 'com', 'qinghe', 'api', 'CourseController.java'),
+      'package com.qinghe.api;\npublic class CourseController {}\n',
+    );
+    writeFileSync(
+      join(classroomRepo, 'server', 'qinghe_web', 'package.json'),
+      JSON.stringify({ name: 'qinghe-web', version: '1.0.0' }),
+    );
+    writeFileSync(
+      join(classroomRepo, 'server', 'qinghe_web', 'src', 'api', 'client.ts'),
+      'export const fetchSlides = () => [];\n',
+    );
+    writeFileSync(
+      join(classroomRepo, 'server', 'qinghe_web', 'src', 'App.vue'),
+      "<template><div>Don't break</div></template>\n<script setup lang=\"ts\">\nimport { fetchSlides } from '@/api/client';\nvoid fetchSlides();\n</script>\n",
+    );
+
+    const classroomScan = scanWorkspaceArchitecture(classroomRepo);
+    expect(classroomScan.coverageGaps).toEqual([]);
+    expect(classroomScan.modules.map((m) => m.id)).toEqual([
+      'capabilities/qinghe_ai',
+      'qinghe_core',
+      'server/qinghe_backend',
+      'server/qinghe_web',
+    ]);
+    expect(classroomScan.moduleEdges.map((e) => `${e.fromModule}->${e.toModule}:${e.fileCount}`)).toEqual([
+      'capabilities/qinghe_ai->qinghe_core:2',
+    ]);
+    expect(
+      classroomScan.fileEdges.some(
+        (fe) =>
+          fe.fromFile === 'server/qinghe_web/src/App.vue' &&
+          fe.toFile === 'server/qinghe_web/src/api/client.ts' &&
+          fe.line === 3,
+      ),
+    ).toBe(true);
+  });
 });

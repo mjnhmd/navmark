@@ -577,5 +577,104 @@ describe('Architecture memory snapshots & 4-state contract gating', () => {
         db.close();
       }
     });
+
+    it(`[${driver}] enforces zero-click built-in baseline guardrails (one-way foundation, no new cycles, runtime-neutral shared) without manual rules while tolerating baseline debt and supporting single-click waivers`, () => {
+      const db = openDb(join(tempDir, `builtin-${driver.replace(':', '_')}.db`), { driver });
+      try {
+        const autoRepo = join(tempDir, `auto-repo-${driver.replace(':', '_')}`);
+        // Baseline already has a pre-existing legacy cycle between `src/legacyA` <-> `src/legacyB`,
+        // a clean foundation `src/shared`, two clean sibling capabilities `src/orders` & `src/billing`,
+        // and a frontend web module `web/components`.
+        initGitRepo(autoRepo, {
+          'src/shared/dto.ts': 'export interface OrderDto { id: string; }\n',
+          'src/orders/orderService.ts':
+            "import type { OrderDto } from '../shared/dto.js';\nexport const makeOrder = (): OrderDto => ({ id: 'o1' });\n",
+          'src/billing/invoice.ts':
+            "import { makeOrder } from '../orders/orderService.js';\nexport const inv = makeOrder();\n",
+          'web/src/components/OrderView.tsx':
+            "import type { OrderDto } from '../../../src/shared/dto.js';\nexport const view = (o: OrderDto) => o.id;\n",
+          'src/legacyA/a.ts': "import { b } from '../legacyB/b.js';\nexport const a = b + 1;\n",
+          'src/legacyB/b.ts': "import { a } from '../legacyA/a.js';\nexport const b = typeof a === 'number' ? 1 : 0;\n",
+        });
+
+        const proj = addProjectByRemote(db, 'https://github.com/acme-oss/zero-click-guards.git');
+        const now = new Date().toISOString();
+        db.prepare(
+          `INSERT INTO checkout (project_id, kind, path, state, default_branch, observed_at, created_at, updated_at)
+           VALUES (?, 'clone', ?, 'ok', 'main', ?, ?, ?)`,
+        ).run(proj.id, autoRepo, now, now, now);
+
+        // Zero project Rules and zero item clauses!
+        const item = createItem(db, {
+          kind: 'requirement',
+          reuseId: 'REQ-0901',
+          title: 'Add order discount support',
+          projects: [{ projectKey: proj.projectKey }],
+        }).item;
+
+        saveItemArchContract(db, item.id, {
+          projectKey: proj.projectKey,
+          workspaceDir: autoRepo,
+          mode: 'enforce',
+        });
+
+        // 1. Clean baseline passes automatically even with pre-existing `legacyA <-> legacyB` cycle!
+        const baseEval = evaluateItemArchitectureGate(db, item.id, { workspaceDir: autoRepo });
+        expect(baseEval.overallStatus).toBe('pass');
+        expect(baseEval.canReleaseGate).toBe(true);
+        const cycleGuardBase = baseEval.evaluations.find((e) => e.targetId === 'builtin:no-new-cycle');
+        expect(cycleGuardBase?.status).toBe('pass');
+        expect(cycleGuardBase?.baselineDebtCount).toBe(1);
+
+        // 2. AI introduces a NEW sibling cycle `src/orders -> src/billing` (closing `orders <-> billing`)
+        writeFileSync(
+          join(autoRepo, 'src/orders/orderService.ts'),
+          "import type { OrderDto } from '../shared/dto.js';\nimport { inv } from '../billing/invoice.js';\nexport const makeOrder = (): OrderDto => ({ id: String(Boolean(inv)) });\n",
+        );
+        const cycleFail = evaluateItemArchitectureGate(db, item.id, { workspaceDir: autoRepo });
+        expect(cycleFail.overallStatus).toBe('fail');
+        expect(cycleFail.canReleaseGate).toBe(false);
+        expect(cycleFail.evaluations.find((e) => e.targetId === 'builtin:no-new-cycle')?.status).toBe('fail');
+
+        // Revert sibling cycle, then introduce an upward reverse import `src/shared -> src/orders`
+        writeFileSync(
+          join(autoRepo, 'src/orders/orderService.ts'),
+          "import type { OrderDto } from '../shared/dto.js';\nexport const makeOrder = (): OrderDto => ({ id: 'o1' });\n",
+        );
+        writeFileSync(
+          join(autoRepo, 'src/shared/dto.ts'),
+          "import { makeOrder } from '../orders/orderService.js';\nexport interface OrderDto { id: string; }\nexport const sample = makeOrder();\n",
+        );
+        const foundationFail = evaluateItemArchitectureGate(db, item.id, { workspaceDir: autoRepo });
+        expect(foundationFail.overallStatus).toBe('fail');
+        expect(foundationFail.canReleaseGate).toBe(false);
+        expect(
+          foundationFail.evaluations.find((e) => e.targetId === 'builtin:foundation-one-way')?.status,
+        ).toBe('fail');
+        // Single-owner deduplication: waiving `builtin:foundation-one-way` ONCE releases the gate without double-blocking!
+        const waivedFoundation = saveItemArchWaiver(db, item.id, {
+          projectKey: proj.projectKey,
+          workspaceDir: autoRepo,
+          targetId: 'builtin:foundation-one-way',
+          reason: 'Temporary migration bridge approved by user',
+        });
+        expect(waivedFoundation.overallStatus).toBe('waived');
+        expect(waivedFoundation.canReleaseGate).toBe(true);
+
+        // 3. AI adds `node:fs` inside isomorphic `src/shared` -> caught automatically by `builtin:shared-no-node`!
+        writeFileSync(
+          join(autoRepo, 'src/shared/dto.ts'),
+          "import { existsSync } from 'node:fs';\nexport interface OrderDto { id: string; }\nexport const ok = existsSync('.');\n",
+        );
+        const sharedNodeFail = evaluateItemArchitectureGate(db, item.id, { workspaceDir: autoRepo });
+        expect(sharedNodeFail.overallStatus).toBe('fail');
+        expect(sharedNodeFail.canReleaseGate).toBe(false);
+        expect(
+          sharedNodeFail.evaluations.find((e) => e.targetId === 'builtin:shared-no-node')?.status,
+        ).toBe('fail');
+      } finally {
+        db.close();
+      }
+    });
   }
 });

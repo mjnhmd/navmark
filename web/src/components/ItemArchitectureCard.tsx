@@ -459,7 +459,11 @@ export function ItemArchitectureCard({
                         {statusText(ev.status)}
                       </span>
                       <code className="mono wb-arch-target-id">
-                        {ev.source === 'rule' ? `RULE-${ev.ruleId}` : ev.clauseId}
+                        {ev.source === 'rule'
+                          ? `RULE-${ev.ruleId}`
+                          : ev.source === 'builtin_guard'
+                            ? pick('AUTO', '自动防线')
+                            : ev.clauseId}
                       </code>
                       <strong>{ev.title}</strong>
                     </div>

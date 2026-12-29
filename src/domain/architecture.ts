@@ -13,8 +13,8 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 
 import { tableExists, withTx, type Db } from '../db/index.js';
 import {
@@ -63,7 +63,67 @@ import {
 
 const SKIP_TEST_MARKER_RE = /\b(?:it|test|describe)\s*\.\s*(?:skip|only|todo)\s*\(/;
 const FORCED_EXIT_ZERO_RE = /\bprocess\.exit\s*\(\s*0\s*\)/;
-const CODE_PATH_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+const CODE_PATH_EXT_RE =
+  /(?:\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|ets|vue|kt|java|dart)|(?:^|\/)(?:build\.gradle(?:\.kts)?|settings\.gradle(?:\.kts)?|pubspec\.yaml|pom\.xml|package\.json))$/;
+
+/**
+ * Zero-subprocess Git HEAD & branch reader for listing dozens of local worktrees in <1ms
+ * without spawning `git status` across 30+ idle worktree checkouts.
+ */
+function readGitHeadFast(dirPath: string): { branch: string | null; headSha: string | null } {
+  try {
+    const dotGit = join(dirPath, '.git');
+    if (!existsSync(dotGit)) return { branch: null, headSha: null };
+    const st = lstatSync(dotGit);
+    let gitDir = dotGit;
+    let commonDir = dotGit;
+    if (st.isFile()) {
+      const ptr = readFileSync(dotGit, 'utf8').trim();
+      const m = /^gitdir:\s*(.+)$/i.exec(ptr);
+      if (!m?.[1]) return { branch: null, headSha: null };
+      gitDir = resolve(dirPath, m[1].trim());
+      const commondirFile = join(gitDir, 'commondir');
+      if (existsSync(commondirFile)) {
+        commonDir = resolve(gitDir, readFileSync(commondirFile, 'utf8').trim());
+      } else {
+        commonDir = gitDir;
+      }
+    }
+    const headFile = join(gitDir, 'HEAD');
+    if (!existsSync(headFile)) return { branch: null, headSha: null };
+    const headRaw = readFileSync(headFile, 'utf8').trim();
+    if (headRaw.startsWith('ref:')) {
+      const refPath = headRaw.slice(4).trim();
+      const branch = refPath.startsWith('refs/heads/')
+        ? refPath.slice('refs/heads/'.length)
+        : refPath;
+      for (const base of [gitDir, commonDir]) {
+        const looseRef = join(base, refPath);
+        if (existsSync(looseRef)) {
+          const sha = readFileSync(looseRef, 'utf8').trim();
+          if (/^[0-9a-f]{40}$/i.test(sha)) return { branch, headSha: sha };
+        }
+      }
+      const packed = join(commonDir, 'packed-refs');
+      if (existsSync(packed)) {
+        const suffix = ` ${refPath}`;
+        for (const ln of readFileSync(packed, 'utf8').split('\n')) {
+          if (ln.endsWith(suffix)) {
+            const sha = ln.slice(0, 40);
+            if (/^[0-9a-f]{40}$/i.test(sha)) return { branch, headSha: sha };
+          }
+        }
+      }
+      return { branch, headSha: null };
+    }
+    if (/^[0-9a-f]{40}$/i.test(headRaw)) {
+      return { branch: null, headSha: headRaw };
+    }
+  } catch {
+    // non-fatal
+  }
+  return { branch: null, headSha: null };
+}
 
 function gapTouchesGlobs(gapPath: string, globs: string[] | undefined): boolean {
   if (gapPath === '.') return true;
@@ -83,6 +143,11 @@ function gapTouchesGlobs(gapPath: string, globs: string[] | undefined): boolean 
 function gapTouchesModule(gapPath: string, modulePattern: string): boolean {
   if (gapPath === '.') return true;
   const clean = gapPath.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+  if (clean === modulePattern || clean.startsWith(`${modulePattern}/`)) return true;
+  if (modulePattern.endsWith('/*')) {
+    const prefix = modulePattern.slice(0, -1);
+    if (clean.startsWith(prefix)) return true;
+  }
   if (CODE_PATH_EXT_RE.test(clean)) {
     return moduleMatchesPattern(classifyModuleOfFile(clean).moduleId, modulePattern);
   }
@@ -548,6 +613,62 @@ export function listActiveArchitectureRules(db: Db, projectKey: string): Rule[] 
   return listRules(db, { status: 'active', projectKey }).filter((r) => Boolean(r.checkSpec));
 }
 
+export function hasCachedProjectArchSnapshot(db: Db, projectKey: string): boolean {
+  if (!tableExists(db, 'arch_snapshot') || !tableExists(db, 'project')) return false;
+  const row = db
+    .prepare<{ ok: number }>(
+      `SELECT 1 AS ok
+         FROM arch_snapshot s
+         JOIN project p ON p.id = s.project_id
+        WHERE p.project_key = ?
+        LIMIT 1`,
+    )
+    .get(projectKey);
+  return Boolean(row);
+}
+
+const FOUNDATION_MOD_NAME_RE =
+  /(^|\/|[_-])(core|shared|common|base|foundation|assets|types|db|sdk|plugin|utils?)($|\/|[_-])/i;
+
+function isFrontendWebModuleId(id: string): boolean {
+  const norm = id.toLowerCase();
+  return (
+    norm === 'web' ||
+    norm.startsWith('web/') ||
+    /(^|\/|[_-])web$/.test(norm) ||
+    norm.startsWith('frontend/') ||
+    norm === 'frontend'
+  );
+}
+
+function isSharedIsomorphicModuleId(id: string): boolean {
+  const norm = id.toLowerCase();
+  return (
+    norm === 'src/shared' ||
+    norm === 'packages/shared' ||
+    norm === 'shared' ||
+    norm.endsWith('/shared')
+  );
+}
+
+export type BuiltinArchLayer = 'entry' | 'capability' | 'foundation' | 'isolated';
+
+export function classifyArchModuleLayer(
+  mod: Pick<ArchModuleNode, 'id' | 'incomingCount' | 'outgoingCount'>,
+): BuiltinArchLayer {
+  if (mod.incomingCount === 0 && mod.outgoingCount === 0) return 'isolated';
+  if (mod.incomingCount === 0 && mod.outgoingCount > 0) return 'entry';
+  if (mod.incomingCount > 0 && mod.outgoingCount === 0) return 'foundation';
+  if (
+    FOUNDATION_MOD_NAME_RE.test(mod.id) &&
+    mod.incomingCount >= 2 &&
+    mod.incomingCount >= Math.ceil(mod.outgoingCount * 1.4)
+  ) {
+    return 'foundation';
+  }
+  return 'capability';
+}
+
 export function getProjectArchitecture(
   db: Db,
   projectKeyOrAlias: string,
@@ -584,43 +705,52 @@ export function getProjectArchitecture(
   }
 
   if (!targetDir) {
-    const primary = pickCheckout(db, project.id);
-    if (primary && existsSync(primary.path)) {
-      targetDir = resolve(primary.path);
-      selectedCheckoutId =
-        localCheckouts.find((c) => resolve(c.path) === targetDir)?.id ?? null;
-    } else if (localCheckouts[0]) {
-      selectedCheckoutId = localCheckouts[0].id;
-      targetDir = resolve(localCheckouts[0].path);
+    const primaryClone = localCheckouts.find((c) => c.kind === 'clone' && existsSync(c.path));
+    if (primaryClone) {
+      selectedCheckoutId = primaryClone.id;
+      targetDir = resolve(primaryClone.path);
+    } else {
+      const primary = pickCheckout(db, project.id);
+      if (primary && existsSync(primary.path)) {
+        targetDir = resolve(primary.path);
+        selectedCheckoutId =
+          localCheckouts.find((c) => resolve(c.path) === targetDir)?.id ?? null;
+      } else if (localCheckouts[0]) {
+        selectedCheckoutId = localCheckouts[0].id;
+        targetDir = resolve(localCheckouts[0].path);
+      }
     }
   }
 
   const guardrailRules = listActiveArchitectureRules(db, project.projectKey);
 
-  // Build available checkouts & worktrees list for ProjectPage switcher
+  // Build available checkouts & worktrees list for ProjectPage switcher in <1ms using pure-FS
+  // HEAD reading for non-selected checkouts (avoids spawning 90+ git processes on 30-worktree repos).
   const checkoutOptions: NonNullable<ArchSnapshotView['checkouts']> = [];
   for (const c of localCheckouts) {
-    const rm = captureWorkspaceRunmark(c.path);
+    const isTarget = targetDir !== null && resolve(c.path) === targetDir;
+    const fastHead = isTarget ? null : readGitHeadFast(c.path);
     checkoutOptions.push({
       id: c.id,
       path: c.path,
       kind: c.kind,
-      branch: rm.branch ?? c.defaultBranch ?? null,
-      headSha: rm.headSha,
-      dirtyCount: Object.keys(rm.dirtyFileHashes).length,
+      branch: fastHead?.branch ?? c.defaultBranch ?? null,
+      headSha: fastHead?.headSha ?? null,
+      dirtyCount: 0,
       isManagedWorktree: false,
     });
   }
   for (const wt of managedWts) {
     if (checkoutOptions.some((c) => resolve(c.path) === resolve(wt.worktreePath))) continue;
-    const rm = captureWorkspaceRunmark(wt.worktreePath);
+    const isTarget = targetDir !== null && resolve(wt.worktreePath) === targetDir;
+    const fastHead = isTarget ? null : readGitHeadFast(wt.worktreePath);
     checkoutOptions.push({
       id: -wt.id,
       path: wt.worktreePath,
       kind: 'worktree',
-      branch: rm.branch ?? wt.branch,
-      headSha: rm.headSha,
-      dirtyCount: Object.keys(rm.dirtyFileHashes).length,
+      branch: fastHead?.branch ?? wt.branch,
+      headSha: fastHead?.headSha ?? null,
+      dirtyCount: wt.dirtyCount ?? 0,
       isManagedWorktree: true,
     });
   }
@@ -657,6 +787,14 @@ export function getProjectArchitecture(
     forceRefresh: options.forceRefresh,
   });
 
+  for (const co of checkoutOptions) {
+    if (resolve(co.path) === targetDir) {
+      co.branch = runmark.branch ?? co.branch;
+      co.headSha = runmark.headSha ?? co.headSha;
+      co.dirtyCount = Object.keys(runmark.dirtyFileHashes).length;
+    }
+  }
+
   // Enrich modules with matching Topics & active guardrail Rule IDs
   const topics = tableExists(db, 'knowledge_topic') ? listTopics(db, project.projectKey) : [];
   const enrichedModules: ArchModuleNode[] = snapshot.modules.map((mod) => {
@@ -687,16 +825,32 @@ export function getProjectArchitecture(
     .filter((e) => includeTypeEdges || e.runtimeCount > 0)
     .map((e) => ({ ...e, change: 'unchanged' as ArchModuleEdge['change'] }));
 
+  let compareBaseRef: string | null = null;
   let compareBaseSha: string | null = null;
   let addedModuleEdges: ArchModuleEdge[] | undefined;
   let removedModuleEdges: ArchModuleEdge[] | undefined;
 
   if (options.compareBase?.trim()) {
-    const baseSnap = loadOrScanCommitSnapshot(db, {
-      projectId: project.id,
-      repoDir: targetDir,
-      commitRef: options.compareBase.trim(),
-    });
+    const rawBase = options.compareBase.trim();
+    const effectiveBaseRef =
+      rawBase === 'default'
+        ? detectExistingDefaultBranch(targetDir, null) ?? 'main'
+        : rawBase;
+    compareBaseRef = effectiveBaseRef;
+    const resolvedBaseSha = resolveMergeBaseSha(targetDir, runmark.headSha, effectiveBaseRef);
+    const isCleanAtBaseHead =
+      Boolean(resolvedBaseSha) &&
+      resolvedBaseSha === runmark.headSha &&
+      Object.keys(runmark.dirtyFileHashes).length === 0;
+    const baseSnap = !resolvedBaseSha
+      ? null
+      : isCleanAtBaseHead
+        ? snapshot
+        : loadOrScanCommitSnapshot(db, {
+            projectId: project.id,
+            repoDir: targetDir,
+            commitRef: resolvedBaseSha,
+          });
     if (baseSnap) {
       compareBaseSha = baseSnap.headSha;
       const baseVisible = baseSnap.moduleEdges.filter((e) => includeTypeEdges || e.runtimeCount > 0);
@@ -732,9 +886,9 @@ export function getProjectArchitecture(
     moduleEdges: visibleEdges,
     builtinImports: snapshot.builtinImports,
     coverageGaps: snapshot.coverageGaps,
-    ...(options.compareBase?.trim()
+    ...(compareBaseRef
       ? {
-          compareBaseRef: options.compareBase.trim(),
+          compareBaseRef,
           compareBaseSha,
           addedModuleEdges: addedModuleEdges ?? [],
           removedModuleEdges: removedModuleEdges ?? [],
@@ -1948,6 +2102,309 @@ export function evaluateItemArchitectureGate(
       baselineDebtCount,
       waiver: status === 'waived' ? waiver : null,
     });
+  }
+
+  // Zero-click built-in baseline anti-regression guardrails (active automatically without manual Rule setup):
+  // 1. `builtin:foundation-one-way`: core foundation modules must not add new reverse imports to upper layers.
+  // 2. `builtin:no-new-cycle`: modules without mutual cycles in baseline must not form new A <-> B cycles.
+  // 3. `builtin:shared-no-node`: isomorphic shared modules in repos with web frontends must not add `node:*`.
+  // Explicit rules/clauses always take precedence so a single violation is never double-blocked across two targets.
+  if (workspaceAvailable && curSnapshot.modules.length >= 2) {
+    const explicitEntries = allEntries;
+    const isEdgeExplicitlyCovered = (fromMod: string, toMod: string, fromFile: string, typeOnly: boolean): boolean =>
+      explicitEntries.some((en) => {
+        const a = en.spec.assert;
+        if (
+          a.kind !== 'forbid_module_edge' &&
+          a.kind !== 'remove_module_edge' &&
+          a.kind !== 'require_module_edge'
+        ) {
+          return false;
+        }
+        if (!moduleMatchesPattern(fromMod, a.fromModule) || !moduleMatchesPattern(toMod, a.toModule)) {
+          return false;
+        }
+        if (a.kind === 'forbid_module_edge') {
+          if (a.allowTypeOnly === true && typeOnly) return false;
+          return matchesArchGlobs(fromFile, en.spec.scopeGlobs);
+        }
+        return true;
+      });
+
+    const isBuiltinFileExplicitlyCovered = (file: string, typeOnly: boolean): boolean =>
+      explicitEntries.some((en) => {
+        const a = en.spec.assert;
+        if (a.kind !== 'forbid_builtin_modules') return false;
+        if (a.includeTypeImports === false && typeOnly) return false;
+        return matchesArchGlobs(file, en.spec.scopeGlobs);
+      });
+
+    const finalizeBuiltinEval = (params: {
+      targetId: string;
+      spec: ArchCheckSpec;
+      violations: ArchViolationItem[];
+      baselineDebtCount: number;
+      passSummary: string;
+      failSummary: string;
+    }): ArchClauseEvaluation => {
+      const waiver = waiverMap.get(params.targetId) ?? null;
+      let status: ArchEvalStatus = 'pass';
+      let summary = params.passSummary;
+      if (params.violations.length > 0) {
+        const hasUnattr = params.violations.some((v) => v.file && unattributableFiles.includes(v.file));
+        if (hasUnattr) {
+          status = 'pending_decision';
+          for (const v of params.violations) {
+            if (v.file && unattributableFiles.includes(v.file)) {
+              unattributableInScopeSet.add(v.file);
+            }
+          }
+          summary = `${params.violations.length} built-in guardrail hit(s) in unattributable dirty file(s); confirm attribution`;
+        } else {
+          status = 'fail';
+          summary = params.failSummary;
+        }
+      }
+      if ((status === 'fail' || status === 'pending_decision') && waiver) {
+        const waivedSet = new Set(waiver.waivedViolations);
+        const currentKeys = params.violations.map((v) => v.key);
+        if (currentKeys.length > 0 && currentKeys.every((k) => waivedSet.has(k))) {
+          status = 'waived';
+          summary = `Waived by ${waiver.actor}: ${waiver.reason}`;
+        }
+      }
+      return {
+        targetId: params.targetId,
+        source: 'builtin_guard',
+        clauseId: params.targetId,
+        title: params.spec.title,
+        spec: params.spec,
+        status,
+        freshness: 'fresh',
+        summary,
+        violations: params.violations,
+        baselineDebtCount: params.baselineDebtCount,
+        waiver: status === 'waived' ? waiver : null,
+      };
+    };
+
+    const claimedBuiltinFileEdgeKeys = new Set<string>();
+    const refModules =
+      baseSnapshot && baseSnapshot.modules.length >= 2 ? baseSnapshot.modules : curSnapshot.modules;
+    const refLayerMap = new Map(refModules.map((m) => [m.id, classifyArchModuleLayer(m)]));
+    const foundationIds = new Set(
+      [...refLayerMap.entries()].filter(([, l]) => l === 'foundation').map(([id]) => id),
+    );
+    const upperIds = new Set<string>(
+      [...refLayerMap.entries()]
+        .filter(([, l]) => l === 'entry' || l === 'capability')
+        .map(([id]) => id),
+    );
+    for (const m of curSnapshot.modules) {
+      if (!refLayerMap.has(m.id)) {
+        const l = classifyArchModuleLayer(m);
+        if (l === 'entry' || l === 'capability') upperIds.add(m.id);
+      }
+    }
+
+    const baseFileEdgeKeySet = new Set(
+      (baseSnapshot?.fileEdges ?? []).map((fe) => `${fe.fromFile}->${fe.toFile}`),
+    );
+    const baseModEdgeKeySet = new Set(
+      (baseSnapshot?.moduleEdges ?? []).map((e) => `${e.fromModule}->${e.toModule}`),
+    );
+
+    // Built-in Guard #1: One-way core foundation (no new upward reverse dependencies)
+    if (foundationIds.size > 0 && upperIds.size > 0) {
+      const fViolations: ArchViolationItem[] = [];
+      let fDebt = 0;
+      if (baseSnapshot) {
+        for (const fe of curSnapshot.fileEdges) {
+          if (!foundationIds.has(fe.fromModule) || !upperIds.has(fe.toModule)) continue;
+          if (isEdgeExplicitlyCovered(fe.fromModule, fe.toModule, fe.fromFile, fe.typeOnly)) continue;
+          const fileEdgeKey = `${fe.fromFile}->${fe.toFile}`;
+          if (
+            baseFileEdgeKeySet.has(fileEdgeKey) ||
+            baseModEdgeKeySet.has(`${fe.fromModule}->${fe.toModule}`)
+          ) {
+            fDebt += 1;
+            continue;
+          }
+          claimedBuiltinFileEdgeKeys.add(fileEdgeKey);
+          fViolations.push({
+            file: fe.fromFile,
+            line: fe.line,
+            detail: `Foundation module '${fe.fromModule}' newly imports upper-layer module '${fe.toModule}' (${fe.fromFile}:${fe.line} -> ${fe.toFile})`,
+            key: `builtin_foundation:${fileEdgeKey}`,
+          });
+        }
+      }
+      const sampleBase = [...foundationIds][0]!;
+      const sampleUpper = [...upperIds][0]!;
+      evaluations.push(
+        finalizeBuiltinEval({
+          targetId: 'builtin:foundation-one-way',
+          spec: {
+            id: 'builtin:foundation-one-way',
+            title: 'Auto-Guard: Core foundation stays one-way (no reverse imports to upper layers)',
+            assert: { kind: 'forbid_module_edge', fromModule: sampleBase, toModule: sampleUpper },
+          },
+          violations: fViolations,
+          baselineDebtCount: fDebt,
+          passSummary:
+            fDebt > 0
+              ? `No new upward foundation leaks (${fDebt} baseline ref(s) unchanged)`
+              : `Protected ${foundationIds.size} foundation module(s) from upward coupling`,
+          failSummary:
+            fViolations.length > 0
+              ? `Introduced ${fViolations.length} upward reverse import(s) from core foundation (e.g. ${fViolations[0]!.file}:${fViolations[0]!.line})`
+              : 'Foundation boundary violated',
+        }),
+      );
+    }
+
+    // Built-in Guard #2: No newly created A <-> B bidirectional module cycles
+    {
+      const isVirtualEntry = (id: string) => /(^|\/)entry$/i.test(id);
+      const curModEdgeKeySet = new Set(
+        curSnapshot.moduleEdges.map((e) => `${e.fromModule}->${e.toModule}`),
+      );
+      const cViolations: ArchViolationItem[] = [];
+      let cDebt = 0;
+
+      if (baseSnapshot) {
+        const seenPairs = new Set<string>();
+        for (const e of curSnapshot.moduleEdges) {
+          if (e.fromModule === e.toModule) continue;
+          if (isVirtualEntry(e.fromModule) || isVirtualEntry(e.toModule)) continue;
+          if (!curModEdgeKeySet.has(`${e.toModule}->${e.fromModule}`)) continue;
+          const [modA, modB] =
+            e.fromModule < e.toModule ? [e.fromModule, e.toModule] : [e.toModule, e.fromModule];
+          const pairKey = `${modA}::${modB}`;
+          if (seenPairs.has(pairKey)) continue;
+          seenPairs.add(pairKey);
+
+          const aToBInBase = baseModEdgeKeySet.has(`${modA}->${modB}`);
+          const bToAInBase = baseModEdgeKeySet.has(`${modB}->${modA}`);
+          if (aToBInBase && bToAInBase) {
+            cDebt += 1;
+            continue;
+          }
+
+          const newDirections: Array<[string, string]> = [];
+          if (!aToBInBase && bToAInBase) {
+            newDirections.push([modA, modB]);
+          } else if (!bToAInBase && aToBInBase) {
+            newDirections.push([modB, modA]);
+          } else {
+            const countAB =
+              curSnapshot.moduleEdges.find((x) => x.fromModule === modA && x.toModule === modB)
+                ?.fileCount ?? 0;
+            const countBA =
+              curSnapshot.moduleEdges.find((x) => x.fromModule === modB && x.toModule === modA)
+                ?.fileCount ?? 0;
+            newDirections.push(countAB <= countBA ? [modA, modB] : [modB, modA]);
+          }
+
+          for (const [fromMod, toMod] of newDirections) {
+            for (const fe of curSnapshot.fileEdges) {
+              if (fe.fromModule !== fromMod || fe.toModule !== toMod) continue;
+              const fileEdgeKey = `${fe.fromFile}->${fe.toFile}`;
+              if (claimedBuiltinFileEdgeKeys.has(fileEdgeKey)) continue;
+              if (isEdgeExplicitlyCovered(fe.fromModule, fe.toModule, fe.fromFile, fe.typeOnly)) {
+                continue;
+              }
+              cViolations.push({
+                file: fe.fromFile,
+                line: fe.line,
+                detail: `New cyclic dependency ${modA} <-> ${modB} introduced by ${fe.fromFile}:${fe.line} -> ${fe.toFile}`,
+                key: `builtin_cycle:${fileEdgeKey}`,
+              });
+            }
+          }
+        }
+      }
+
+      const firstMod = curSnapshot.modules[0]!.id;
+      const secondMod = curSnapshot.modules[1]!.id;
+      evaluations.push(
+        finalizeBuiltinEval({
+          targetId: 'builtin:no-new-cycle',
+          spec: {
+            id: 'builtin:no-new-cycle',
+            title: 'Auto-Guard: Forbid newly introduced bidirectional module cycles (A <-> B)',
+            assert: { kind: 'forbid_module_edge', fromModule: secondMod, toModule: firstMod },
+          },
+          violations: cViolations,
+          baselineDebtCount: cDebt,
+          passSummary:
+            cDebt > 0
+              ? `0 new module cycles (${cDebt} pre-existing cycle pair(s) unchanged)`
+              : '0 bidirectional module cycles introduced',
+          failSummary:
+            cViolations.length > 0
+              ? `Introduced new bidirectional module cycle (${cViolations[0]!.detail})`
+              : 'New module cycle detected',
+        }),
+      );
+    }
+
+    // Built-in Guard #3: Isomorphic shared layer stays free of new `node:*` built-in imports
+    const hasFrontendWeb = curSnapshot.modules.some((m) => isFrontendWebModuleId(m.id));
+    const sharedMods = curSnapshot.modules.filter((m) => isSharedIsomorphicModuleId(m.id));
+    if (hasFrontendWeb && sharedMods.length > 0) {
+      const sharedGlobs = sharedMods.map((m) => `${m.id}/**`);
+      const unguardedProbe = sharedMods.some(
+        (m) => !isBuiltinFileExplicitlyCovered(`${m.id}/__probe__.ts`, false),
+      );
+      if (unguardedProbe) {
+        const sViolations: ArchViolationItem[] = [];
+        let sDebt = 0;
+        if (baseSnapshot) {
+          const baseKeys = new Set(
+            baseSnapshot.builtinImports
+              .filter((h) => matchesArchGlobs(h.file, sharedGlobs))
+              .map((h) => `${h.file}::builtin::${h.specifier}`),
+          );
+          for (const h of curSnapshot.builtinImports) {
+            if (!matchesArchGlobs(h.file, sharedGlobs)) continue;
+            if (isBuiltinFileExplicitlyCovered(h.file, h.typeOnly)) continue;
+            const hitKey = `${h.file}::builtin::${h.specifier}`;
+            if (baseKeys.has(hitKey)) {
+              sDebt += 1;
+              continue;
+            }
+            sViolations.push({
+              file: h.file,
+              line: h.line,
+              detail: `Isomorphic shared module '${h.moduleId}' newly imports Node built-in '${h.specifier}'`,
+              key: hitKey,
+            });
+          }
+        }
+        evaluations.push(
+          finalizeBuiltinEval({
+            targetId: 'builtin:shared-no-node',
+            spec: {
+              id: 'builtin:shared-no-node',
+              title: `Auto-Guard: Keep isomorphic shared layer (${sharedMods.map((m) => m.id).join(', ')}) free of Node built-ins`,
+              scopeGlobs: sharedGlobs,
+              assert: { kind: 'forbid_builtin_modules', runtime: 'node' },
+            },
+            violations: sViolations,
+            baselineDebtCount: sDebt,
+            passSummary:
+              sDebt > 0
+                ? `No new Node built-ins in shared layer (${sDebt} baseline hit(s) unchanged)`
+                : '0 Node built-in imports in isomorphic shared layer',
+            failSummary:
+              sViolations.length > 0
+                ? `${sViolations[0]!.file}:${sViolations[0]!.line} newly imports Node built-in into shared layer`
+                : 'Node built-in imported in shared layer',
+          }),
+        );
+      }
+    }
   }
 
   // Reverse structural check: undeclared added & removed cross-module edges vs baseline

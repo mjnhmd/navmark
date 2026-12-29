@@ -24,6 +24,7 @@ import {
   computeItemArchContractDigest,
   evaluateItemArchitectureGate,
   getProjectArchitecture,
+  hasCachedProjectArchSnapshot,
   listActiveArchitectureRules,
   renderArchitectureDrilldownMarkdown,
   renderProjectArchitectureDrilldownMarkdown,
@@ -695,14 +696,18 @@ export async function executeMcpTool(
       const archContractDigest = projectKey
         ? computeItemArchContractDigest(env.db, detail.id, projectKey)
         : null;
+      const shouldProbeZeroConfigArch =
+        Boolean(projectKey) &&
+        !archContractDigest &&
+        hasCachedProjectArchSnapshot(env.db, projectKey!);
       const archEval =
-        projectKey && archContractDigest
+        projectKey && (archContractDigest || shouldProbeZeroConfigArch)
           ? evaluateItemArchitectureGate(env.db, detail.id, {
               projectKey,
               workspaceDir: inferred?.checkoutRoot ?? argCwd,
             })
           : null;
-      if (archEval) {
+      if (archEval && (archContractDigest || archEval.overallStatus !== 'pass')) {
         out.archGate = archEval.compact;
       }
       const currentInputsFp = computeInputsFingerprint({

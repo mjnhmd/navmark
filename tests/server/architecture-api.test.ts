@@ -253,6 +253,44 @@ describe('Architecture Memory HTTP API (/projects/:key/architecture, /items/:id/
         const revokedBody = (await revokeRes.json()) as { evaluation: ItemArchitectureEvaluation };
         expect(revokedBody.evaluation.overallStatus).toBe('fail');
         expect(revokedBody.evaluation.canReleaseGate).toBe(false);
+
+        // 6. POST /api/projects/:key/architecture/guardrails -> 1-click guardrail creation + idempotent re-click
+        const oneClickSpec: ArchCheckSpec = {
+          id: 'one-way:src-shared:src-server',
+          title: 'Forbid reverse dependency src/shared -> src/server',
+          assert: {
+            kind: 'forbid_module_edge',
+            fromModule: 'src/shared',
+            toModule: 'src/server',
+          },
+        };
+        const createGuardRes = await app.request(
+          `/api/projects/${encodeURIComponent(proj.projectKey)}/architecture/guardrails`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ checkSpec: oneClickSpec }),
+          },
+        );
+        expect(createGuardRes.status).toBe(201);
+        const createdGuard = (await createGuardRes.json()) as { rule: Rule; created: boolean };
+        expect(createdGuard.created).toBe(true);
+        expect(createdGuard.rule.status).toBe('active');
+        expect(createdGuard.rule.checkSpec?.scopeGlobs).toEqual(['src/shared/**']);
+
+        // Idempotent second click returns 200 without duplicate error
+        const dupGuardRes = await app.request(
+          `/api/projects/${encodeURIComponent(proj.projectKey)}/architecture/guardrails`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ checkSpec: oneClickSpec }),
+          },
+        );
+        expect(dupGuardRes.status).toBe(200);
+        const dupGuard = (await dupGuardRes.json()) as { rule: Rule; created: boolean };
+        expect(dupGuard.created).toBe(false);
+        expect(dupGuard.rule.id).toBe(createdGuard.rule.id);
       } finally {
         db.close();
       }

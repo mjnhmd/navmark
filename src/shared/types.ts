@@ -2069,7 +2069,7 @@ export interface ArchViolationItem {
 
 export interface ArchClauseEvaluation {
   targetId: string;
-  source: 'rule' | 'item_clause';
+  source: 'rule' | 'item_clause' | 'builtin_guard';
   ruleId?: number | null;
   clauseId?: string | null;
   title: string;

@@ -927,6 +927,21 @@ export const en = {
   'arch.action.waive': 'Waive',
   'arch.action.revokeWaiver': 'Revoke waiver',
   'arch.action.promoteRule': 'Promote to project rule',
+  'arch.view.layered': 'Layered Overview',
+  'arch.view.changes': 'Branch Changes',
+  'arch.layer.entry.title': '1. Entry & Host Apps',
+  'arch.layer.entry.desc': 'Top-level entry points and apps; call downward, never imported back',
+  'arch.layer.capability.title': '2. Business & Capability Layer',
+  'arch.layer.capability.desc': 'Domain logic and feature modules bridging apps and foundation',
+  'arch.layer.foundation.title': '3. Core Foundation & Shared Base',
+  'arch.layer.foundation.desc': 'High-reuse base modules; must stay free of upward business coupling',
+  'arch.layer.isolated.title': '4. Standalone Services & Tooling',
+  'arch.layer.isolated.desc': 'Independent services or build configs without direct intra-repo imports',
+  'arch.health.clean': 'Architecture boundaries look healthy: 0 cyclic pairs, 0 cross-layer leaks, 0 guardrail violations.',
+  'arch.health.autoGuards': 'Auto-guards active (zero-config): one-way foundation · no new cycles · runtime-neutral shared',
+  'arch.guardrail.enable': 'Enable Guardrail',
+  'arch.guardrail.forbidEdge': 'Forbid edge',
+  'arch.guardrail.lockOneWay': 'Forbid reverse',
 } as const;
 
 export type TranslationKey = keyof typeof en;

@@ -1723,6 +1723,25 @@ export function getProjectArchitectureApi(
   );
 }
 
+export function createProjectArchGuardrailApi(
+  key: string,
+  body: {
+    checkSpec: import('../../src/shared/types').ArchCheckSpec;
+    mechanism?: string;
+    action?: string;
+    cue?: string;
+    propagation?: 'local' | 'cross_repo';
+  },
+): Promise<{
+  rule: import('../../src/shared/types').Rule;
+  created: boolean;
+}> {
+  return request(`/api/projects/${encodeURIComponent(key)}/architecture/guardrails`, {
+    method: 'POST',
+    body,
+  });
+}
+
 export function getItemArchitectureApi(
   itemId: string,
   options: { checkoutId?: number | null; projectKey?: string | null } = {},
